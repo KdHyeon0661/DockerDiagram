@@ -18,7 +18,7 @@
 
         <Border Grid.Row="0" Style="{StaticResource DialogWarningPanelStyle}" BorderBrush="{StaticResource DialogVolumeBrush}" Margin="0,0,0,15">
             <StackPanel>
-                <TextBlock Text="주의: 컨테이너가 재생성됩니다." FontWeight="SemiBold" Foreground="{StaticResource DialogWarningBrush}" Margin="0,0,0,5"/>
+                <TextBlock Text="관리 설계에는 저장되고, 기존 Docker 컨테이너에는 안전한 재생성으로 적용됩니다." TextWrapping="Wrap" FontWeight="SemiBold" Foreground="{StaticResource DialogWarningBrush}" Margin="0,0,0,5"/>
                 <TextBlock Text="데이터를 보존하기 위해 [백업 → 삭제 → 재생성 → 복원] 과정을 자동으로 수행합니다." 
                            FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource DialogWarningTextBrush}"/>
             </StackPanel>

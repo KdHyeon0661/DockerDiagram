@@ -70,7 +70,7 @@ namespace DockerDiagram.Infrastructure
                 stopwatch.Elapsed,
                 "Docker 엔진 연결을 확인하는 중입니다."));
 
-            if (await systemService.PingAsync().WaitAsync(cancellationToken))
+            if (await systemService.PingAsync(cancellationToken).WaitAsync(cancellationToken))
             {
                 progress?.Report(new DockerStartupProgress(
                     DockerStartupPhase.Ready,
@@ -147,7 +147,7 @@ namespace DockerDiagram.Infrastructure
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (await systemService.PingAsync().WaitAsync(cancellationToken))
+                if (await systemService.PingAsync(cancellationToken).WaitAsync(cancellationToken))
                 {
                     progress?.Report(new DockerStartupProgress(
                         DockerStartupPhase.Ready,

@@ -364,6 +364,23 @@ namespace DockerDiagram.ApplicationServices
                         Title = sheetVm.Title,
                         Profile = CloneConnectionProfile(sheetVm.Profile, sheetVm.RuntimeKind),
                         RuntimeKind = sheetVm.RuntimeKind,
+                        SynchronizationMetadataVersion = SheetData.CurrentSynchronizationMetadataVersion,
+                        SheetId = sheetVm.SheetId,
+                        SyncParticipation = sheetVm.SyncParticipation,
+                        SyncCondition = sheetVm.SyncCondition,
+                        DesiredRevision = sheetVm.DesiredRevision,
+                        AppliedRevision = sheetVm.AppliedRevision,
+                        LastSyncVerifiedAtUtc = sheetVm.LastSyncVerifiedAtUtc,
+                        HasEverApplied = sheetVm.HasEverApplied,
+                        ResourceBindings = sheetVm.ResourceBindings
+                            .Select(CloneResourceBindingForSave)
+                            .ToList(),
+                        SyncIssues = sheetVm.SyncIssues
+                            .Select(CloneSyncIssueForSave)
+                            .ToList(),
+                        OfflineChangedBindingIds = sheetVm.OfflineChangedBindingIds
+                            .OrderBy(id => id, StringComparer.Ordinal)
+                            .ToList(),
                         MapWidth = sheetVm.MapWidth,
                         MapHeight = sheetVm.MapHeight,
                         Scale = sheetVm.Scale,
@@ -382,6 +399,7 @@ namespace DockerDiagram.ApplicationServices
                             DockerId = nodeVm.ContainerId,
                             Name = nodeVm.Name,
                             ImageName = nodeVm.ImageName,
+                            ImageDigest = nodeVm.ImageDigest,
                             Driver = nodeVm.Driver,
                             HostPath = nodeVm.HostPath,
                             PortInfo = nodeVm.PortInfo,
@@ -389,6 +407,17 @@ namespace DockerDiagram.ApplicationServices
                             RuntimeKind = nodeVm.RuntimeKind,
                             ResourceKind = nodeVm.ResourceKind,
                             BindingState = nodeVm.BindingState,
+                            SyncBindingId = nodeVm.SyncBindingId,
+                            ResourceOwnership = nodeVm.ResourceOwnership,
+                            ResourceSyncState = nodeVm.ResourceSyncState,
+                            RuntimeResourceId = string.IsNullOrWhiteSpace(nodeVm.RuntimeResourceId)
+                                ? nodeVm.ContainerId
+                                : nodeVm.RuntimeResourceId,
+                            OwnershipLabel = nodeVm.OwnershipLabel,
+                            LastAppliedFingerprint = nodeVm.LastAppliedFingerprint,
+                            LastSyncVerifiedAtUtc = nodeVm.LastSyncVerifiedAtUtc,
+                            HasEverApplied = nodeVm.HasEverApplied,
+                            LastSyncError = UserDataProtection.Protect(nodeVm.LastSyncError),
                             X = nodeVm.X,
                             Y = nodeVm.Y,
                             Width = nodeVm.Width,
@@ -396,6 +425,11 @@ namespace DockerDiagram.ApplicationServices
                             PortBindings = nodeVm.PortBindings?.ToList() ?? [],
                             EnvironmentVariables = UserDataProtection.ProtectAll(nodeVm.EnvironmentVariables),
                             MountSpecifications = nodeVm.MountSpecifications.Select(mount => mount.Clone()).ToList(),
+                            ContainerCommand = UserDataProtection.Protect(nodeVm.ContainerCommand),
+                            ContainerTty = nodeVm.ContainerTty,
+                            ContainerMemoryMb = nodeVm.ContainerMemoryMb,
+                            ContainerCpuCount = nodeVm.ContainerCpuCount,
+                            ContainerNetworkMode = nodeVm.ContainerNetworkMode,
                             NetworkStaticIps = new Dictionary<string, string>(nodeVm.NetworkIpMap),
                             NetworkOptions = nodeVm.NetworkOptionsMap.ToDictionary(kv => kv.Key, kv => kv.Value.Clone()),
                             DockerVolumeName = nodeVm.DockerVolumeName,
@@ -418,7 +452,11 @@ namespace DockerDiagram.ApplicationServices
                             SwarmDiagramManagesPublishedPorts = nodeVm.SwarmDiagramManagesPublishedPorts,
                             SwarmDiagramManagesMounts = nodeVm.SwarmDiagramManagesMounts,
                             SwarmDiagramManagesNetworks = nodeVm.SwarmDiagramManagesNetworks,
+                            SwarmDiagramManagesSecrets = nodeVm.SwarmDiagramManagesSecrets,
+                            SwarmDiagramManagesConfigs = nodeVm.SwarmDiagramManagesConfigs,
                             IsSwarmDiagramDirty = nodeVm.IsSwarmDiagramDirty,
+                            SwarmServiceDesignJson = UserDataProtection.Protect(nodeVm.SwarmServiceDesignJson),
+                            SwarmDesignManagesPlacement = nodeVm.SwarmDesignManagesPlacement,
                             IsAutoGeneratedSwarmTopologyNode = nodeVm.IsAutoGeneratedSwarmTopologyNode,
                             IsKubernetesPod = nodeVm.IsKubernetesPod,
                             KubernetesKind = nodeVm.KubernetesKind,
@@ -489,6 +527,15 @@ namespace DockerDiagram.ApplicationServices
                             RuntimeKind = group.RuntimeKind,
                             ResourceKind = group.ResourceKind,
                             BindingState = group.BindingState,
+                            SyncBindingId = group.SyncBindingId,
+                            ResourceOwnership = group.ResourceOwnership,
+                            ResourceSyncState = group.ResourceSyncState,
+                            RuntimeResourceId = group.RuntimeResourceId,
+                            OwnershipLabel = group.OwnershipLabel,
+                            LastAppliedFingerprint = group.LastAppliedFingerprint,
+                            LastSyncVerifiedAtUtc = group.LastSyncVerifiedAtUtc,
+                            HasEverApplied = group.HasEverApplied,
+                            LastSyncError = UserDataProtection.Protect(group.LastSyncError),
                             Driver = group.Driver,
                             Subnet = group.Subnet,
                             Gateway = group.Gateway,
@@ -498,6 +545,7 @@ namespace DockerDiagram.ApplicationServices
                             EnableIPv6 = group.EnableIPv6,
                             External = group.External,
                             ComposeNetworkName = group.ComposeNetworkName,
+                            ComposeProjectName = group.ComposeProjectName,
                             ComposeProjectIdentity = group.ComposeProjectIdentity,
                             ComposeLayoutInstanceId = group.ComposeLayoutInstanceId,
                             ComposeRawNetworkYaml = UserDataProtection.Protect(group.ComposeRawNetworkYaml),
@@ -514,6 +562,68 @@ namespace DockerDiagram.ApplicationServices
 
                 return fileData;
         }
+
+        private static DiagramResourceBinding CloneResourceBindingForSave(
+            DiagramResourceBinding source) => new()
+        {
+            BindingId = source.BindingId,
+            LocalResourceId = source.LocalResourceId,
+            ResourceKind = source.ResourceKind,
+            Ownership = source.Ownership,
+            SyncState = source.SyncState,
+            RuntimeResourceId = source.RuntimeResourceId,
+            RuntimeResourceName = source.RuntimeResourceName,
+            OwnershipLabel = source.OwnershipLabel,
+            ExternalReference = source.ExternalReference,
+            ImageReference = source.ImageReference,
+            ImageDigest = source.ImageDigest,
+            LastAppliedFingerprint = source.LastAppliedFingerprint,
+            LastObservedRuntimeVersionToken = source.LastObservedRuntimeVersionToken,
+            LastVerifiedAtUtc = source.LastVerifiedAtUtc,
+            HasEverApplied = source.HasEverApplied,
+            LastError = UserDataProtection.Protect(source.LastError)
+        };
+
+        private static DiagramSyncIssue CloneSyncIssueForSave(DiagramSyncIssue source) => new()
+        {
+            IssueId = source.IssueId,
+            Kind = source.Kind,
+            LocalResourceId = source.LocalResourceId,
+            BindingId = source.BindingId,
+            Message = UserDataProtection.Protect(source.Message),
+            DetectedAtUtc = source.DetectedAtUtc
+        };
+
+        private static DiagramResourceBinding CloneResourceBindingForLoad(
+            DiagramResourceBinding source) => new()
+        {
+            BindingId = source.BindingId,
+            LocalResourceId = source.LocalResourceId,
+            ResourceKind = source.ResourceKind,
+            Ownership = source.Ownership,
+            SyncState = source.SyncState,
+            RuntimeResourceId = source.RuntimeResourceId,
+            RuntimeResourceName = source.RuntimeResourceName,
+            OwnershipLabel = source.OwnershipLabel,
+            ExternalReference = source.ExternalReference,
+            ImageReference = source.ImageReference,
+            ImageDigest = source.ImageDigest,
+            LastAppliedFingerprint = source.LastAppliedFingerprint,
+            LastObservedRuntimeVersionToken = source.LastObservedRuntimeVersionToken,
+            LastVerifiedAtUtc = source.LastVerifiedAtUtc,
+            HasEverApplied = source.HasEverApplied,
+            LastError = UserDataProtection.Unprotect(source.LastError)
+        };
+
+        private static DiagramSyncIssue CloneSyncIssueForLoad(DiagramSyncIssue source) => new()
+        {
+            IssueId = source.IssueId,
+            Kind = source.Kind,
+            LocalResourceId = source.LocalResourceId,
+            BindingId = source.BindingId,
+            Message = UserDataProtection.Unprotect(source.Message),
+            DetectedAtUtc = source.DetectedAtUtc
+        };
 
         private static DiagramSaveResult PersistSnapshot(string filePath, DiagramFile fileData)
         {
@@ -754,6 +864,22 @@ namespace DockerDiagram.ApplicationServices
                     // 복원된 프로필과 워크스페이스 단위 Docker 서비스로 시트 생성
                     var sheetVm = new SheetViewModel(sheetData.Title, loadedProfile, targetDockerService, dialogService, sheetData.RuntimeKind);
                     stagedSheets.Add(sheetVm);
+                    sheetVm.SheetId = sheetData.SheetId;
+                    sheetVm.SyncParticipation = sheetData.SyncParticipation;
+                    sheetVm.SyncCondition = sheetData.SyncCondition;
+                    sheetVm.DesiredRevision = sheetData.DesiredRevision;
+                    sheetVm.AppliedRevision = sheetData.AppliedRevision;
+                    sheetVm.LastSyncVerifiedAtUtc = sheetData.LastSyncVerifiedAtUtc;
+                    sheetVm.HasEverApplied = sheetData.HasEverApplied;
+                    foreach (DiagramResourceBinding binding in sheetData.ResourceBindings ?? [])
+                        sheetVm.ResourceBindings.Add(CloneResourceBindingForLoad(binding));
+                    foreach (DiagramSyncIssue issue in sheetData.SyncIssues ?? [])
+                        sheetVm.SyncIssues.Add(CloneSyncIssueForLoad(issue));
+                    foreach (string bindingId in sheetData.OfflineChangedBindingIds ?? [])
+                    {
+                        if (!string.IsNullOrWhiteSpace(bindingId))
+                            sheetVm.OfflineChangedBindingIds.Add(bindingId);
+                    }
                     sheetVm.MapWidth = sheetData.MapWidth;
                     sheetVm.MapHeight = sheetData.MapHeight;
                     sheetVm.Scale = sheetData.Scale;
@@ -794,7 +920,8 @@ namespace DockerDiagram.ApplicationServices
                             node.Id = nodeData.Id;
                             node.ContainerId = nodeData.DockerId;
                             node.Name = nodeData.Name;
-                            node.ImageName = nodeData.ImageName;
+                            node.ImageName = nodeData.ImageName ?? string.Empty;
+                            node.ImageDigest = nodeData.ImageDigest ?? string.Empty;
                             node.Driver = loadedNodeType == NodeType.Volume
                                 ? string.IsNullOrWhiteSpace(nodeData.Driver)
                                     ? nodeData.ImageName ?? string.Empty
@@ -807,12 +934,26 @@ namespace DockerDiagram.ApplicationServices
                                 : nodeData.RuntimeKind;
                             node.ResourceKind = loadedResourceKind;
                             node.BindingState = nodeData.BindingState;
+                            node.SyncBindingId = nodeData.SyncBindingId;
+                            node.ResourceOwnership = nodeData.ResourceOwnership;
+                            node.ResourceSyncState = nodeData.ResourceSyncState;
+                            node.RuntimeResourceId = nodeData.RuntimeResourceId ?? string.Empty;
+                            node.OwnershipLabel = nodeData.OwnershipLabel ?? string.Empty;
+                            node.LastAppliedFingerprint = nodeData.LastAppliedFingerprint ?? string.Empty;
+                            node.LastSyncVerifiedAtUtc = nodeData.LastSyncVerifiedAtUtc;
+                            node.HasEverApplied = nodeData.HasEverApplied;
+                            node.LastSyncError = UserDataProtection.Unprotect(nodeData.LastSyncError);
                             node.X = nodeData.X;
                             node.Y = nodeData.Y;
                             node.Width = nodeData.Width;
                             node.Height = nodeData.Height;
                             node.PortBindings = nodeData.PortBindings ?? [];
                             node.EnvironmentVariables = UserDataProtection.UnprotectAll(nodeData.EnvironmentVariables);
+                            node.ContainerCommand = UserDataProtection.Unprotect(nodeData.ContainerCommand);
+                            node.ContainerTty = nodeData.ContainerTty;
+                            node.ContainerMemoryMb = nodeData.ContainerMemoryMb;
+                            node.ContainerCpuCount = nodeData.ContainerCpuCount;
+                            node.ContainerNetworkMode = nodeData.ContainerNetworkMode ?? string.Empty;
                             node.NetworkIpMap = nodeData.NetworkStaticIps ?? [];
                             node.NetworkOptionsMap = nodeData.NetworkOptions?.ToDictionary(kv => kv.Key, kv => kv.Value.Clone()) ?? [];
                             node.DockerVolumeName = nodeData.DockerVolumeName ?? string.Empty;
@@ -835,7 +976,11 @@ namespace DockerDiagram.ApplicationServices
                             node.SwarmDiagramManagesPublishedPorts = nodeData.SwarmDiagramManagesPublishedPorts;
                             node.SwarmDiagramManagesMounts = nodeData.SwarmDiagramManagesMounts;
                             node.SwarmDiagramManagesNetworks = nodeData.SwarmDiagramManagesNetworks;
+                            node.SwarmDiagramManagesSecrets = nodeData.SwarmDiagramManagesSecrets;
+                            node.SwarmDiagramManagesConfigs = nodeData.SwarmDiagramManagesConfigs;
                             node.IsSwarmDiagramDirty = nodeData.IsSwarmDiagramDirty;
+                            node.SwarmServiceDesignJson = UserDataProtection.Unprotect(nodeData.SwarmServiceDesignJson);
+                            node.SwarmDesignManagesPlacement = nodeData.SwarmDesignManagesPlacement;
                             node.IsAutoGeneratedSwarmTopologyNode = nodeData.IsAutoGeneratedSwarmTopologyNode;
                             node.TargetSwarmReplicas = nodeData.SwarmDesiredReplicas;
                             node.IsKubernetesPod = nodeData.IsKubernetesPod;
@@ -896,6 +1041,15 @@ namespace DockerDiagram.ApplicationServices
                                 : groupData.RuntimeKind,
                             ResourceKind = groupData.ResourceKind,
                             BindingState = groupData.BindingState,
+                            SyncBindingId = groupData.SyncBindingId,
+                            ResourceOwnership = groupData.ResourceOwnership,
+                            ResourceSyncState = groupData.ResourceSyncState,
+                            RuntimeResourceId = groupData.RuntimeResourceId ?? string.Empty,
+                            OwnershipLabel = groupData.OwnershipLabel ?? string.Empty,
+                            LastAppliedFingerprint = groupData.LastAppliedFingerprint ?? string.Empty,
+                            LastSyncVerifiedAtUtc = groupData.LastSyncVerifiedAtUtc,
+                            HasEverApplied = groupData.HasEverApplied,
+                            LastSyncError = UserDataProtection.Unprotect(groupData.LastSyncError),
                             Driver = string.IsNullOrWhiteSpace(groupData.Driver) ? "bridge" : groupData.Driver,
                             Subnet = groupData.Subnet,
                             Gateway = groupData.Gateway,
@@ -905,6 +1059,7 @@ namespace DockerDiagram.ApplicationServices
                             EnableIPv6 = groupData.EnableIPv6,
                             External = groupData.External,
                             ComposeNetworkName = groupData.ComposeNetworkName ?? string.Empty,
+                            ComposeProjectName = groupData.ComposeProjectName ?? string.Empty,
                             ComposeProjectIdentity = groupData.ComposeProjectIdentity ?? string.Empty,
                             ComposeLayoutInstanceId = groupData.ComposeLayoutInstanceId ?? string.Empty,
                             ComposeRawNetworkYaml = UserDataProtection.Unprotect(groupData.ComposeRawNetworkYaml),
@@ -1024,6 +1179,10 @@ namespace DockerDiagram.ApplicationServices
                         serviceNode.SwarmDiagramManagesNetworks |= sheetVm.Groups.Any(group =>
                             group.ResourceKind == RuntimeResourceKind.SwarmOverlayNetwork &&
                             group.ContainedNodes.Contains(serviceNode));
+                        serviceNode.SwarmDiagramManagesSecrets |= serviceConnectors.Any(connector =>
+                            connector.RelationType == RelationType.SwarmSecretReference);
+                        serviceNode.SwarmDiagramManagesConfigs |= serviceConnectors.Any(connector =>
+                            connector.RelationType == RelationType.SwarmConfigReference);
                     }
 
                 }
@@ -1109,7 +1268,132 @@ namespace DockerDiagram.ApplicationServices
             if (fileData?.Sheets == null)
                 throw new InvalidDataException("Docker Diagram 파일 내용을 읽을 수 없습니다.");
 
+            fileData.WasSynchronizationMetadataMigrated = NormalizeSynchronizationMetadata(fileData);
+
             return fileData;
+        }
+
+        private static bool NormalizeSynchronizationMetadata(DiagramFile fileData)
+        {
+            bool migrated = false;
+            var sheetIds = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (SheetData sheet in fileData.Sheets)
+            {
+                sheet.Nodes ??= [];
+                sheet.Groups ??= [];
+                sheet.Connections ??= [];
+                sheet.ResourceBindings ??= [];
+                sheet.SyncIssues ??= [];
+                sheet.OfflineChangedBindingIds ??= [];
+
+                if (sheet.SynchronizationMetadataVersion < 0 ||
+                    sheet.SynchronizationMetadataVersion > SheetData.CurrentSynchronizationMetadataVersion)
+                {
+                    throw new InvalidDataException(
+                        $"'{sheet.Title}' 시트의 동기화 데이터 버전({sheet.SynchronizationMetadataVersion})을 지원하지 않습니다.");
+                }
+
+                if (sheet.SynchronizationMetadataVersion == 0)
+                {
+                    migrated = true;
+                    sheet.SynchronizationMetadataVersion = SheetData.CurrentSynchronizationMetadataVersion;
+                    sheet.SheetId = CreateUniqueIdentifier(sheetIds);
+                    sheet.SyncParticipation = SheetSyncParticipation.Included;
+                    sheet.SyncCondition = SheetSyncCondition.Clean;
+                    sheet.DesiredRevision = 0;
+                    sheet.AppliedRevision = 0;
+                    sheet.LastSyncVerifiedAtUtc = null;
+                    sheet.HasEverApplied = HasLegacyRuntimeAssociation(sheet);
+                    sheet.ResourceBindings.Clear();
+                    sheet.SyncIssues.Clear();
+                    sheet.OfflineChangedBindingIds.Clear();
+
+                    foreach (NodeData node in sheet.Nodes)
+                    {
+                        node.SyncBindingId = Guid.NewGuid().ToString("N");
+                        node.ResourceOwnership = DiagramResourceOwnership.LocalOnly;
+                        node.ResourceSyncState = DiagramResourceSyncState.LocalOnly;
+                        node.RuntimeResourceId = node.DockerId ?? string.Empty;
+                        node.OwnershipLabel = string.Empty;
+                        node.LastAppliedFingerprint = string.Empty;
+                        node.LastSyncVerifiedAtUtc = null;
+                        node.HasEverApplied = !string.IsNullOrWhiteSpace(node.DockerId);
+                        node.LastSyncError = string.Empty;
+                    }
+
+                    foreach (GroupData group in sheet.Groups)
+                    {
+                        group.SyncBindingId = Guid.NewGuid().ToString("N");
+                        group.ResourceOwnership = DiagramResourceOwnership.LocalOnly;
+                        group.ResourceSyncState = DiagramResourceSyncState.LocalOnly;
+                        group.RuntimeResourceId = string.Empty;
+                        group.OwnershipLabel = string.Empty;
+                        group.LastAppliedFingerprint = string.Empty;
+                        group.LastSyncVerifiedAtUtc = null;
+                        group.HasEverApplied = group.Type == GroupType.Network &&
+                                               group.BindingState == RuntimeBindingState.Bound;
+                        group.LastSyncError = string.Empty;
+                    }
+
+                    continue;
+                }
+
+                ValidateCurrentSynchronizationMetadata(sheet, sheetIds);
+            }
+
+            return migrated;
+        }
+
+        private static void ValidateCurrentSynchronizationMetadata(
+            SheetData sheet,
+            HashSet<string> sheetIds)
+        {
+            if (string.IsNullOrWhiteSpace(sheet.SheetId) || !sheetIds.Add(sheet.SheetId))
+            {
+                throw new InvalidDataException(
+                    $"'{sheet.Title}' 시트의 동기화 식별자가 비어 있거나 다른 시트와 중복됩니다.");
+            }
+
+            var itemBindingIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string bindingId in sheet.Nodes.Select(node => node.SyncBindingId)
+                         .Concat(sheet.Groups.Select(group => group.SyncBindingId)))
+            {
+                if (string.IsNullOrWhiteSpace(bindingId) || !itemBindingIds.Add(bindingId))
+                {
+                    throw new InvalidDataException(
+                        $"'{sheet.Title}' 시트에 비어 있거나 중복된 리소스 동기화 식별자가 있습니다.");
+                }
+            }
+
+            var registeredBindingIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (DiagramResourceBinding binding in sheet.ResourceBindings)
+            {
+                if (string.IsNullOrWhiteSpace(binding.BindingId) ||
+                    !registeredBindingIds.Add(binding.BindingId))
+                {
+                    throw new InvalidDataException(
+                        $"'{sheet.Title}' 시트에 비어 있거나 중복된 Docker 리소스 바인딩이 있습니다.");
+                }
+            }
+        }
+
+        private static bool HasLegacyRuntimeAssociation(SheetData sheet) =>
+            sheet.Nodes.Any(node => !string.IsNullOrWhiteSpace(node.DockerId)) ||
+            sheet.Groups.Any(group =>
+                group.Type == GroupType.Network &&
+                group.BindingState == RuntimeBindingState.Bound);
+
+        private static string CreateUniqueIdentifier(HashSet<string> existingIds)
+        {
+            string identifier;
+            do
+            {
+                identifier = Guid.NewGuid().ToString("N");
+            }
+            while (!existingIds.Add(identifier));
+
+            return identifier;
         }
 
         private sealed record StagedConnection(

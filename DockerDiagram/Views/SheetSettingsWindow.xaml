@@ -45,6 +45,17 @@
 
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <StackPanel Margin="18">
+                <Border x:Name="SynchronizationCard" Style="{StaticResource DialogBodyCardStyle}" Margin="0,0,0,12">
+                    <StackPanel>
+                        <TextBlock Text="Docker 동기화" Style="{StaticResource DialogSectionTitleStyle}"/>
+                        <TextBlock Text="{Binding SheetManager.ActiveSheet.SyncStatusToolTip}"
+                                   Style="{StaticResource DialogHintStyle}" Margin="0,0,0,10"/>
+                        <Button Content="{Binding SheetManager.ActiveSheet.SyncToggleActionText}"
+                                Click="ToggleSynchronization_Click"
+                                Style="{StaticResource DialogSecondaryButtonStyle}"
+                                HorizontalAlignment="Left" MinWidth="150"/>
+                    </StackPanel>
+                </Border>
                 <Border x:Name="HistoryOptionsCard" Style="{StaticResource DialogBodyCardStyle}" Margin="0,0,0,12">
                     <StackPanel>
                         <TextBlock Text="편집 기록" Style="{StaticResource DialogSectionTitleStyle}"/>
@@ -68,7 +79,7 @@
                     </StackPanel>
                 </Border>
 
-                <Border Style="{StaticResource DialogBodyCardStyle}">
+                <Border x:Name="SheetSizeCard" Style="{StaticResource DialogBodyCardStyle}">
                     <StackPanel>
                         <TextBlock Text="시트 크기" Style="{StaticResource DialogSectionTitleStyle}"/>
                         <TextBlock Text="노드와 그룹을 배치할 수 있는 현재 시트의 전체 영역입니다."
@@ -98,7 +109,7 @@
 
         <Border Grid.Row="2" Style="{StaticResource DialogFooterPanelStyle}">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button Content="시트 크기 적용" Click="Apply_Click" IsDefault="True" Width="124" Margin="0,0,10,0" Style="{StaticResource DialogPrimaryButtonStyle}"/>
+                <Button x:Name="ApplySheetSizeButton" Content="시트 크기 적용" Click="Apply_Click" IsDefault="True" Width="124" Margin="0,0,10,0" Style="{StaticResource DialogPrimaryButtonStyle}"/>
                 <Button Content="닫기" IsCancel="True" Width="80" Style="{StaticResource DialogSecondaryButtonStyle}"/>
             </StackPanel>
         </Border>

@@ -10,7 +10,7 @@ namespace DockerDiagram.Tests;
 public sealed class CreationContextTests
 {
 
-    private static readonly string[] ParseDockerRunCommandAcceptsOnlyDockerRunExpectedValues = new[] { "docker", "run", "--name", "web", "nginx:latest" };
+    private static readonly string[] ExpectedDockerRunTokens = new[] { "docker", "run", "--name", "web", "nginx:latest" };
 
     [Fact]
     public void ParseDockerRunCommandAcceptsOnlyDockerRun()
@@ -18,7 +18,7 @@ public sealed class CreationContextTests
         List<string> tokens = MainViewModel.ParseDockerRunCommand(
             "docker run --name web nginx:latest");
 
-        Assert.Equal(ParseDockerRunCommandAcceptsOnlyDockerRunExpectedValues, tokens);
+        Assert.Equal(ExpectedDockerRunTokens, tokens);
         Assert.Throws<InvalidOperationException>(() =>
             MainViewModel.ParseDockerRunCommand("cmd.exe /c echo unsafe"));
     }

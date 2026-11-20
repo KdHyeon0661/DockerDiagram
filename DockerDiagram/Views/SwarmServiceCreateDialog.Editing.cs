@@ -46,8 +46,9 @@ namespace DockerDiagram.Views
             SelectComboTag(RollbackOrderComboBox, input.RollbackOrder);
 
             DialogTitleTextBlock.Text = "Swarm Service 편집";
-            DialogDescriptionTextBlock.Text = "현재 service version을 기준으로 설정을 안전하게 갱신합니다.";
-            SubmitButton.Content = "변경 적용";
+            DialogDescriptionTextBlock.Text =
+                "관리 설계에는 변경을 저장하고, 기존 외부 Service에는 현재 version을 확인한 뒤 적용합니다.";
+            SubmitButton.Content = "변경 저장/적용";
             PlacementResourcesTab.Visibility = System.Windows.Visibility.Collapsed;
         }
 

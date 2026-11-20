@@ -139,6 +139,8 @@ namespace DockerDiagram.ViewModels
         }
 
         public IReadOnlyList<ConnectableItemViewModel> SelectedCanvasItems => _selectedCanvasItems;
+        public string SelectedComposeProjectCaption => ComposeProjectDetails.GetCaption(_mainVm.ActiveSheet, _selectedElement);
+        public bool HasSelectedComposeProject => SelectedComposeProjectCaption.Length != 0;
         public IReadOnlyList<InspectorSelectionSummary> SelectedItemSummaries { get; private set; } = [];
         public int SelectionCount => _selectedCanvasItems.Count > 0
             ? _selectedCanvasItems.Count
@@ -255,6 +257,7 @@ namespace DockerDiagram.ViewModels
 
             SynchronizeVisualSelection();
             OnPropertyChanged(nameof(SelectedElement));
+            NotifySelectedComposeProjectChanged();
             OnPropertyChanged(nameof(SelectedCanvasItems));
             OnPropertyChanged(nameof(SelectionCount));
             OnPropertyChanged(nameof(IsSingleSelection));
@@ -369,8 +372,18 @@ namespace DockerDiagram.ViewModels
             return new InspectorSelectionSummary(item, kindLabel, detail);
         }
 
+        private void NotifySelectedComposeProjectChanged()
+        {
+            OnPropertyChanged(nameof(SelectedComposeProjectCaption));
+            OnPropertyChanged(nameof(HasSelectedComposeProject));
+        }
+
         private void SelectedElement_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            if (e.PropertyName is nameof(ConnectableItemViewModel.ComposeProjectName) or
+                nameof(ConnectableItemViewModel.ComposeProjectIdentity))
+                NotifySelectedComposeProjectChanged();
+
             if (e.PropertyName == nameof(NodeViewModel.IsDockerConnected) ||
                 e.PropertyName == nameof(NodeViewModel.IsDockerDisconnected) ||
                 e.PropertyName == nameof(NodeViewModel.IsOfflineSnapshot) ||
@@ -401,6 +414,11 @@ namespace DockerDiagram.ViewModels
 
         private async Task ReconnectSelectedAsync()
         {
+            SheetViewModel? ownerSheet = SelectedElement switch
+            {
+                ConnectableItemViewModel item => item.ParentSheet,
+                _ => null
+            };
             bool reconnected = SelectedElement switch
             {
                 NodeViewModel node => await node.ReconnectDockerResourceAsync(),
@@ -426,6 +444,7 @@ namespace DockerDiagram.ViewModels
         {
             var sheet = _mainVm.ActiveSheet;
             if (SelectedElement == null || sheet == null) return;
+            if (sheet.IsDiagramInteractionLocked) return;
 
             // 현재 시트의 접속 상태에 맞는 도커 서비스 획득
             var containerService = (IContainerService)sheet.DockerService;
@@ -449,33 +468,24 @@ namespace DockerDiagram.ViewModels
                              sheet.RuntimeKind,
                              conn.RelationType))
                 {
-                    var result = _dialogService.ShowYesNoCancel(
-                        "실제 Docker 컨테이너에서도 마운트 연결을 해제하시겠습니까?\n" +
-                        "[예(Yes)] : Docker에서 해제 (물리적 해제 - 재생성)\n" +
-                        "[아니요(No)] : 시트에서만 제거 (논리적 삭제)\n" +
-                        "[취소(Cancel)] : 작업 취소",
-                        "마운트 연결 해제");
-
-                    if (result == DialogChoice.Cancel) return;
-
-                    if (result == DialogChoice.Yes)
+                    if (!_dialogService.ShowConfirm(
+                            "마운트 연결을 Docker 컨테이너에서도 해제하시겠습니까?",
+                            "마운트 연결 해제"))
                     {
-                        NodeViewModel? containerNode = new[] { conn.Source, conn.Target }
-                            .OfType<NodeViewModel>()
-                            .FirstOrDefault(node => node.Type == NodeType.Container);
-                        NodeViewModel? storageNode = new[] { conn.Source, conn.Target }
-                            .OfType<NodeViewModel>()
-                            .FirstOrDefault(node => node.Type is NodeType.Volume or NodeType.HostPath);
+                        return;
+                    }
 
-                        if (containerNode != null && storageNode != null)
-                        {
-                            bool success = await UnmountStorageFromContainerAsync(containerNode, storageNode, conn, containerService);
-                            if (success) sheet.Connectors.Remove(conn);
-                        }
-                        else
-                        {
-                            await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateConnectorDeleteCommand(sheet, conn));
-                        }
+                    NodeViewModel? containerNode = new[] { conn.Source, conn.Target }
+                        .OfType<NodeViewModel>()
+                        .FirstOrDefault(node => node.Type == NodeType.Container);
+                    NodeViewModel? storageNode = new[] { conn.Source, conn.Target }
+                        .OfType<NodeViewModel>()
+                        .FirstOrDefault(node => node.Type is NodeType.Volume or NodeType.HostPath);
+
+                    if (containerNode != null && storageNode != null)
+                    {
+                        bool success = await UnmountStorageFromContainerAsync(containerNode, storageNode, conn, containerService);
+                        if (success) sheet.Connectors.Remove(conn);
                     }
                     else
                     {
@@ -551,16 +561,14 @@ namespace DockerDiagram.ViewModels
                     return;
                 }
 
-                var result = _dialogService.ShowYesNoCancel(
-                    "선택한 항목을 삭제하시겠습니까?\n" +
-                    "[예(Yes)] : Docker에서도 영구 삭제\n" +
-                    "[아니요(No)] : 시트에서만 제거\n" +
-                    "[취소(Cancel)] : 취소",
-                    "삭제 옵션");
+                if (!_dialogService.ShowConfirm(
+                        "선택한 항목을 시트와 Docker에서 삭제하시겠습니까?",
+                        "Docker 리소스 삭제"))
+                {
+                    return;
+                }
 
-                if (result == DialogChoice.Cancel) return;
-
-                bool deleteDocker = result == DialogChoice.Yes;
+                bool deleteDocker = true;
                 bool forceVolumeDelete = false;
                 bool deleteExternalVolume = false;
 
@@ -666,19 +674,10 @@ namespace DockerDiagram.ViewModels
                 RuntimeResourceKind.SwarmSecret => "Secret",
                 _ => "Config"
             };
-            DialogChoice choice = _dialogService.ShowYesNoCancel(
-                $"Swarm {kind} '{node.Name}'을 삭제하시겠습니까?\n" +
-                "[예(Yes)] : Swarm에서도 영구 삭제\n" +
-                "[아니요(No)] : 다이어그램에서만 제거\n" +
-                "[취소(Cancel)] : 취소",
-                $"Delete Swarm {kind}");
-            if (choice == DialogChoice.Cancel) return;
-
-            if (choice == DialogChoice.No)
+            if (!_dialogService.ShowConfirm(
+                    $"Swarm {kind} '{node.Name}'을 Swarm과 현재 시트에서 삭제하시겠습니까?",
+                    $"Delete Swarm {kind}"))
             {
-                await _mainVm.History.ExecuteAndRecordAsync(
-                    _mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false));
-                SelectedElement = null;
                 return;
             }
 
@@ -700,6 +699,7 @@ namespace DockerDiagram.ViewModels
                     await mutationService.RemoveSwarmDataResourceAsync(dataKind, node.ContainerId);
                 }
 
+                sheet.ForgetSynchronizationBinding(node);
                 await sheet.RemoveNodeAsync(node);
                 await sheet.NotifyRuntimeResourcesChangedAsync();
                 SelectedElement = null;
@@ -718,19 +718,10 @@ namespace DockerDiagram.ViewModels
             GroupViewModel group,
             INetworkService networkService)
         {
-            DialogChoice choice = _dialogService.ShowYesNoCancel(
-                $"Swarm overlay network '{group.Title}'을 삭제하시겠습니까?\n" +
-                "[예(Yes)] : Swarm에서도 영구 삭제\n" +
-                "[아니요(No)] : 다이어그램에서만 제거\n" +
-                "[취소(Cancel)] : 취소",
-                "Delete Swarm Overlay Network");
-            if (choice == DialogChoice.Cancel) return;
-
-            if (choice == DialogChoice.No)
+            if (!_dialogService.ShowConfirm(
+                    $"Swarm overlay network '{group.Title}'을 Swarm과 현재 시트에서 삭제하시겠습니까?",
+                    "Delete Swarm Overlay Network"))
             {
-                await _mainVm.History.ExecuteAndRecordAsync(
-                    _mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: false));
-                SelectedElement = null;
                 return;
             }
 
@@ -738,6 +729,7 @@ namespace DockerDiagram.ViewModels
             {
                 await networkService.RemoveNetworkAsync(
                     string.IsNullOrWhiteSpace(group.Id) ? group.DockerNetworkName : group.Id);
+                sheet.ForgetSynchronizationBinding(group);
                 RemoveGroupFromSheetOnly(sheet, group);
                 await sheet.NotifyRuntimeResourcesChangedAsync();
                 SelectedElement = null;
@@ -859,6 +851,12 @@ namespace DockerDiagram.ViewModels
                     wasRunning,
                     replacementId);
                 keepBackup = recovery.KeepBackup;
+                if (recovery.CleanupOperation != null && containerNode.ParentSheet != null)
+                {
+                    _mainVm.RegisterAndShowResidualCleanup(
+                        recovery.CleanupOperation,
+                        containerNode.ParentSheet);
+                }
 
                 string backupMessage = keepBackup ? $"\n\n백업: {tempHostPath}" : string.Empty;
                 _dialogService.ShowMessage(

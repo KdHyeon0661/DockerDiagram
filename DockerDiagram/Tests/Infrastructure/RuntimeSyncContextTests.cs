@@ -9,7 +9,7 @@ namespace DockerDiagram.Tests;
 public sealed class RuntimeSyncContextTests
 {
     [Fact]
-    public async Task SyncDiscardsPreviousConnectionSnapshotWhenActiveSheetChangesMidQuery()
+    public async Task RuntimeInventoryRefreshesIndependentlyFromSheetSynchronization()
     {
         using IDockerService defaultService = DispatchProxy.Create<IDockerService, ControlledSyncDockerServiceProxy>();
         using IDockerService firstService = DispatchProxy.Create<IDockerService, ControlledSyncDockerServiceProxy>();
@@ -25,38 +25,56 @@ public sealed class RuntimeSyncContextTests
             CreateContextProfile("first"),
             firstService,
             activate: true);
-        await main.RefreshRuntimeResourcesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        SheetViewModel firstSheet = Assert.IsType<SheetViewModel>(main.ActiveSheet);
+        Assert.True(firstSheet.IsSyncEnabled);
+
+        await main.SheetManager.ToggleSheetSynchronizationAsync(firstSheet);
+        Assert.False(firstSheet.IsSyncEnabled);
+        Assert.True(firstSheet.IsDiagramInteractionLocked);
 
         first.Containers = new List<DockerContainer>
         {
             new() { Id = "old-id", Name = "old-service", State = "running" }
         };
-        first.BlockNextContainerQuery();
-        Task previousConnectionRefresh = main.RefreshRuntimeResourcesAsync();
-        await first.ContainerQueryStarted.WaitAsync(TimeSpan.FromSeconds(5));
+        await main.SetDockerRuntimeAvailabilityAsync(
+            available: true,
+            refreshRuntimeResources: false);
+
+        // Docker 온라인 전환 시 비동기화 시트도 읽기 전용 런타임 인벤토리를 표시합니다.
+        Assert.Equal(1, first.ContainerQueryCount);
+        Assert.Contains(main.Explorer.ExistingContainers, container => container.Id == "old-id");
+
+        await main.RefreshRuntimeResourcesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, first.ContainerQueryCount);
 
         second.Containers = new List<DockerContainer>
         {
             new() { Id = "new-id", Name = "new-service", State = "running" }
         };
-        second.BlockNextContainerQuery();
         main.SheetManager.AddWorkspace(
             CreateContextProfile("second"),
             secondService,
             activate: true);
 
-        first.ReleaseBlockedContainerQuery();
-        await previousConnectionRefresh.WaitAsync(TimeSpan.FromSeconds(5));
-        await second.ContainerQueryStarted.WaitAsync(TimeSpan.FromSeconds(5));
-
-        Assert.DoesNotContain(main.Explorer.ExistingContainers, container => container.Id == "old-id");
-
-        Task currentConnectionRefresh = main.RefreshRuntimeResourcesAsync();
-        second.ReleaseBlockedContainerQuery();
-        await currentConnectionRefresh.WaitAsync(TimeSpan.FromSeconds(5));
+        // 연결/시트 전환 시에도 현재 연결의 인벤토리를 자동으로 다시 읽습니다.
+        await WaitUntilAsync(
+            () => second.ContainerQueryCount >= 1 &&
+                  main.Explorer.ExistingContainers.Any(container => container.Id == "new-id"),
+            TimeSpan.FromSeconds(5));
 
         Assert.Contains(main.Explorer.ExistingContainers, container => container.Id == "new-id");
         Assert.DoesNotContain(main.Explorer.ExistingContainers, container => container.Id == "old-id");
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        DateTime deadline = DateTime.UtcNow + timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline)
+                throw new TimeoutException("Runtime inventory was not refreshed before the timeout.");
+            await Task.Delay(20);
+        }
     }
 
     private static ConnectionProfile CreateContextProfile(string name) => new()
@@ -70,26 +88,8 @@ public sealed class RuntimeSyncContextTests
 
 public class ControlledSyncDockerServiceProxy : DispatchProxy
 {
-    private TaskCompletionSource<List<DockerContainer>>? _blockedContainerQuery;
-
     public List<DockerContainer> Containers { get; set; } = new();
-    public Task ContainerQueryStarted => _containerQueryStarted.Task;
-    private TaskCompletionSource _containerQueryStarted =
-        new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-    public void BlockNextContainerQuery()
-    {
-        _containerQueryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _blockedContainerQuery = new TaskCompletionSource<List<DockerContainer>>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-    }
-
-    public void ReleaseBlockedContainerQuery()
-    {
-        TaskCompletionSource<List<DockerContainer>>? blocked = _blockedContainerQuery;
-        _blockedContainerQuery = null;
-        blocked?.TrySetResult(Containers.ToList());
-    }
+    public int ContainerQueryCount { get; private set; }
 
     protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
     {
@@ -98,11 +98,7 @@ public class ControlledSyncDockerServiceProxy : DispatchProxy
             case nameof(ISystemService.PingAsync):
                 return Task.FromResult(true);
             case nameof(IContainerService.GetContainersAsync):
-                if (_blockedContainerQuery != null)
-                {
-                    _containerQueryStarted.TrySetResult();
-                    return _blockedContainerQuery.Task;
-                }
+                ContainerQueryCount++;
                 return Task.FromResult(Containers.ToList());
             case nameof(IVolumeService.GetVolumesAsync):
                 return Task.FromResult(new List<DockerVolume>());

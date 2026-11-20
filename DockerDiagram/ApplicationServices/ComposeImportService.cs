@@ -80,10 +80,17 @@ namespace DockerDiagram.ApplicationServices
 
                 pendingSheet = new SheetViewModel(sheetName, targetProfile, targetDockerService, dialogService)
                 {
-                    ComposeRawYaml = yamlContent
+                    ComposeRawYaml = yamlContent,
+                    IsRuntimeUnavailable = mainVm.ActiveSheet?.IsRuntimeUnavailable ?? false,
+                    RuntimeStatusMessage = mainVm.ActiveSheet?.RuntimeStatusMessage ?? string.Empty
                 };
                 SheetViewModel newSheet = pendingSheet;
                 string layoutInstanceId = Guid.NewGuid().ToString("N");
+                string composeWorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(selectedFileName)) ?? string.Empty;
+                string designProjectName = composeData.Name?.Trim() ?? string.Empty;
+                string designIdentity = designProjectName.Length == 0 ? string.Empty :
+                    DockerComposeProject.CreateIdentityKey(
+                        "Compose", designProjectName, composeWorkingDirectory, Path.GetFullPath(selectedFileName));
                 // =================================================================
 
                 var currentContainerSvc = (IContainerService)targetDockerService;
@@ -112,8 +119,14 @@ namespace DockerDiagram.ApplicationServices
                                     isConnected: false);
                                 node.Id = Guid.NewGuid().ToString();
                                 node.Name = vol.Key;
+                                node.ParentSheet = newSheet;
+                                node.RuntimeKind = RuntimeKind.DockerEngine;
+                                node.ResourceKind = RuntimeResourceKind.DockerVolume;
+                                node.BindingState = RuntimeBindingState.Draft;
                                 node.Width = NodeViewModel.StandardWidth;
                                 node.Height = NodeViewModel.StandardHeight;
+                                node.ComposeProjectName = designProjectName;
+                                node.ComposeProjectIdentity = designIdentity;
                                 node.ComposeLayoutInstanceId = layoutInstanceId;
                                 return node;
                             });
@@ -136,12 +149,18 @@ namespace DockerDiagram.ApplicationServices
                                 dialogService);
                             node.Id = Guid.NewGuid().ToString();
                             node.Name = !string.IsNullOrEmpty(svc.Value.ContainerName) ? svc.Value.ContainerName : svc.Key;
+                            node.ParentSheet = newSheet;
+                            node.RuntimeKind = RuntimeKind.DockerEngine;
+                            node.ResourceKind = RuntimeResourceKind.DockerContainer;
+                            node.BindingState = RuntimeBindingState.Draft;
                             node.ImageName = svc.Value.Image ?? ComposeYamlHelper.GetBuildLabel(svc.Value.Build) ?? "unknown-image";
                             node.Width = NodeViewModel.StandardWidth;
                             node.Height = NodeViewModel.StandardHeight;
                             node.RestartPolicy = svc.Value.Restart ?? "no";
                             node.PortBindings = portBindings;
                             node.EnvironmentVariables = envVars;
+                            node.ComposeProjectName = designProjectName;
+                            node.ComposeProjectIdentity = designIdentity;
                             node.ComposeLayoutInstanceId = layoutInstanceId;
                             node.ComposeServiceName = svc.Key;
                             node.ComposeRawServiceYaml = ComposeYamlHelper.GetServiceYaml(rawComposeRoot, svc.Key);
@@ -234,8 +253,14 @@ namespace DockerDiagram.ApplicationServices
                     var groupVm = new GroupViewModel(50, 50, 220, 150, currentNetworkSvc, dialogService, netName, GroupType.Network)
                     {
                         Id = Guid.NewGuid().ToString(),
+                        ComposeProjectName = designProjectName,
+                        ComposeProjectIdentity = designIdentity,
                         ComposeLayoutInstanceId = layoutInstanceId,
-                        ParentSheet = newSheet // 그룹이 소속된 시트를 명시적으로 할당
+                        ParentSheet = newSheet,
+                        RuntimeKind = RuntimeKind.DockerEngine,
+                        ResourceKind = RuntimeResourceKind.DockerNetwork,
+                        BindingState = RuntimeBindingState.Draft,
+                        IsDockerConnected = false
                     };
                     ApplyComposeNetworkSettings(groupVm, rawComposeRoot, netName);
 
@@ -250,15 +275,22 @@ namespace DockerDiagram.ApplicationServices
                     StringComparer.OrdinalIgnoreCase);
                 ComposeDiagramLayoutService.Arrange(newSheet, serviceNodeMap, dependencyMap, 50, 50);
 
-                mainVm.SheetManager.AddExistingSheet(newSheet);
-                sheetTransferred = true;
-
                 // =================================================================
                 // 4단계: 실제 도커 엔진에 배포(docker compose up)할지 묻는 프로세스
                 // =================================================================
-                bool isYes = dialogService.ShowConfirm(
-                    $"[{sheetName}] 화면 구성을 완료했습니다.\n이 구성대로 실제 도커 엔진에 컨테이너들을 배포(실행)하시겠습니까?",
-                    "실제 도커 배포");
+                bool isYes = false;
+                if (newSheet.IsRuntimeUnavailable)
+                {
+                    dialogService.ShowInfo(
+                        "Docker가 오프라인이므로 Compose 구성을 시트 설계로만 가져왔습니다.\n연결 후 시트 동기화로 반영하세요.",
+                        "Compose 설계 가져오기 완료");
+                }
+                else
+                {
+                    isYes = dialogService.ShowConfirm(
+                        $"[{sheetName}] 화면 구성을 완료했습니다.\n이 구성대로 실제 도커 엔진에 컨테이너들을 배포(실행)하시겠습니까?",
+                        "실제 도커 배포");
+                }
 
                 if (isYes)
                 {
@@ -276,45 +308,153 @@ namespace DockerDiagram.ApplicationServices
 
                         if (composeResult.Success)
                         {
-                            // 배포 대상이 원격일 수도 있으므로, 동적으로 결정된 targetDockerService를 사용
-                            var containerSvc = (IContainerService)targetDockerService;
-                            var allContainers = await containerSvc.GetContainersAsync();
-                            string composeProjectName = DetectComposeProjectName(
-                                allContainers,
-                                selectedFileName,
-                                composeData);
+                            ComposeCommandResult projectList = await composeService.ListContainerIdsAsync(
+                                selectedFileName, targetProfile, cancellationToken);
+                            if (!projectList.Success)
+                                throw new InvalidOperationException(
+                                    $"Compose 프로젝트의 컨테이너 목록을 확인하지 못했습니다 (종료 코드 {projectList.ExitCode}).");
 
-                            if (!string.IsNullOrWhiteSpace(composeProjectName) &&
-                                newSheet.Groups.FirstOrDefault(group =>
+                            var projectIds = projectList.StandardOutput
+                                .Split(['\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                                .ToHashSet(StringComparer.Ordinal);
+                            var containerSvc = (IContainerService)targetDockerService;
+                            var allContainers = await containerSvc.GetContainersAsync(cancellationToken);
+                            var projectContainers = allContainers
+                                .Where(container => projectIds.Contains(container.Id) &&
+                                    container.IsComposeManaged && !container.IsComposeOneOff &&
+                                    ComposeConfigContainsFile(container, selectedFileName))
+                                .ToList();
+                            string[] projectNames = projectContainers.Select(container => container.ComposeProjectName)
+                                .Distinct(StringComparer.Ordinal).Take(2).ToArray();
+                            if (projectNames.Length != 1)
+                                throw new InvalidOperationException(
+                                    "배포는 완료되었지만 Compose 설정 파일과 일치하는 Docker 프로젝트를 확인하지 못했습니다.");
+                            string composeProjectName = projectNames[0];
+                            DockerContainer runtimeProject = projectContainers[0];
+                            var allVolumes = await currentVolumeSvc.GetVolumesAsync(cancellationToken);
+                            var allNetworks = await currentNetworkSvc.GetNetworksAsync(cancellationToken);
+                            string identity = DockerComposeProject.CreateIdentityKey(
+                                "Compose", composeProjectName, runtimeProject.ComposeWorkingDirectory,
+                                runtimeProject.ComposeConfigFiles);
+                            foreach (ConnectableItemViewModel item in newSheet.Nodes.Cast<ConnectableItemViewModel>().Concat(newSheet.Groups)
+                                         .Where(item => item.ComposeLayoutInstanceId == layoutInstanceId))
+                            {
+                                item.ComposeProjectName = composeProjectName;
+                                item.ComposeProjectIdentity = identity;
+                            }
+
+                            if (newSheet.Groups.FirstOrDefault(group =>
                                     group.Type == GroupType.Network &&
                                     string.Equals(group.Title, "default", StringComparison.OrdinalIgnoreCase)) is GroupViewModel defaultNetwork)
                             {
                                 defaultNetwork.ComposeNetworkName = $"{composeProjectName}_default";
                             }
 
-                            // 배포된 컨테이너들의 실제 ID를 매핑하여 상세 정보를 다시 불러옴
+                            var unmatched = new List<string>();
                             foreach (var node in containerNodes)
                             {
-                                var matched = FindComposeContainer(
-                                    allContainers,
-                                    composeProjectName,
-                                    node.ComposeServiceName,
-                                    node.Name);
+                                var matched = projectContainers
+                                    .Where(container => string.Equals(container.ComposeServiceName,
+                                        node.ComposeServiceName, StringComparison.Ordinal))
+                                    .OrderBy(container => container.ComposeContainerNumber)
+                                    .FirstOrDefault();
 
                                 if (matched != null)
                                 {
                                     node.ContainerId = matched.Id;
+                                    node.RuntimeResourceId = matched.Id;
+                                    node.RuntimeKind = RuntimeKind.DockerEngine;
+                                    node.ResourceKind = RuntimeResourceKind.DockerContainer;
+                                    node.BindingState = RuntimeBindingState.Bound;
+                                    node.ResourceOwnership = DiagramResourceOwnership.ExternalReference;
+                                    node.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+                                    node.HasEverApplied = true;
+                                    node.LastSyncVerifiedAtUtc = DateTime.UtcNow;
+                                    node.SetDockerConnection(true);
                                     node.ComposeProjectName = matched.ComposeProjectName;
                                     node.ComposeServiceName = matched.ComposeServiceName;
                                     node.ComposeContainerNumber = matched.ComposeContainerNumber;
-                                    await node.RefreshDetailsAsync(); // 실시간 상태(CPU, 메모리 등) 갱신
+                                    await node.RefreshDetailsAsync(
+                                        cancellationToken: cancellationToken); // 실시간 상태(CPU, 메모리 등) 갱신
+                                }
+                                else
+                                {
+                                    unmatched.Add(node.ComposeServiceName);
                                 }
                             }
 
-                            dialogService.ShowInfo($"성공적으로 도커 엔진에 배포되었습니다!\n\n(서비스: {composeData.Services.Count}개)", "배포 완료");
+                            foreach (NodeViewModel volumeNode in newSheet.Nodes.Where(node => node.Type == NodeType.Volume))
+                            {
+                                DockerVolume? matched = allVolumes.FirstOrDefault(volume =>
+                                    (!string.IsNullOrWhiteSpace(composeProjectName) &&
+                                     string.Equals(volume.ComposeProjectName, composeProjectName, StringComparison.OrdinalIgnoreCase) &&
+                                     string.Equals(volume.ComposeResourceName, volumeNode.Name, StringComparison.OrdinalIgnoreCase)) ||
+                                    (volumeNode.VolumeExternal &&
+                                     string.Equals(volume.Name, volumeNode.EffectiveVolumeName, StringComparison.OrdinalIgnoreCase)));
+                                if (matched == null)
+                                {
+                                    unmatched.Add(volumeNode.Name);
+                                    continue;
+                                }
+
+                                volumeNode.DockerVolumeName = matched.Name;
+                                volumeNode.Driver = string.IsNullOrWhiteSpace(matched.Driver) ? "local" : matched.Driver;
+                                volumeNode.VolumeLabels = new Dictionary<string, string>(matched.Labels, StringComparer.OrdinalIgnoreCase);
+                                volumeNode.RuntimeResourceId = matched.Name;
+                                volumeNode.RuntimeKind = RuntimeKind.DockerEngine;
+                                volumeNode.ResourceKind = RuntimeResourceKind.DockerVolume;
+                                volumeNode.BindingState = RuntimeBindingState.Bound;
+                                volumeNode.ResourceOwnership = DiagramResourceOwnership.ExternalReference;
+                                volumeNode.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+                                volumeNode.HasEverApplied = true;
+                                volumeNode.LastSyncVerifiedAtUtc = DateTime.UtcNow;
+                                volumeNode.VolumeExternal = true;
+                                volumeNode.SetDockerConnection(true);
+                            }
+
+                            foreach (GroupViewModel networkGroup in newSheet.Groups.Where(group => group.Type == GroupType.Network))
+                            {
+                                DockerNetworkGroup? matched = allNetworks.FirstOrDefault(network =>
+                                    (!string.IsNullOrWhiteSpace(composeProjectName) &&
+                                     string.Equals(network.ComposeProjectName, composeProjectName, StringComparison.OrdinalIgnoreCase) &&
+                                     string.Equals(network.ComposeResourceName, networkGroup.Title, StringComparison.OrdinalIgnoreCase)) ||
+                                    (networkGroup.External &&
+                                     string.Equals(network.Name, networkGroup.DockerNetworkName, StringComparison.OrdinalIgnoreCase)));
+                                if (matched == null)
+                                {
+                                    unmatched.Add(networkGroup.Title);
+                                    continue;
+                                }
+
+                                networkGroup.Id = matched.Id;
+                                networkGroup.ComposeNetworkName = matched.Name;
+                                networkGroup.Driver = string.IsNullOrWhiteSpace(matched.Driver) ? "bridge" : matched.Driver;
+                                networkGroup.RuntimeResourceId = matched.Id;
+                                networkGroup.RuntimeKind = RuntimeKind.DockerEngine;
+                                networkGroup.ResourceKind = RuntimeResourceKind.DockerNetwork;
+                                networkGroup.BindingState = RuntimeBindingState.Bound;
+                                networkGroup.ResourceOwnership = DiagramResourceOwnership.ExternalReference;
+                                networkGroup.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+                                networkGroup.HasEverApplied = true;
+                                networkGroup.LastSyncVerifiedAtUtc = DateTime.UtcNow;
+                                networkGroup.External = true;
+                                networkGroup.IsDockerConnected = true;
+                            }
+
+                            if (unmatched.Count == 0)
+                            {
+                                dialogService.ShowInfo($"Docker에 '{composeProjectName}' 프로젝트를 배포했습니다.", "배포 완료");
+                            }
+                            else
+                            {
+                                newSheet.SyncCondition = SheetSyncCondition.Failed;
+                                dialogService.ShowMessage(
+                                    $"Compose 배포는 완료되었지만 다음 리소스의 Docker 연결을 확인하지 못했습니다: {string.Join(", ", unmatched)}");
+                            }
                         }
                         else
                         {
+                            newSheet.SyncCondition = SheetSyncCondition.Failed;
                             dialogService.ShowMessage($"도커 배포 중 오류가 발생했습니다:\n{composeResult.CombinedOutput}");
                         }
                     }
@@ -326,13 +466,16 @@ namespace DockerDiagram.ApplicationServices
                     catch (Exception ex)
                     {
                         foreach (var node in containerNodes) node.EndCreating();
+                        newSheet.SyncCondition = SheetSyncCondition.Failed;
                         dialogService.ShowMessage($"도커 배포 실패 (도커 엔진 상태 및 명령어 확인 필요):\n{ex.Message}");
                     }
                 }
-                else
+                else if (!newSheet.IsRuntimeUnavailable)
                 {
                     dialogService.ShowInfo("도커 배포를 취소했습니다. 화면에서 시각적 구성만 확인하실 수 있습니다.", "불러오기 완료");
                 }
+                mainVm.SheetManager.AddExistingSheet(newSheet);
+                sheetTransferred = true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -369,44 +512,6 @@ namespace DockerDiagram.ApplicationServices
             }
         }
 
-        private static string DetectComposeProjectName(
-            IReadOnlyCollection<DockerContainer> containers,
-            string composeFilePath,
-            ComposeFileModel composeData)
-        {
-            var configMatches = containers
-                .Where(container => container.IsComposeManaged)
-                .Where(container => ComposeConfigContainsFile(container, composeFilePath))
-                .Select(container => container.ComposeProjectName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            if (configMatches.Count == 1)
-                return configMatches[0];
-
-            if (!string.IsNullOrWhiteSpace(composeData.Name))
-            {
-                string? namedProject = containers
-                    .Where(container => container.IsComposeManaged)
-                    .Select(container => container.ComposeProjectName)
-                    .FirstOrDefault(project => project.Equals(composeData.Name, StringComparison.OrdinalIgnoreCase));
-                if (!string.IsNullOrWhiteSpace(namedProject))
-                    return namedProject;
-            }
-
-            var serviceNames = composeData.Services.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var rankedProjects = containers
-                .Where(container => container.IsComposeManaged && serviceNames.Contains(container.ComposeServiceName))
-                .GroupBy(container => container.ComposeProjectName, StringComparer.OrdinalIgnoreCase)
-                .Select(group => new { Name = group.Key, Count = group.Count() })
-                .OrderByDescending(project => project.Count)
-                .ToList();
-
-            return rankedProjects.Count == 1 ||
-                   (rankedProjects.Count > 1 && rankedProjects[0].Count > rankedProjects[1].Count)
-                ? rankedProjects[0].Name
-                : string.Empty;
-        }
-
         private static bool ComposeConfigContainsFile(DockerContainer container, string composeFilePath)
         {
             if (string.IsNullOrWhiteSpace(container.ComposeConfigFiles))
@@ -426,7 +531,7 @@ namespace DockerDiagram.ApplicationServices
                 }
                 catch (Exception ex)
                 {
-                    // 잘못된 경로 라벨은 다른 매칭 방법으로 폴백합니다.
+                    // 경로가 유효하지 않으면 선택한 Compose 파일의 리소스로 확정하지 않습니다.
                     AppLog.WarningThrottled(
                         "compose-invalid-config-path",
                         $"Compose 컨테이너의 config-file 라벨 경로를 해석하지 못했습니다: {candidatePath}",
@@ -435,29 +540,6 @@ namespace DockerDiagram.ApplicationServices
             }
 
             return false;
-        }
-
-        private static DockerContainer? FindComposeContainer(
-            IReadOnlyCollection<DockerContainer> containers,
-            string projectName,
-            string serviceName,
-            string fallbackNodeName)
-        {
-            var labeledMatches = containers
-                .Where(container => container.IsComposeManaged)
-                .Where(container => string.IsNullOrWhiteSpace(projectName) ||
-                                    container.ComposeProjectName.Equals(projectName, StringComparison.OrdinalIgnoreCase))
-                .Where(container => container.ComposeServiceName.Equals(serviceName, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(container => container.ComposeContainerNumber)
-                .ToList();
-            if (labeledMatches.Count > 0)
-                return labeledMatches[0];
-
-            return containers.FirstOrDefault(container =>
-                container.Name.Equals(fallbackNodeName, StringComparison.OrdinalIgnoreCase) ||
-                container.Name.Contains($"-{fallbackNodeName}-", StringComparison.OrdinalIgnoreCase) ||
-                container.Name.Contains($"_{fallbackNodeName}_", StringComparison.OrdinalIgnoreCase) ||
-                container.Name.EndsWith(fallbackNodeName, StringComparison.OrdinalIgnoreCase));
         }
 
         private static void ApplyComposeNetworkSettings(GroupViewModel group, Dictionary<object, object>? rawComposeRoot, string networkName)

@@ -33,12 +33,19 @@ public sealed class SwarmServiceCreationPreflightTests
         var docker = (SwarmCreationDockerServiceProxy)(object)service;
         docker.FailServiceCreation = true;
         IDialogService dialog = DispatchProxy.Create<IDialogService, ConfirmRepairDialogProxy>();
+        var dialogProxy = (ConfirmRepairDialogProxy)(object)dialog;
         using DockerServiceFactory factory = CreateDockerServiceFactory();
         using MainViewModel main = CreateSwarmMainViewModel(service, dialog, factory);
 
         await main.CreateSwarmServiceNodeAsync(CreateOptions(SwarmPublishMode.Ingress), 100, 100);
 
-        Assert.Equal(2, docker.NetworkQueryCount);
+        Assert.True(
+            docker.NetworkQueryCount == 2,
+            $"Expected two ingress network queries, but observed {docker.NetworkQueryCount}. " +
+            $"Runtime={main.ActiveSheet?.RuntimeKind}, " +
+            $"Unavailable={main.ActiveSheet?.IsRuntimeUnavailable}, " +
+            $"ServiceMatches={ReferenceEquals(service, main.ActiveSheet?.DockerService)}, " +
+            $"LastError={dialogProxy.LastError}");
         Assert.Equal(1, docker.NetworkCreateCount);
         Assert.True(docker.LastNetworkOptions?.Ingress);
         Assert.Equal(1, docker.ServiceCreateCount);
@@ -65,7 +72,13 @@ public sealed class SwarmServiceCreationPreflightTests
     }
 
     [Fact]
-    public async Task RetryFailedServiceCreationReusesTheFailedNode()
+    public async Task RetryFailedResourceCreationReusesExistingDiagramNodes()
+    {
+        await RetryFailedServiceCreationReusesTheFailedNode();
+        await RetryFailedSecretCreationReusesTheFailedNode();
+    }
+
+    private static async Task RetryFailedServiceCreationReusesTheFailedNode()
     {
         using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
         var docker = (SwarmCreationDockerServiceProxy)(object)service;
@@ -94,8 +107,7 @@ public sealed class SwarmServiceCreationPreflightTests
         Assert.Equal(RuntimeBindingState.Bound, failedNode.BindingState);
     }
 
-    [Fact]
-    public async Task RetryFailedSecretCreationReusesTheFailedNode()
+    private static async Task RetryFailedSecretCreationReusesTheFailedNode()
     {
         using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
         var docker = (SwarmCreationDockerServiceProxy)(object)service;
@@ -130,7 +142,7 @@ public sealed class SwarmServiceCreationPreflightTests
         IDialogService dialog,
         IDockerServiceFactory factory)
     {
-        var main = new MainViewModel(service, dialog, factory);
+        var main = new MainViewModel(service, dialog, factory, startRuntimeSync: false);
         ConnectionWorkspaceViewModel source = main.SheetManager.ActiveWorkspace!;
         main.SheetManager.CreateRuntimeWorkspace(source, RuntimeKind.DockerSwarm);
         return main;
@@ -181,7 +193,7 @@ public class SwarmCreationDockerServiceProxy : DispatchProxy
             case nameof(INetworkService.GetNetworksAsync):
                 NetworkQueryCount++;
                 return Task.FromResult(_networks.ToList());
-            case nameof(INetworkService.CreateNetworkAsync) when args?.Length == 1 && args[0] is NetworkCreateOptions options:
+            case nameof(INetworkService.CreateNetworkAsync) when args?.Length >= 1 && args[0] is NetworkCreateOptions options:
                 NetworkCreateCount++;
                 LastNetworkOptions = options;
                 _networks.Add(new DockerNetworkGroup

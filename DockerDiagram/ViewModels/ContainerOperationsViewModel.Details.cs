@@ -13,7 +13,9 @@ namespace DockerDiagram.ViewModels
 {
     public sealed partial class ContainerOperationsViewModel
     {
-        public async Task RefreshDetailsAsync(bool refreshMonitoring = true)
+        public async Task RefreshDetailsAsync(
+            bool refreshMonitoring = true,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(_node.ContainerId))
             {
@@ -23,16 +25,21 @@ namespace DockerDiagram.ViewModels
                 return;
             }
 
-            var info = await _containerService.InspectContainerAsync(_node.ContainerId);
+            var info = await _containerService.InspectContainerAsync(
+                _node.ContainerId,
+                cancellationToken);
             _node.SetDockerConnection(true);
+            bool preserveLocalDesign = _node.ParentSheet != null &&
+                _node.ResourceOwnership == DiagramResourceOwnership.Managed;
 
             string inspectedName = info.Name?.TrimStart('/') ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(inspectedName))
+            if (!preserveLocalDesign && !string.IsNullOrWhiteSpace(inspectedName))
                 _node.Name = inspectedName;
-            if (!string.IsNullOrWhiteSpace(info.Config?.Image))
+            if (!preserveLocalDesign && !string.IsNullOrWhiteSpace(info.Config?.Image))
                 _node.ImageName = info.Config.Image;
 
-            await RefreshResourceLimitsAsync(info);
+            if (!preserveLocalDesign)
+                await RefreshResourceLimitsAsync(info);
 
             RuntimeLifecycleState lifecycleState = info.State.Paused
                 ? RuntimeLifecycleState.Paused
@@ -66,10 +73,13 @@ namespace DockerDiagram.ViewModels
             }
 
             UpdateHealth(info);
-            UpdateRestartPolicy(info);
-            UpdateGeneralConfiguration(info);
-            UpdateEnvironmentVariables(info.Config?.Env);
-            UpdatePortBindings(info);
+            if (!preserveLocalDesign)
+            {
+                UpdateRestartPolicy(info);
+                UpdateGeneralConfiguration(info);
+                UpdateEnvironmentVariables(info.Config?.Env);
+                UpdatePortBindings(info);
+            }
 
             if (info.NetworkSettings?.Networks != null)
                 _node.Network.UpdateDetails(info.NetworkSettings.Networks);
@@ -78,7 +88,12 @@ namespace DockerDiagram.ViewModels
                     Array.Empty<KeyValuePair<string, Docker.DotNet.Models.EndpointSettings>>());
             try
             {
-                await _node.Network.RefreshAvailableNetworksAsync();
+                await _node.Network.RefreshAvailableNetworksAsync(
+                    cancellationToken: cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -88,7 +103,8 @@ namespace DockerDiagram.ViewModels
                     ex);
             }
 
-            UpdateMounts(info.Mounts, info.HostConfig?.Mounts);
+            if (!preserveLocalDesign)
+                UpdateMounts(info.Mounts, info.HostConfig?.Mounts);
             if (_node.IsRunning && refreshMonitoring)
             {
                 await _node.Monitoring.RefreshAsync(appendChartPoint: false);
@@ -311,20 +327,21 @@ namespace DockerDiagram.ViewModels
                 var hostBindings = binding.Value ?? Array.Empty<Docker.DotNet.Models.PortBinding>();
                 if (hostBindings.Count == 0)
                 {
-                    draftItems.Add(new PortBindingDisplayItem
-                    {
-                        HostIp = "0.0.0.0",
-                        HostPort = string.Empty,
-                        ContainerPort = containerPort,
-                        Protocol = protocol
-                    });
+                    // NetworkSettings.Ports에는 Dockerfile EXPOSE만 된 내부 포트도
+                    // null/빈 바인딩으로 나타난다. 공개 포트 목록과 재생성 입력에는
+                    // 실제 HostPort가 할당된 항목만 포함한다.
+                    continue;
                 }
 
                 foreach (var hostBinding in hostBindings)
                 {
                     if (!string.IsNullOrEmpty(hostBinding.HostPort))
                     {
-                        nodePortBindings.Add($"{hostBinding.HostPort}:{containerPort}");
+                        nodePortBindings.Add(FormatNodePortBinding(
+                            hostBinding.HostIP,
+                            hostBinding.HostPort,
+                            containerPort,
+                            protocol));
                         string hostIpPrefix = string.IsNullOrWhiteSpace(hostBinding.HostIP) ||
                                               hostBinding.HostIP is "0.0.0.0" or "::"
                             ? string.Empty
@@ -333,13 +350,16 @@ namespace DockerDiagram.ViewModels
                             $"{hostIpPrefix}{hostBinding.HostPort}->{containerPort}/{protocol}");
                     }
 
-                    draftItems.Add(new PortBindingDisplayItem
+                    if (!string.IsNullOrEmpty(hostBinding.HostPort))
                     {
-                        HostIp = string.IsNullOrWhiteSpace(hostBinding.HostIP) ? "0.0.0.0" : hostBinding.HostIP,
-                        HostPort = hostBinding.HostPort ?? string.Empty,
-                        ContainerPort = containerPort,
-                        Protocol = protocol
-                    });
+                        draftItems.Add(new PortBindingDisplayItem
+                        {
+                            HostIp = string.IsNullOrWhiteSpace(hostBinding.HostIP) ? "0.0.0.0" : hostBinding.HostIP,
+                            HostPort = hostBinding.HostPort,
+                            ContainerPort = containerPort,
+                            Protocol = protocol
+                        });
+                    }
                 }
             }
 
@@ -416,7 +436,7 @@ namespace DockerDiagram.ViewModels
 
         private async Task OpenDetailWindowAsync()
         {
-            if (!IsConnectedContainer && !IsConnectedSwarmService && !IsKubernetesResource) return;
+            if (!IsEditableDiagramContainer && !IsConnectedSwarmService && !IsKubernetesResource) return;
 
             if (_node.IsSwarmService && !_node.IsRuntimeUnavailable && _node.IsDockerConnected)
                 await _node.RefreshSwarmServiceAsync();
@@ -424,8 +444,11 @@ namespace DockerDiagram.ViewModels
             if (_node.IsKubernetesResource && !_node.IsRuntimeUnavailable && _node.IsDockerConnected)
                 await _node.RefreshKubernetesResourceAsync();
 
-            if (IsConnectedContainer)
+            if (IsConnectedContainer &&
+                _node.ResourceOwnership == DiagramResourceOwnership.ExternalReference)
                 await _node.RefreshDetailsAsync();
+            else if (IsEditableDiagramContainer)
+                LoadLocalDesignDrafts();
 
             await LoadLogsAsync();
             _dialogService.ShowContainerDetail(_node);
@@ -442,11 +465,31 @@ namespace DockerDiagram.ViewModels
 
         private async Task ExecuteUpdateResourcesAsync(object? parameter)
         {
-            if (string.IsNullOrWhiteSpace(_node.ContainerId)) return;
-
             var monitoring = _node.Monitoring;
             double requestedCpu = monitoring.CpuLimitEnabled ? monitoring.TargetCpuCount : 0;
             long requestedMemory = monitoring.MemoryLimitEnabled ? monitoring.TargetMemoryMb : 0;
+            if (UsesLocalContainerDesign)
+            {
+                bool saveLocal = _dialogService.ShowConfirm(
+                    $"컨테이너 리소스 제한을 로컬 설계에 저장할까요?\n\n" +
+                    $"- CPU 제한: {(monitoring.CpuLimitEnabled ? $"{monitoring.TargetCpuCount:0.##} Core" : "무제한")}\n" +
+                    $"- Memory 제한: {(monitoring.MemoryLimitEnabled ? $"{monitoring.TargetMemoryMb} MB" : "무제한")}\n\n" +
+                    "지금은 Docker를 변경하지 않습니다.",
+                    "로컬 설계 변경");
+                if (!saveLocal) return;
+
+                _node.ContainerCpuCount = requestedCpu;
+                _node.ContainerMemoryMb = requestedMemory;
+                monitoring.AcceptResourceLimitDraft();
+                _node.NotifyModified();
+                _dialogService.ShowInfo(
+                    "리소스 제한을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
+                    "로컬 설계 변경");
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_node.ContainerId)) return;
+
             bool confirm = _dialogService.ShowConfirm(
                 $"컨테이너 리소스를 실시간으로 제한하시겠습니까? (재시작 없음)\n\n" +
                 $"- CPU 제한: {(monitoring.CpuLimitEnabled ? $"{monitoring.TargetCpuCount:0.##} Core" : "무제한")}\n" +
@@ -476,6 +519,8 @@ namespace DockerDiagram.ViewModels
         private async Task ResetResourceLimitsAsync(object? parameter)
         {
             _node.Monitoring.DiscardResourceLimitDraft();
+            if (UsesLocalContainerDesign)
+                return;
             await _node.RefreshDetailsAsync(refreshMonitoring: false);
         }
 
@@ -523,7 +568,7 @@ namespace DockerDiagram.ViewModels
             {
                 if (_node.IsRuntimeUnavailable)
                 {
-                    _node.ContainerLogs = "현재 시트는 오프라인 스냅샷입니다. 런타임을 사용할 수 있을 때 로그를 다시 조회해 주세요.";
+                    _node.ContainerLogs = "현재 시트는 오프라인 설계 상태입니다. 런타임을 사용할 수 있을 때 로그를 다시 조회해 주세요.";
                     return;
                 }
 

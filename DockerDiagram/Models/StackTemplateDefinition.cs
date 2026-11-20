@@ -82,7 +82,7 @@ namespace DockerDiagram.Models
     public sealed class StackTemplateDeploymentOptions
     {
         public string ProjectName { get; set; } = "stack";
-        public bool DeployToDocker { get; set; } = true;
+        public bool DeployToDocker { get; set; }
         public Dictionary<string, string> Variables { get; set; } =
             new(StringComparer.OrdinalIgnoreCase);
     }

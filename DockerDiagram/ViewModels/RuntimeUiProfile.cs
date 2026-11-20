@@ -29,6 +29,16 @@ namespace DockerDiagram.ViewModels
         public bool ShowSwarmCommands => RuntimeKind == RuntimeKind.DockerSwarm;
         public bool ShowSwarmSetup => RuntimeKind == RuntimeKind.DockerSwarm;
         public bool ShowDockerHistoryOptions => RuntimeKind == RuntimeKind.DockerEngine;
+        public bool ShowDiagramHistoryStatus =>
+            RuntimeKind is RuntimeKind.DockerSwarm or RuntimeKind.Kubernetes;
+        public string DiagramHistoryToolTip => RuntimeKind switch
+        {
+            RuntimeKind.DockerSwarm =>
+                "Swarm 리소스 생성·삭제는 실행 취소하지 않으며 시트 배치와 연결만 실행 취소/다시 실행합니다.",
+            RuntimeKind.Kubernetes =>
+                "Kubernetes 런타임 작업은 실행 취소하지 않으며 시트 배치와 연결만 실행 취소/다시 실행합니다.",
+            _ => string.Empty
+        };
         public bool ShowDestructiveDockerMaintenance => RuntimeKind == RuntimeKind.DockerEngine;
         public bool ShowTertiaryCanvasButton =>
             RuntimeKind is RuntimeKind.DockerEngine or RuntimeKind.DockerSwarm;

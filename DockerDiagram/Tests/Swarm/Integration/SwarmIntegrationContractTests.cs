@@ -10,7 +10,21 @@ namespace DockerDiagram.Tests;
 public sealed class SwarmIntegrationContractTests
 {
     [Fact]
-    public void RuntimeProfilesKeepStandaloneSwarmAndKubernetesCommandsSeparated()
+    public void RuntimeAndPersistenceContractsRemainSeparatedAndSecretSafe()
+    {
+        RuntimeProfilesKeepStandaloneSwarmAndKubernetesCommandsSeparated();
+        LegacyDiagramWithoutStackMetadataRemainsReadable();
+        SecretNodePersistenceHasNoPayloadOrJoinTokenField();
+    }
+
+    [Fact]
+    public async Task StackMetadataAndCancellationRemainCompatible()
+    {
+        StackMetadataRoundTripsThroughExistingSheetDataField();
+        await StackRemoveForwardsCancellationWithoutRunningDocker();
+    }
+
+    private static void RuntimeProfilesKeepStandaloneSwarmAndKubernetesCommandsSeparated()
     {
         RuntimeUiProfile docker = RuntimeUiProfiles.For(RuntimeKind.DockerEngine);
         RuntimeUiProfile swarm = RuntimeUiProfiles.For(RuntimeKind.DockerSwarm);
@@ -22,7 +36,7 @@ public sealed class SwarmIntegrationContractTests
         Assert.False(docker.ShowSwarmSetup);
         Assert.True(docker.ShowTertiaryCanvasButton);
         Assert.False(docker.UseSwarmNodeButton);
-        Assert.Equal("Undo / Redo 옵션", docker.TertiaryCanvasButtonToolTip);
+        Assert.Equal("실행 취소 / 다시 실행 옵션", docker.TertiaryCanvasButtonToolTip);
 
         Assert.False(swarm.ShowComposeCommands);
         Assert.True(swarm.ShowSwarmSidebar);
@@ -40,8 +54,7 @@ public sealed class SwarmIntegrationContractTests
         Assert.False(kubernetes.ShowTertiaryCanvasButton);
     }
 
-    [Fact]
-    public void LegacyDiagramWithoutStackMetadataRemainsReadable()
+    private static void LegacyDiagramWithoutStackMetadataRemainsReadable()
     {
         const string legacyJson = """
             {
@@ -68,8 +81,7 @@ public sealed class SwarmIntegrationContractTests
         Assert.StartsWith("services:", parsed.Yaml);
     }
 
-    [Fact]
-    public void StackMetadataRoundTripsThroughExistingSheetDataField()
+    private static void StackMetadataRoundTripsThroughExistingSheetDataField()
     {
         const string yaml = "services:\n  api:\n    image: example/api:2\n";
         string document = SwarmStackDocument.Serialize(
@@ -103,8 +115,7 @@ public sealed class SwarmIntegrationContractTests
         Assert.Equal(yaml, parsed.Yaml);
     }
 
-    [Fact]
-    public void SecretNodePersistenceHasNoPayloadOrJoinTokenField()
+    private static void SecretNodePersistenceHasNoPayloadOrJoinTokenField()
     {
         var node = new NodeData
         {
@@ -121,8 +132,7 @@ public sealed class SwarmIntegrationContractTests
         Assert.DoesNotContain("SWMTKN-", json, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task StackRemoveForwardsCancellationWithoutRunningDocker()
+    private static async Task StackRemoveForwardsCancellationWithoutRunningDocker()
     {
         var runner = new CancellationRecordingRunner();
         var service = new DockerCliSwarmStackService(runner);

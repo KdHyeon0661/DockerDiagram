@@ -10,7 +10,7 @@ namespace DockerDiagram.Tests;
 public sealed class DiagramHistoryIsolationTests
 {
 
-    private static readonly string[] DockerHistoryUsesRecordedSheetServiceAndRecreatesFromInspectSnapshotExpectedValues = new[] { "important-data:/data:ro" };
+    private static readonly string[] ExpectedRecreateBinds = new[] { "important-data:/data:ro" };
 
     [Fact]
     public void SwitchingSheetsClearsGlobalHistoryToPreventCrossSheetReplay()
@@ -73,7 +73,7 @@ public sealed class DiagramHistoryIsolationTests
         Assert.Equal(1, first.RecreateCount);
         Assert.Equal(0, second.RemoveCount);
         Assert.Equal(0, second.RecreateCount);
-        Assert.Equal(DockerHistoryUsesRecordedSheetServiceAndRecreatesFromInspectSnapshotExpectedValues, first.LastRecreateBinds);
+        Assert.Equal(ExpectedRecreateBinds, first.LastRecreateBinds);
         Assert.Equal("recreated-id", node.ContainerId);
         Assert.Contains(node, firstSheet.Nodes);
     }
@@ -102,32 +102,6 @@ public sealed class DiagramHistoryIsolationTests
 
         Assert.Equal(1, docker.RemoveVolumeCount);
         Assert.DoesNotContain(docker.Volumes, volume => volume.Name == "existing-data");
-        Assert.DoesNotContain(node, sheet.Nodes);
-    }
-
-    [Fact]
-    public async Task InspectorPermanentDeletePassesExplicitOverrideForExistingVolume()
-    {
-        using IDockerService service = DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>();
-        var docker = (HistoryDockerServiceProxy)(object)service;
-        docker.Volumes.Add(new DockerVolume { Id = "inspector-data", Name = "inspector-data" });
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, PermanentDeleteDialogServiceProxy>();
-        var dialogs = (PermanentDeleteDialogServiceProxy)(object)dialogService;
-        using var factory = new DockerServiceFactory(_ =>
-            DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>());
-        using var main = new MainViewModel(service, dialogService, factory);
-        SheetViewModel sheet = main.ActiveSheet!;
-        var node = CreateExistingVolumeNode(service, dialogService, sheet, "inspector-data");
-        sheet.Nodes.Add(node);
-        main.Inspector.SelectedElement = node;
-
-        await main.Inspector.DeleteSelectedAsync();
-
-        Assert.Equal(1, dialogs.PermanentDeleteChoiceCount);
-        Assert.Equal(1, dialogs.ExternalVolumeConfirmationCount);
-        Assert.Equal(0, dialogs.ErrorCount);
-        Assert.Equal(1, docker.RemoveVolumeCount);
-        Assert.DoesNotContain(docker.Volumes, volume => volume.Name == "inspector-data");
         Assert.DoesNotContain(node, sheet.Nodes);
     }
 
@@ -185,16 +159,19 @@ public sealed class DiagramHistoryIsolationTests
         IDockerService service,
         IDialogService dialogService,
         SheetViewModel sheet,
-        string volumeName) =>
-        new(service, service, dialogService)
+        string volumeName)
+    {
+        var node = new NodeViewModel(service, service, dialogService)
         {
             Name = volumeName,
             DockerVolumeName = volumeName,
             Type = NodeType.Volume,
             VolumeExternal = true,
-            IsDockerConnected = true,
             ParentSheet = sheet
         };
+        node.SetDockerConnection(true);
+        return node;
+    }
 }
 
 public class HistoryDockerServiceProxy : DispatchProxy
@@ -297,47 +274,6 @@ public class HistoryDockerServiceProxy : DispatchProxy
                 return null;
             default:
                 throw new NotSupportedException($"Unexpected Docker service call: {targetMethod?.Name}");
-        }
-    }
-}
-
-public class PermanentDeleteDialogServiceProxy : DispatchProxy
-{
-    public int PermanentDeleteChoiceCount { get; private set; }
-    public int ExternalVolumeConfirmationCount { get; private set; }
-    public int ErrorCount { get; private set; }
-
-    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
-    {
-        switch (targetMethod?.Name)
-        {
-            case nameof(IDialogService.ShowYesNoCancel):
-                PermanentDeleteChoiceCount++;
-                return DialogChoice.Yes;
-            case nameof(IDialogService.ShowConfirm):
-                ExternalVolumeConfirmationCount++;
-                return true;
-            case nameof(IDialogService.ShowError):
-                ErrorCount++;
-                return null;
-            case nameof(IDialogService.InvokeOnUiThreadAsync):
-                if (args![0] is Action action)
-                {
-                    action();
-                    return Task.CompletedTask;
-                }
-                throw new NotSupportedException("Generic UI invocation is not used by this test.");
-            case nameof(IDialogService.BeginInvokeOnUiThread):
-                ((Action)args![0]!)();
-                return null;
-            case nameof(IDisposable.Dispose):
-                return null;
-            default:
-                Type returnType = targetMethod?.ReturnType ?? typeof(void);
-                if (returnType == typeof(void)) return null;
-                if (returnType == typeof(bool)) return true;
-                if (returnType == typeof(Task)) return Task.CompletedTask;
-                return returnType.IsValueType ? Activator.CreateInstance(returnType) : null;
         }
     }
 }

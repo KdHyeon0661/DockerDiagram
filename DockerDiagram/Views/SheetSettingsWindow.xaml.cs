@@ -10,6 +10,7 @@ namespace DockerDiagram.Views
     {
         private readonly SheetViewModel _sheet;
         private readonly IDialogService _dialogService;
+        private readonly MainViewModel _mainViewModel;
 
         public bool SheetSizeChanged { get; private set; }
 
@@ -17,6 +18,7 @@ namespace DockerDiagram.Views
         {
             ArgumentNullException.ThrowIfNull(mainViewModel);
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
+            _mainViewModel = mainViewModel;
             _sheet = mainViewModel.ActiveSheet ??
                      throw new InvalidOperationException("활성화된 시트가 없습니다.");
 
@@ -30,6 +32,23 @@ namespace DockerDiagram.Views
             HistoryOptionsCard.Visibility = _sheet.RuntimeKind == RuntimeKind.DockerEngine
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+            SynchronizationCard.Visibility = _sheet.SupportsDockerSynchronization
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            RefreshEditingState();
+        }
+
+        private async void ToggleSynchronization_Click(object sender, RoutedEventArgs e)
+        {
+            await _mainViewModel.SheetManager.ToggleSheetSynchronizationAsync(_sheet);
+            RefreshEditingState();
+        }
+
+        private void RefreshEditingState()
+        {
+            HistoryOptionsCard.IsEnabled = _sheet.IsDiagramEditingEnabled;
+            SheetSizeCard.IsEnabled = _sheet.IsDiagramEditingEnabled;
+            ApplySheetSizeButton.IsEnabled = _sheet.IsDiagramEditingEnabled;
         }
 
         private void Apply_Click(object sender, RoutedEventArgs e)

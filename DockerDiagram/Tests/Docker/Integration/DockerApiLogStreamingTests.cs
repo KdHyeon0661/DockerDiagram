@@ -8,50 +8,48 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiLogStreamingTests
 {
     [Fact]
-    public async Task ContainerLogsReadStdoutAndStderrMultiplexFrames()
+    public async Task ContainerLogsDecodeMultiplexedSnapshotAndFollowStream()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Bytes(
-                Multiplex((1, "2026-09-20T03:04:05Z ready\n"), (2, "2026-09-20T03:04:06Z warning\n")),
+                Multiplex(
+                    (1, "2026-09-20T03:04:05Z ready\n"),
+                    (2, "2026-09-20T03:04:06Z warning\n")),
+                "application/vnd.docker.raw-stream"),
+            ScriptedDockerApiServer.Bytes(
+                Multiplex((1, "2026-09-20T03:04:07Z streamed\n")),
                 "application/vnd.docker.raw-stream"));
-        using var service = CreateDockerService(server);
+        using var service = CreateService(server, RuntimeKind.DockerEngine);
+        var chunks = new List<string>();
 
         string logs = await service.GetContainerLogsAsync("container-1", 25);
+        await service.StreamContainerLogsAsync(
+            "container-1",
+            chunks.Add,
+            CancellationToken.None,
+            10);
 
         Assert.Contains("ready", logs, StringComparison.Ordinal);
         Assert.Contains("warning", logs, StringComparison.Ordinal);
-        Assert.StartsWith("/containers/container-1/logs", server.Requests[0].Target, StringComparison.Ordinal);
         Assert.Contains("stdout=1", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("stderr=1", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("tail=25", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Fact]
-    public async Task ContainerLogStreamForwardsDataAndStopsAtEngineEof()
-    {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Bytes(
-                Multiplex((1, "2026-09-20T03:04:05Z streamed\n")),
-                "application/vnd.docker.raw-stream"));
-        using var service = CreateDockerService(server);
-        var chunks = new List<string>();
-
-        await service.StreamContainerLogsAsync("container-1", chunks.Add, CancellationToken.None, 10);
-
         Assert.Single(chunks);
         Assert.Contains("streamed", chunks[0], StringComparison.Ordinal);
-        Assert.Contains("follow=1", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("tail=10", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("follow=1", server.Requests[1].Target, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("tail=10", server.Requests[1].Target, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public async Task SwarmServiceLogsSeparatesStderrSection()
+    public async Task SwarmServiceLogsSeparateStderrSection()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Bytes(
-                Multiplex((1, "service ready\n"), (2, "service warning\n")),
+                Multiplex(
+                    (1, "service ready\n"),
+                    (2, "service warning\n")),
                 "application/vnd.docker.raw-stream"));
-        using var service = CreateSwarmService(server);
+        using var service = CreateService(server, RuntimeKind.DockerSwarm);
 
         string logs = await service.GetSwarmServiceLogsAsync("service-1", 20);
 
@@ -78,13 +76,9 @@ public sealed class DockerApiLogStreamingTests
         return output.ToArray();
     }
 
-    private static DockerApiService CreateDockerService(ScriptedDockerApiServer server) =>
-        CreateService(server, RuntimeKind.DockerEngine);
-
-    private static DockerApiService CreateSwarmService(ScriptedDockerApiServer server) =>
-        CreateService(server, RuntimeKind.DockerSwarm);
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server, RuntimeKind runtimeKind) =>
+    private static DockerApiService CreateService(
+        ScriptedDockerApiServer server,
+        RuntimeKind runtimeKind) =>
         new(new ConnectionProfile
         {
             Type = EndpointType.DockerContext,

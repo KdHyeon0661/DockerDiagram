@@ -230,21 +230,21 @@ namespace DockerDiagram.ViewModels
                 _ => IsConnectedContainer && _node.IsRunning);
             OpenDetailWindowCommand = new AsyncRelayCommand(
                 _ => OpenDetailWindowAsync(),
-                _ => IsConnectedContainer || IsConnectedSwarmService || IsKubernetesResource);
+                _ => IsEditableDiagramContainer || IsConnectedSwarmService || IsKubernetesResource);
             ExtractDockerfileCommand = new AsyncRelayCommand(
                 _ => ExtractDockerfileAsync(),
                 _ => IsConnectedContainer);
             UpdateResourcesCommand = new AsyncRelayCommand(
                 ExecuteUpdateResourcesAsync,
-                _ => IsConnectedContainer);
+                _ => IsEditableDiagramContainer);
             ResetResourcesCommand = new AsyncRelayCommand(
                 ResetResourceLimitsAsync,
-                _ => IsConnectedContainer && _node.Monitoring.HasPendingLimitChanges,
+                _ => IsEditableDiagramContainer && _node.Monitoring.HasPendingLimitChanges,
                 _node.Monitoring,
                 nameof(ContainerMonitoringViewModel.HasPendingLimitChanges));
             RenameContainerCommand = new AsyncRelayCommand(
                 _ => RenameContainerAsync(),
-                _ => IsConnectedContainer);
+                _ => IsEditableDiagramContainer);
             ExecContainerCommand = new AsyncRelayCommand(
                 _ => ExecContainerAsync(),
                 _ => IsConnectedContainer && _node.IsRunning);
@@ -291,10 +291,10 @@ namespace DockerDiagram.ViewModels
             BrowseBindMountCommand = new RelayCommand(item => BrowseBindMount(item as MountDisplayItem));
             ApplyRecreateChangesCommand = new AsyncRelayCommand(
                 ApplyRecreateChangesAsync,
-                _ => IsConnectedContainer && HasPendingRecreateChanges);
+                _ => IsEditableDiagramContainer && HasPendingRecreateChanges);
             ResetRecreateChangesCommand = new AsyncRelayCommand(
                 ResetRecreateChangesAsync,
-                _ => IsConnectedContainer && HasPendingRecreateChanges);
+                _ => IsEditableDiagramContainer && HasPendingRecreateChanges);
             OnTransferPathChanged();
         }
 
@@ -347,6 +347,19 @@ namespace DockerDiagram.ViewModels
             _node.IsDockerConnected &&
             !string.IsNullOrWhiteSpace(_node.ContainerId);
 
+        private bool IsEditableDiagramContainer =>
+            _node.Type == NodeType.Container &&
+            !_node.IsDraft &&
+            !_node.IsSwarmService &&
+            !_node.IsKubernetesResource &&
+            _node.ParentSheet != null;
+
+        private bool UsesLocalContainerDesign =>
+            _node.ParentSheet is SheetViewModel sheet &&
+            (sheet.IsRuntimeUnavailable ||
+             _node.IsDraft ||
+             _node.ResourceOwnership == DiagramResourceOwnership.LocalOnly);
+
         private bool IsConnectedSwarmService =>
             _node.Type == NodeType.Container &&
             _node.IsSwarmService;
@@ -363,6 +376,30 @@ namespace DockerDiagram.ViewModels
             IsKubernetesPod &&
             !_node.IsRuntimeUnavailable &&
             _node.IsDockerConnected;
+
+        private static string FormatNodePortBinding(
+            string? hostIp,
+            string? hostPort,
+            string containerPort,
+            string? protocol)
+        {
+            string normalizedProtocol = string.IsNullOrWhiteSpace(protocol)
+                ? "tcp"
+                : protocol.Trim().ToLowerInvariant();
+            string container = $"{containerPort.Trim()}/{normalizedProtocol}";
+            if (string.IsNullOrWhiteSpace(hostPort))
+                return container;
+
+            string normalizedHostIp = hostIp?.Trim() ?? string.Empty;
+            if (normalizedHostIp is "" or "0.0.0.0" or "::")
+                return $"{hostPort.Trim()}:{container}";
+            if (normalizedHostIp.Contains(':') &&
+                !normalizedHostIp.StartsWith('['))
+            {
+                normalizedHostIp = $"[{normalizedHostIp}]";
+            }
+            return $"{normalizedHostIp}:{hostPort.Trim()}:{container}";
+        }
 
         public void RaiseCommandStates()
         {
@@ -392,12 +429,17 @@ namespace DockerDiagram.ViewModels
 
         public async Task<bool> ReconnectAsync()
         {
+            if (string.IsNullOrWhiteSpace(_node.ContainerId))
+            {
+                _dialogService.ShowInfo(
+                    "저장된 Docker ID가 없어 자동으로 연결할 수 없습니다. Docker의 리소스 상태를 확인한 뒤 시트에 다시 추가해 주세요.",
+                    "Reconnect");
+                return false;
+            }
+
             var containers = await _containerService.GetContainersAsync();
             var match = containers.FirstOrDefault(container =>
-                            !string.IsNullOrWhiteSpace(_node.ContainerId) &&
-                            container.Id == _node.ContainerId)
-                        ?? containers.FirstOrDefault(container =>
-                            string.Equals(container.Name, _node.Name, StringComparison.OrdinalIgnoreCase));
+                container.Id.Equals(_node.ContainerId, StringComparison.OrdinalIgnoreCase));
 
             if (match == null)
             {
@@ -408,10 +450,14 @@ namespace DockerDiagram.ViewModels
                 return false;
             }
 
-            _node.ContainerId = match.Id;
-            _node.Name = match.Name;
-            _node.ImageName = match.Image;
-            _node.PortInfo = match.Ports;
+            bool preserveLocalDesign = _node.ParentSheet != null &&
+                _node.ResourceOwnership == DiagramResourceOwnership.Managed;
+            if (!preserveLocalDesign)
+            {
+                _node.Name = match.Name;
+                _node.ImageName = match.Image;
+                _node.PortInfo = match.Ports;
+            }
             _node.ApplyObservedContainerState(connected: true, dockerState: match.State);
             await _node.RefreshDetailsAsync();
             return true;
@@ -419,13 +465,23 @@ namespace DockerDiagram.ViewModels
         private async Task RenameContainerAsync()
         {
             const string title = "Rename Container";
-            if (!await ValidateContainerActionAsync(title, requireRunning: false)) return;
-
             if (!_dialogService.TryShowContainerRenameDialog(_node, _node.Name, out var newName) ||
                 string.Equals(_node.Name, newName, StringComparison.Ordinal))
             {
                 return;
             }
+
+            if (UsesLocalContainerDesign)
+            {
+                _node.Name = newName;
+                _node.NotifyModified();
+                _dialogService.ShowInfo(
+                    "새 이름을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
+                    "로컬 설계 변경");
+                return;
+            }
+
+            if (!await ValidateContainerActionAsync(title, requireRunning: false)) return;
 
             try
             {

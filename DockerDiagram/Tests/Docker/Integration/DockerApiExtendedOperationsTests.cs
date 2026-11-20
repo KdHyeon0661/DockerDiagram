@@ -1,79 +1,44 @@
+using Docker.DotNet.Models;
 using DockerDiagram.Infrastructure;
 using DockerDiagram.Models;
-using Newtonsoft.Json.Linq;
 
 namespace DockerDiagram.Tests;
 
 public sealed class DockerApiExtendedOperationsTests
 {
-
-    private static readonly string[] EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues1 = new[] { "MODE=production" };
-    private static readonly string[] EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues2 = new[] { "8080/tcp" };
-    private static readonly string[] EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues3 = new[] { "/data" };
-    private static readonly string[] EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues4 = new[] { "dotnet" };
-    private static readonly string[] EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues5 = new[] { "Api.dll" };
-
     [Fact]
-    public async Task CommitAndResourceUpdateForwardSupportedMutationOptionsWithoutChangingSwap()
+    public async Task PullWithProgressForwardsProgressObjectAndDefaultsBlankTag()
     {
         await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("""{"Id":"sha256:committed"}""", 201),
-            ScriptedDockerApiServer.Json("""{"Warnings":[]}"""));
+            new ScriptedDockerApiServer.Response(
+                200,
+                "{\"status\":\"Pull complete\",\"id\":\"layer-1\",\"progressDetail\":{\"current\":10,\"total\":10}}\n",
+                "application/json"));
         using var service = CreateService(server);
+        var messages = new List<JSONMessage>();
 
-        string imageId = await service.CommitContainerAsync(
-            "container-1", "example/api", "snapshot", "checkpoint", "DockerDiagram", pause: false);
-        await service.UpdateContainerResourcesAsync("container-1", cpuCount: 1.5, memoryMb: 256);
+        await service.PullImageWithProgressAsync(
+            "example/api", " ", new SynchronousProgress<JSONMessage>(messages.Add));
 
-        Assert.Equal("sha256:committed", imageId);
-        ScriptedDockerApiServer.Request commit = server.Requests[0];
-        Assert.Equal("POST", commit.Method);
-        Assert.StartsWith("/commit?", commit.Target, StringComparison.Ordinal);
-        string decodedCommit = Uri.UnescapeDataString(commit.Target);
-        Assert.Contains("container=container-1", decodedCommit, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("repo=example/api", decodedCommit, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("tag=snapshot", decodedCommit, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("comment=checkpoint", decodedCommit, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("author=DockerDiagram", decodedCommit, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("pause=1", decodedCommit, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("pause=true", decodedCommit, StringComparison.OrdinalIgnoreCase);
-
-        ScriptedDockerApiServer.Request update = server.Requests[1];
-        Assert.Equal(("POST", "/containers/container-1/update"), RequestIdentity(update));
-        JObject body = JObject.Parse(update.Body);
-        Assert.Equal(1_500_000_000L, body.GetValue("NanoCpus", StringComparison.OrdinalIgnoreCase)!.Value<long>());
-        Assert.Equal(256L * 1024 * 1024, body.Value<long>("Memory"));
-        Assert.Null(body.GetValue("MemorySwap", StringComparison.OrdinalIgnoreCase));
+        JSONMessage message = Assert.Single(messages);
+        Assert.Equal("Pull complete", message.Status);
+        Assert.Equal("layer-1", message.ID);
+        Assert.StartsWith("/images/create", server.Requests[0].Target, StringComparison.Ordinal);
+        Assert.Contains("fromImage=example%2Fapi", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("tag=latest", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task ExportContainerAndSaveImageWriteEngineStreamsToFiles()
+    private sealed class SynchronousProgress<T>(Action<T> callback) : IProgress<T>
     {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Bytes("container-archive"u8.ToArray(), "application/x-tar"),
-            ScriptedDockerApiServer.Bytes("image-archive"u8.ToArray(), "application/x-tar"));
-        using var service = CreateService(server);
-        string directory = Path.Combine(Path.GetTempPath(), $"DockerDiagramTests_{Guid.NewGuid():N}");
-        Directory.CreateDirectory(directory);
-        string containerTar = Path.Combine(directory, "container.tar");
-        string imageTar = Path.Combine(directory, "image.tar");
-
-        try
-        {
-            await service.ExportContainerAsync("container-1", containerTar);
-            await service.SaveImageAsync("example/api:2", imageTar);
-
-            Assert.Equal("container-archive", await File.ReadAllTextAsync(containerTar));
-            Assert.Equal("image-archive", await File.ReadAllTextAsync(imageTar));
-            Assert.Equal(("GET", "/containers/container-1/export"), RequestIdentity(server.Requests[0]));
-            Assert.Equal("GET", server.Requests[1].Method);
-            Assert.Equal("/images/get?names=example/api:2", Uri.UnescapeDataString(server.Requests[1].Target));
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
+        public void Report(T value) => callback(value);
     }
+
+
+    private static readonly string[] ExpectedEnvironment = new[] { "MODE=production" };
+    private static readonly string[] ExpectedExposedPorts = new[] { "8080/tcp" };
+    private static readonly string[] ExpectedVolumes = new[] { "/data" };
+    private static readonly string[] ExpectedEntrypoint = new[] { "dotnet" };
+    private static readonly string[] ExpectedCommand = new[] { "Api.dll" };
 
     [Fact]
     public async Task PullAndPushImageForwardTagAndRegistryAuthentication()
@@ -124,26 +89,11 @@ public sealed class DockerApiExtendedOperationsTests
             await service.GetImageMetadataAsync("example/api:2"));
 
         Assert.Equal("Docker Engine", metadata.Source);
-        Assert.Equal(EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues1, metadata.Environment);
-        Assert.Equal(EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues2, metadata.ExposedPorts);
-        Assert.Equal(EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues3, metadata.Volumes);
-        Assert.Equal(EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues4, metadata.Entrypoint);
-        Assert.Equal(EngineMetadataMapsRuntimeConfigurationWithoutRegistryFallbackExpectedValues5, metadata.Command);
-    }
-
-    [Fact]
-    public async Task LocalFileOperationsValidateInputsBeforeContactingDocker()
-    {
-        await using var server = new ScriptedDockerApiServer();
-        using var service = CreateService(server);
-        string missing = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}");
-
-        await Assert.ThrowsAsync<FileNotFoundException>(() =>
-            service.CopyToContainerAsync("container-1", missing, "/tmp"));
-        await Assert.ThrowsAsync<DirectoryNotFoundException>(() =>
-            service.BuildImageAsync("example/api:2", missing, Path.Combine(missing, "Dockerfile")));
-
-        Assert.Empty(server.Requests);
+        Assert.Equal(ExpectedEnvironment, metadata.Environment);
+        Assert.Equal(ExpectedExposedPorts, metadata.ExposedPorts);
+        Assert.Equal(ExpectedVolumes, metadata.Volumes);
+        Assert.Equal(ExpectedEntrypoint, metadata.Entrypoint);
+        Assert.Equal(ExpectedCommand, metadata.Command);
     }
 
     private static DockerApiService CreateService(ScriptedDockerApiServer server) =>

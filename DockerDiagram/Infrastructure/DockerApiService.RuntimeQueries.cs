@@ -20,13 +20,18 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 현재 도커 엔진이 정상적으로 실행 중이고 응답 가능한 상태인지(Ping) 확인합니다.
         /// </summary>
-        public async Task<bool> PingAsync()
+        public async Task<bool> PingAsync(CancellationToken cancellationToken = default)
         {
             try
             {
-                using var timeout = new CancellationTokenSource(DockerHealthCheckTimeout);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(DockerHealthCheckTimeout);
                 await _client.System.PingAsync(timeout.Token);
                 return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {
@@ -470,9 +475,13 @@ namespace DockerDiagram.Infrastructure
             return result ?? throw new InvalidOperationException($"Docker API 응답을 해석할 수 없습니다: {path}");
         }
 
-        private async Task MakeRawDockerRequestAsync(HttpMethod method, string path, object? body = null)
+        private async Task MakeRawDockerRequestAsync(
+            HttpMethod method,
+            string path,
+            object? body = null,
+            CancellationToken cancellationToken = default)
         {
-            await MakeRawDockerApiRequestAsync(method, path, body);
+            await MakeRawDockerApiRequestAsync(method, path, body, cancellationToken);
         }
 
         private async Task<string> MakeRawDockerApiRequestAsync(HttpMethod method, string path, object? body = null, CancellationToken cancellationToken = default)
@@ -488,10 +497,12 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 도커 엔진에 존재하는 모든 컨테이너 목록을 가져오고, 화면에 띄우기 좋은 데이터 모델로 변환하여 반환합니다.
         /// </summary>
-        public async Task<List<DockerContainer>> GetContainersAsync()
+        public async Task<List<DockerContainer>> GetContainersAsync(
+            CancellationToken cancellationToken = default)
         {
             var containers = await _client.Containers.ListContainersAsync(
-                new ContainersListParameters { All = true }
+                new ContainersListParameters { All = true },
+                cancellationToken
             );
 
             var result = new List<DockerContainer>();
@@ -536,6 +547,7 @@ namespace DockerDiagram.Infrastructure
                     Id = c.ID,
                     Name = c.Names?.FirstOrDefault()?.TrimStart('/') ?? c.ID,
                     Image = c.Image,
+                    ImageDigest = c.ImageID,
                     State = c.State,
                     StateColor = GetContainerStateColor(c.State),
                     Ports = portStr,
@@ -730,6 +742,9 @@ namespace DockerDiagram.Infrastructure
                     Id = service.ID,
                     Name = name,
                     Image = image,
+                    ImageDigest = image.Contains('@')
+                        ? image[(image.IndexOf('@') + 1)..]
+                        : string.Empty,
                     State = running > 0 || mode.Equals("global", StringComparison.OrdinalIgnoreCase)
                         ? "running"
                         : "stopped",

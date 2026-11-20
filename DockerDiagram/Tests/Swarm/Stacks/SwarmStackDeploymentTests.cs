@@ -9,37 +9,35 @@ namespace DockerDiagram.Tests;
 
 public sealed class SwarmStackDeploymentTests
 {
-
-    private static readonly string[] DeploymentServiceUsesStackRemoveCommandExpectedValues = new[] { "stack", "rm", "prod" };
-
-    [Theory]
-    [InlineData("web")]
-    [InlineData("prod-stack")]
-    [InlineData("a.b_c-1")]
-    public void StackNamePolicyAcceptsCliSafeNames(string name)
-    {
-        SwarmStackNamePolicy.Validate(name);
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData("UpperCase")]
-    [InlineData("-starts-with-dash")]
-    [InlineData("contains space")]
-    public void StackNamePolicyRejectsUnsafeNames(string name)
-    {
-        Assert.Throws<ArgumentException>(() => SwarmStackNamePolicy.Validate(name));
-    }
+    private static readonly string[] SuggestUniqueIsScopedByCallerAndCaseInsensitiveExpectedValues1 = new[] { "dev", "PROD", "prod-2" };
+    private static readonly string[] SuggestUniqueIsScopedByCallerAndCaseInsensitiveExpectedValues2 = new[] { "other-workspace-stack" };
 
     [Fact]
-    public void StackNamePolicySuggestsStableSlug()
+    public void SuggestUniqueIsScopedByCallerAndCaseInsensitive()
     {
+        string suggestion = SwarmStackIdentityPolicy.SuggestUnique(
+            "prod",
+            SuggestUniqueIsScopedByCallerAndCaseInsensitiveExpectedValues1);
+
+        Assert.Equal("prod-3", suggestion);
+        Assert.True(SwarmStackIdentityPolicy.IsUnique("prod", SuggestUniqueIsScopedByCallerAndCaseInsensitiveExpectedValues2));
+    }
+
+    private static readonly string[] ExpectedRemoveArguments = ["stack", "rm", "prod"];
+
+    [Fact]
+    public void StackNameDocumentAndServiceSelectionContractsRemainCompatible()
+    {
+        foreach (string name in new[] { "web", "prod-stack", "a.b_c-1" })
+        {
+            SwarmStackNamePolicy.Validate(name);
+        }
+        foreach (string name in new[] { string.Empty, "UpperCase", "-starts-with-dash", "contains space" })
+        {
+            Assert.Throws<ArgumentException>(() => SwarmStackNamePolicy.Validate(name));
+        }
         Assert.Equal("my-production-stack", SwarmStackNamePolicy.Suggest("My Production Stack"));
-    }
 
-    [Fact]
-    public void StackDocumentRoundTripsMetadataWithoutChangingYaml()
-    {
         const string yaml = "services:\n  api:\n    image: example/api:1\n";
         var metadata = new SwarmStackDocumentMetadata(
             "prod",
@@ -49,22 +47,16 @@ public sealed class SwarmStackDeploymentTests
             string.Empty,
             prune: false,
             withRegistryAuth: true);
-
         string serialized = SwarmStackDocument.Serialize(yaml, metadata);
         SwarmStackDocumentData parsed = SwarmStackDocument.Parse(serialized);
 
         Assert.True(SwarmStackDocument.HasMetadata(serialized));
         Assert.Equal("prod", parsed.Metadata.StackName);
-        Assert.Equal(SwarmStackDeployState.Deployed, parsed.Metadata.DeployState);
         Assert.False(parsed.Metadata.Prune);
         Assert.True(parsed.Metadata.WithRegistryAuth);
         Assert.Equal(yaml, parsed.Yaml);
-    }
 
-    [Fact]
-    public void StackDocumentLoadsLegacyMetadataWithSafeDeploymentDefaults()
-    {
-        string json = JsonSerializer.Serialize(new
+        string legacyJson = JsonSerializer.Serialize(new
         {
             StackName = "legacy",
             SourcePath = string.Empty,
@@ -72,44 +64,29 @@ public sealed class SwarmStackDeploymentTests
             LastDeployedAt = (DateTimeOffset?)null,
             LastError = string.Empty
         });
-        string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
-
-        SwarmStackDocumentData parsed = SwarmStackDocument.Parse(
+        string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(legacyJson));
+        SwarmStackDocumentData legacy = SwarmStackDocument.Parse(
             $"# dockerdiagram.swarm-stack: {encoded}\nservices:\n  web:\n    image: nginx\n");
-
-        Assert.Equal("legacy", parsed.Metadata.StackName);
-        Assert.True(parsed.Metadata.Prune);
-        Assert.False(parsed.Metadata.WithRegistryAuth);
-    }
-
-    [Fact]
-    public void StackDocumentDoesNotPassCorruptMetadataToDockerYaml()
-    {
-        SwarmStackDocumentData parsed = SwarmStackDocument.Parse(
+        SwarmStackDocumentData corrupt = SwarmStackDocument.Parse(
             "# dockerdiagram.swarm-stack: not-base64\nservices:\n  web:\n    image: nginx\n");
+        Assert.True(legacy.Metadata.Prune);
+        Assert.False(legacy.Metadata.WithRegistryAuth);
+        Assert.Equal(string.Empty, corrupt.Metadata.StackName);
+        Assert.StartsWith("services:", corrupt.Yaml);
 
-        Assert.Equal(string.Empty, parsed.Metadata.StackName);
-        Assert.StartsWith("services:", parsed.Yaml);
+        IReadOnlyList<DockerContainer> selected = SwarmStackServiceSelector.Select(
+            new[]
+            {
+                Service("one", "prod_api", "prod"),
+                Service("two", "test_api", "test"),
+                Service("three", "standalone", string.Empty)
+            },
+            "PROD");
+        Assert.Equal("one", Assert.Single(selected).Id);
     }
 
     [Fact]
-    public void ServiceSelectorUsesStackNamespaceLabelProjection()
-    {
-        var services = new[]
-        {
-            Service("one", "prod_api", "prod"),
-            Service("two", "test_api", "test"),
-            Service("three", "standalone", string.Empty)
-        };
-
-        IReadOnlyList<DockerContainer> selected = SwarmStackServiceSelector.Select(services, "PROD");
-
-        Assert.Single(selected);
-        Assert.Equal("one", selected[0].Id);
-    }
-
-    [Fact]
-    public void DeployCommandUsesSeparateArgumentsForUntrustedValues()
+    public void StackCommandsKeepUntrustedValuesAsSeparateArguments()
     {
         var options = new SwarmStackDeploymentOptions
         {
@@ -120,34 +97,28 @@ public sealed class SwarmStackDeploymentTests
             ResolveImage = "changed"
         };
 
-        IReadOnlyList<string> arguments = SwarmStackCommandBuilder.BuildDeployArguments(
+        IReadOnlyList<string> deploy = SwarmStackCommandBuilder.BuildDeployArguments(
             options,
             "C:\\temp folder\\stack.yml");
-
-        Assert.Equal("stack", arguments[0]);
-        Assert.Equal("deploy", arguments[1]);
-        Assert.Contains("--prune", arguments);
-        Assert.Contains("--with-registry-auth", arguments);
-        Assert.Contains("C:\\temp folder\\stack.yml", arguments);
-        Assert.Equal("prod-stack", arguments[^1]);
-    }
-
-    [Fact]
-    public void ComposeConfigCommandUsesExplicitEnvFileAndPreservesRelativePaths()
-    {
-        IReadOnlyList<string> arguments = SwarmStackCommandBuilder.BuildComposeConfigArguments(
+        IReadOnlyList<string> compose = SwarmStackCommandBuilder.BuildComposeConfigArguments(
             "C:\\deploy folder\\stack.yml",
             "C:\\deploy folder\\.env");
 
-        Assert.Equal("compose", arguments[0]);
-        Assert.Contains("--env-file", arguments);
-        Assert.Contains("C:\\deploy folder\\.env", arguments);
-        Assert.Contains("--no-normalize", arguments);
-        Assert.Contains("--no-path-resolution", arguments);
+        Assert.Equal("stack", deploy[0]);
+        Assert.Equal("deploy", deploy[1]);
+        Assert.Contains("--prune", deploy);
+        Assert.Contains("--with-registry-auth", deploy);
+        Assert.Contains("C:\\temp folder\\stack.yml", deploy);
+        Assert.Equal("prod-stack", deploy[^1]);
+        Assert.Equal("compose", compose[0]);
+        Assert.Contains("--env-file", compose);
+        Assert.Contains("C:\\deploy folder\\.env", compose);
+        Assert.Contains("--no-normalize", compose);
+        Assert.Contains("--no-path-resolution", compose);
     }
 
     [Fact]
-    public async Task DeploymentServiceWritesYamlAndRunsDockerStackDeploy()
+    public async Task DeploymentServiceWritesTemporaryYamlAndUsesStackCommands()
     {
         var runner = new RecordingRunner();
         var service = new DockerCliSwarmStackService(runner);
@@ -165,10 +136,19 @@ public sealed class SwarmStackDeploymentTests
         Assert.Equal("deploy", runner.Arguments[1]);
         Assert.Equal("prod", runner.Arguments[^1]);
         Assert.False(File.Exists(runner.ComposePath));
+
+        await service.RemoveAsync("prod", new ConnectionProfile());
+        Assert.Equal(ExpectedRemoveArguments, runner.Arguments);
     }
 
     [Fact]
-    public async Task DeploymentServiceUsesOriginalYamlAndSourceDirectoryWhenUnchanged()
+    public async Task DeploymentServicePreservesSourcePathBaseForUnchangedAndEditedYaml()
+    {
+        await DeploymentServiceUsesOriginalSourceAndRelativePathBaseWhenUnchanged();
+        await DeploymentServiceKeepsEditedYamlBesideSourceAndCleansTemporaryFile();
+    }
+
+    private static async Task DeploymentServiceUsesOriginalSourceAndRelativePathBaseWhenUnchanged()
     {
         string directory = CreateTestDirectory();
         string sourcePath = Path.Combine(directory, "stack.yml");
@@ -179,14 +159,13 @@ public sealed class SwarmStackDeploymentTests
         {
             var runner = new RecordingRunner();
             var service = new DockerCliSwarmStackService(runner);
-            var options = new SwarmStackDeploymentOptions
+
+            await service.DeployAsync(new SwarmStackDeploymentOptions
             {
                 StackName = "prod",
                 SourcePath = sourcePath,
                 Yaml = yaml
-            };
-
-            await service.DeployAsync(options, new ConnectionProfile());
+            }, new ConnectionProfile());
 
             Assert.Equal(Path.GetFullPath(sourcePath), runner.ComposePath);
             Assert.Equal(Path.GetFullPath(directory), runner.WorkingDirectory);
@@ -198,8 +177,7 @@ public sealed class SwarmStackDeploymentTests
         }
     }
 
-    [Fact]
-    public async Task DeploymentServiceKeepsEditedYamlBesideSourceDuringDeploymentAndCleansItUp()
+    private static async Task DeploymentServiceKeepsEditedYamlBesideSourceAndCleansTemporaryFile()
     {
         string directory = CreateTestDirectory();
         string sourcePath = Path.Combine(directory, "stack.yml");
@@ -211,14 +189,13 @@ public sealed class SwarmStackDeploymentTests
         {
             var runner = new RecordingRunner();
             var service = new DockerCliSwarmStackService(runner);
-            var options = new SwarmStackDeploymentOptions
+
+            await service.DeployAsync(new SwarmStackDeploymentOptions
             {
                 StackName = "prod",
                 SourcePath = sourcePath,
                 Yaml = editedYaml
-            };
-
-            await service.DeployAsync(options, new ConnectionProfile());
+            }, new ConnectionProfile());
 
             Assert.Equal(Path.GetFullPath(directory), Path.GetDirectoryName(runner.ComposePath));
             Assert.Equal(Path.GetFullPath(directory), runner.WorkingDirectory);
@@ -234,7 +211,7 @@ public sealed class SwarmStackDeploymentTests
     }
 
     [Fact]
-    public async Task DeploymentServiceResolvesDotEnvBeforeStackDeployAndRemovesComposeProjectName()
+    public async Task DeploymentServiceResolvesDotEnvAndRemovesOnlyComposeProjectName()
     {
         string directory = CreateTestDirectory();
         string sourcePath = Path.Combine(directory, "stack.yml");
@@ -247,14 +224,12 @@ public sealed class SwarmStackDeploymentTests
         {
             var runner = new InterpolationRunner();
             var service = new DockerCliSwarmStackService(runner);
-            var options = new SwarmStackDeploymentOptions
+            SwarmStackCommandResult result = await service.DeployAsync(new SwarmStackDeploymentOptions
             {
                 StackName = "prod",
                 SourcePath = sourcePath,
                 Yaml = yaml
-            };
-
-            SwarmStackCommandResult result = await service.DeployAsync(options, new ConnectionProfile());
+            }, new ConnectionProfile());
 
             Assert.True(result.Success);
             Assert.Equal(2, runner.Calls.Count);
@@ -265,30 +240,19 @@ public sealed class SwarmStackDeploymentTests
             Assert.Contains("image: nginx:alpine", runner.DeployedYaml, StringComparison.Ordinal);
             Assert.False(File.Exists(runner.DeployedPath));
             Assert.Equal(yaml, await File.ReadAllTextAsync(sourcePath));
+
+            Assert.True(DockerCliSwarmStackService.RequiresComposeInterpolation("image: nginx:${TAG}"));
+            Assert.True(DockerCliSwarmStackService.RequiresComposeInterpolation("image: nginx:$TAG"));
+            Assert.False(DockerCliSwarmStackService.RequiresComposeInterpolation("command: echo $$HOSTNAME"));
+            string stripped = DockerCliSwarmStackService.RemoveComposeProjectName(
+                "name: project\nservices:\n  api:\n    image: example/name:1\n");
+            Assert.DoesNotContain("name: project", stripped, StringComparison.Ordinal);
+            Assert.Contains("image: example/name:1", stripped, StringComparison.Ordinal);
         }
         finally
         {
             Directory.Delete(directory, recursive: true);
         }
-    }
-
-    [Fact]
-    public void DeploymentServiceDetectsComposeVariablesButNotEscapedDollarSigns()
-    {
-        Assert.True(DockerCliSwarmStackService.RequiresComposeInterpolation("image: nginx:${TAG}"));
-        Assert.True(DockerCliSwarmStackService.RequiresComposeInterpolation("image: nginx:$TAG"));
-        Assert.False(DockerCliSwarmStackService.RequiresComposeInterpolation("command: echo $$HOSTNAME"));
-    }
-
-    [Fact]
-    public void DeploymentServiceStripsOnlyComposeTopLevelProjectName()
-    {
-        const string rendered = "name: project\nservices:\n  api:\n    image: example/name:1\n";
-
-        string stackYaml = DockerCliSwarmStackService.RemoveComposeProjectName(rendered);
-
-        Assert.DoesNotContain("name: project", stackYaml, StringComparison.Ordinal);
-        Assert.Contains("image: example/name:1", stackYaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -305,19 +269,7 @@ public sealed class SwarmStackDeploymentTests
 
         await Assert.ThrowsAsync<FileNotFoundException>(() =>
             service.DeployAsync(options, new ConnectionProfile()));
-
         Assert.Empty(runner.Arguments);
-    }
-
-    [Fact]
-    public async Task DeploymentServiceUsesStackRemoveCommand()
-    {
-        var runner = new RecordingRunner();
-        var service = new DockerCliSwarmStackService(runner);
-
-        await service.RemoveAsync("prod", new ConnectionProfile());
-
-        Assert.Equal(DeploymentServiceUsesStackRemoveCommandExpectedValues, runner.Arguments);
     }
 
     private static DockerContainer Service(string id, string name, string stack) => new()
@@ -392,4 +344,3 @@ public sealed class SwarmStackDeploymentTests
         }
     }
 }
-

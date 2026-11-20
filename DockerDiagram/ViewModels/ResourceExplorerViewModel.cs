@@ -120,6 +120,7 @@ namespace DockerDiagram.ViewModels
         public ICommand SaveImageCommand { get; }
         public ICommand SearchHubCommand { get; }
         public ICommand PullImageCommand { get; }
+        public ICommand RefreshRuntimeResourcesCommand { get; }
 
         public ResourceExplorerViewModel(MainViewModel mainVm, IDockerService defaultDockerService, IDialogService dialogService)
         {
@@ -137,6 +138,8 @@ namespace DockerDiagram.ViewModels
             SaveImageCommand = new AsyncRelayCommand(SaveImageAsync);
             SearchHubCommand = new AsyncRelayCommand(ExecuteSearchHubAsync);
             PullImageCommand = new AsyncRelayCommand(ExecutePullImageAsync);
+            RefreshRuntimeResourcesCommand = new AsyncRelayCommand(
+                _ => _mainVm.RefreshRuntimeResourcesAsync());
 
             RefreshTemplates();
             foreach (var template in StackTemplateCatalog.LoadBuiltIn())
@@ -193,6 +196,11 @@ namespace DockerDiagram.ViewModels
                         _rawKubernetesSecrets = secrets;
                         _rawKubernetesIngresses = ingresses;
                         _rawKubernetesPersistentVolumeClaims = claims;
+                        _mainVm.SheetManager.SetRuntimeConnectionState(
+                            service,
+                            RuntimeConnectionState.Connected,
+                            string.Empty,
+                            RuntimeKind.Kubernetes);
                     }
                     catch (Exception kubernetesEx)
                     {
@@ -201,6 +209,11 @@ namespace DockerDiagram.ViewModels
                         MarkRuntimeUnavailable(
                             sheet,
                             "Kubernetes runtime is unavailable. Saved resources remain visible as an offline snapshot; live controls are disabled.");
+                        _mainVm.SheetManager.SetRuntimeConnectionState(
+                            service,
+                            RuntimeConnectionState.Disconnected,
+                            "Kubernetes 런타임에 연결할 수 없습니다.",
+                            RuntimeKind.Kubernetes);
                         _rawContainers.Clear();
                         _rawVolumes.Clear();
                         _rawNetworks.Clear();
@@ -398,6 +411,39 @@ namespace DockerDiagram.ViewModels
             ReferenceEquals(sheet, _mainVm.ActiveSheet) &&
             ReferenceEquals(service, sheet?.DockerService ?? _defaultDockerService);
 
+        /// <summary>
+        /// 시트 전환 시 이전 연결의 런타임 목록이 현재 시트의 목록처럼 보이지 않게 합니다.
+        /// Docker API는 호출하지 않으며 템플릿과 Docker Hub 검색 결과는 유지합니다.
+        /// </summary>
+        internal void ResetRuntimeViewWithoutQuery()
+        {
+            _rawContainers.Clear();
+            _rawVolumes.Clear();
+            _rawNetworks.Clear();
+            _rawImages.Clear();
+            _rawComposeProjects.Clear();
+            _rawSwarmSecrets.Clear();
+            _rawSwarmConfigs.Clear();
+            _rawKubernetesDeployments.Clear();
+            _rawKubernetesReplicaSets.Clear();
+            _rawKubernetesServices.Clear();
+            _rawKubernetesConfigMaps.Clear();
+            _rawKubernetesSecrets.Clear();
+            _rawKubernetesIngresses.Clear();
+            _rawKubernetesPersistentVolumeClaims.Clear();
+
+            ExistingContainers.Clear();
+            ExistingVolumes.Clear();
+            ExistingNetworks.Clear();
+            LocalImages.Clear();
+            ComposeProjects.Clear();
+            SwarmNodes.Clear();
+            ClearSwarmDataResources();
+            ClearKubernetesResourceCollections(clearNodes: true);
+            RaiseRuntimeLabelsChanged();
+            LastSyncTime = "Docker 리소스 불러오는 중…";
+        }
+
         private async Task RefreshSelectedInspectorDetailsAsync(SheetViewModel? sheet)
         {
             object? selected = _mainVm.Inspector.SelectedElement;
@@ -470,41 +516,23 @@ namespace DockerDiagram.ViewModels
             }
 
             var usedContainerIds = new HashSet<string>(allNodes.Where(n => n.Type == NodeType.Container).Select(n => n.ContainerId));
-            var usedVolumeNames = new HashSet<string>(
-                allNodes
-                    .Where(n => n.Type == NodeType.Volume)
-                    .SelectMany(n => new[] { n.Name, n.EffectiveVolumeName })
-                    .Where(name => !string.IsNullOrWhiteSpace(name)),
-                StringComparer.OrdinalIgnoreCase);
-
-            var usedNetworkNames = new HashSet<string>();
-            foreach (var sheet in _mainVm.Sheets)
-            {
-                foreach (var grp in sheet.Groups)
-                {
-                    if (grp.Type == GroupType.Network)
-                        usedNetworkNames.Add(grp.Title);
-                }
-            }
-
-            // 2. 필터링 로직
+            // Docker 리소스 목록은 배치 팔레트이면서 실제 런타임 인벤토리입니다.
+            // 다이어그램에 이미 놓였다는 이유로 실제 컨테이너·볼륨·네트워크를 숨기지 않습니다.
+            // 같은 시트에 중복 배치되는 문제는 CreateNodeAtAsync에서 별도로 차단합니다.
             var filteredContainers = _rawContainers
-                .Where(c => !IsDockerRuntime || !c.IsComposeManaged)
-                .Where(c => !usedContainerIds.Contains(c.Id))
+                .Where(c => !IsDockerRuntime || !c.IsComposeManaged || c.IsComposeOneOff)
                 .Where(c => string.IsNullOrEmpty(ContainerSearchText) || c.Name.Contains(ContainerSearchText, StringComparison.OrdinalIgnoreCase))
                 .ToList();
             SyncCollection(ExistingContainers, filteredContainers, c => c.Id);
 
             var filteredVolumes = _rawVolumes
                 .Where(v => !IsDockerRuntime || !v.IsComposeManaged)
-                .Where(v => !usedVolumeNames.Contains(v.Name))
                 .Where(v => string.IsNullOrEmpty(VolumeSearchText) || v.Name.Contains(VolumeSearchText, StringComparison.OrdinalIgnoreCase))
                 .ToList();
             SyncCollection(ExistingVolumes, filteredVolumes, v => v.Name);
 
             var filteredNetworks = _rawNetworks
                 .Where(n => !IsDockerRuntime || !n.IsComposeManaged)
-                .Where(n => !usedNetworkNames.Contains(n.Name))
                 .Where(n => !DockerNetworkSafety.IsProtected(n.Name, n.Ingress))
                 .Where(n => string.IsNullOrEmpty(NetworkSearchText) || n.Name.Contains(NetworkSearchText, StringComparison.OrdinalIgnoreCase))
                 .ToList();
@@ -726,29 +754,37 @@ namespace DockerDiagram.ViewModels
                 return;
             }
 
-            var usedProjectIdentities = _mainVm.Sheets
-                .SelectMany(sheet =>
-                    sheet.Nodes.Select(node => node.ComposeProjectIdentity)
-                        .Concat(sheet.Groups.Select(group => group.ComposeProjectIdentity)))
-                .Where(identity => !string.IsNullOrWhiteSpace(identity))
-                .ToHashSet(StringComparer.Ordinal);
-
-            // 이전 저장 파일은 프로젝트 고유키가 없을 수 있으므로 프로젝트명으로 호환 판정합니다.
-            var usedLegacyProjectNames = _mainVm.Sheets
-                .SelectMany(sheet => sheet.Nodes)
-                .Where(node => string.IsNullOrWhiteSpace(node.ComposeProjectIdentity))
-                .Select(node => node.ComposeProjectName)
-                .Where(name => !string.IsNullOrWhiteSpace(name))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            var availableProjects = _rawComposeProjects
-                .Where(project => !usedProjectIdentities.Contains(project.IdentityKey))
-                .Where(project => !usedLegacyProjectNames.Contains(project.Name))
-                .ToList();
-
             ComposeProjects.Clear();
-            foreach (DockerComposeProject project in availableProjects)
+            foreach (DockerComposeProject project in _rawComposeProjects.Where(project => !IsComposeProjectPlaced(project)))
                 ComposeProjects.Add(project);
+        }
+
+        private bool IsComposeProjectPlaced(DockerComposeProject project)
+        {
+            SheetViewModel? sheet = _mainVm.ActiveSheet;
+            if (sheet == null) return false;
+
+            string identity = project.IdentityKey;
+            if (sheet.Nodes.Any(node => string.Equals(
+                    node.ComposeProjectIdentity,
+                    identity,
+                    StringComparison.Ordinal)) ||
+                sheet.Groups.Any(group => string.Equals(
+                    group.ComposeProjectIdentity,
+                    identity,
+                    StringComparison.Ordinal)))
+            {
+                return true;
+            }
+
+            // 이전 저장 파일과 기존 템플릿 배치는 고유키가 없으므로 프로젝트명으로 판정합니다.
+            return sheet.Nodes.Any(node =>
+                string.IsNullOrWhiteSpace(node.ComposeProjectIdentity) &&
+                !string.IsNullOrWhiteSpace(node.ComposeProjectName) &&
+                string.Equals(
+                    node.ComposeProjectName,
+                    project.Name,
+                    StringComparison.OrdinalIgnoreCase));
         }
 
         private static bool IsSameProject(DockerResource resource, string projectName, string source)
@@ -779,24 +815,42 @@ namespace DockerDiagram.ViewModels
                 .Select(c => c.Id)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            var volumeNames = _rawVolumes
-                .Where(v => !string.IsNullOrWhiteSpace(v.Name))
-                .Select(v => v.Name)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
             foreach (var sheet in _mainVm.Sheets)
             {
+                if (sheet.SupportsDockerSynchronization && !sheet.IsSyncEnabled)
+                    continue;
+
+                using IDisposable trackingSuppression = sheet.SuppressSynchronizationTracking();
                 foreach (var node in sheet.Nodes)
                 {
+                    bool preserveDesiredState = ShouldPreserveDesiredState(node);
+                    DockerContainer? runtimeContainerMatch = _rawContainers
+                        .Concat(_rawKubernetesDeployments)
+                        .Concat(_rawKubernetesReplicaSets)
+                        .Concat(_rawKubernetesServices)
+                        .Concat(_rawKubernetesConfigMaps)
+                        .Concat(_rawKubernetesSecrets)
+                        .Concat(_rawKubernetesIngresses)
+                        .Concat(_rawKubernetesPersistentVolumeClaims)
+                        .FirstOrDefault(container =>
+                            !string.IsNullOrWhiteSpace(node.ContainerId) &&
+                            container.Id.Equals(node.ContainerId, StringComparison.OrdinalIgnoreCase) &&
+                            (node.ResourceOwnership != DiagramResourceOwnership.Managed ||
+                             HasManagedIdentity(
+                                 container.Labels,
+                                 sheet.SheetId,
+                                 node.SyncBindingId) ||
+                             IsExplicitlyClaimed(node, container.Id, container.Name)));
+                    DockerVolume? volumeMatch = null;
                     if (node.Type == NodeType.Container &&
                         !node.IsSwarmService &&
                         !node.IsKubernetesResource)
                     {
-                        DockerContainer? containerMatch = _rawContainers.FirstOrDefault(container =>
-                            !string.IsNullOrWhiteSpace(node.ContainerId) &&
-                            container.Id.Equals(node.ContainerId, StringComparison.OrdinalIgnoreCase));
+                        DockerContainer? containerMatch = runtimeContainerMatch;
 
-                        if (containerMatch == null &&
+                        bool allowComposeRebind = node.ResourceOwnership != DiagramResourceOwnership.Managed &&
+                            node.BindingState != RuntimeBindingState.Draft;
+                        if (allowComposeRebind && containerMatch == null &&
                             (string.IsNullOrWhiteSpace(node.ContainerId) ||
                              !containerIds.Contains(node.ContainerId)))
                         {
@@ -805,12 +859,20 @@ namespace DockerDiagram.ViewModels
 
                         if (containerMatch != null)
                         {
-                            node.ContainerId = containerMatch.Id;
-                            node.ImageName = containerMatch.Image;
-                            node.PortInfo = containerMatch.Ports;
-                            node.ComposeProjectName = containerMatch.ComposeProjectName;
-                            node.ComposeServiceName = containerMatch.ComposeServiceName;
-                            node.ComposeContainerNumber = containerMatch.ComposeContainerNumber;
+                            runtimeContainerMatch = containerMatch;
+                            node.ImageDigest = containerMatch.ImageDigest;
+                            if (!preserveDesiredState)
+                            {
+                                node.ContainerId = containerMatch.Id;
+                                node.ImageName = containerMatch.Image;
+                                node.PortInfo = containerMatch.Ports;
+                                node.ComposeProjectName = containerMatch.ComposeProjectName;
+                                node.ComposeProjectIdentity = containerMatch.IsComposeManaged
+                                    ? GetContainerProjectIdentity(containerMatch)
+                                    : string.Empty;
+                                node.ComposeServiceName = containerMatch.ComposeServiceName;
+                                node.ComposeContainerNumber = containerMatch.ComposeContainerNumber;
+                            }
                             node.ApplyObservedContainerState(
                                 connected: true,
                                 dockerState: containerMatch.State);
@@ -819,23 +881,46 @@ namespace DockerDiagram.ViewModels
 
                     if (node.Type == NodeType.Volume)
                     {
-                        DockerVolume? volumeMatch = _rawVolumes.FirstOrDefault(volume =>
+                        volumeMatch = _rawVolumes.FirstOrDefault(volume =>
                             string.Equals(
                                 volume.Name,
                                 node.EffectiveVolumeName,
-                                StringComparison.OrdinalIgnoreCase));
-                        if (volumeMatch != null)
+                                StringComparison.OrdinalIgnoreCase) &&
+                            (node.ResourceOwnership != DiagramResourceOwnership.Managed ||
+                             HasManagedIdentity(
+                                 volume.Labels,
+                                 sheet.SheetId,
+                                 node.SyncBindingId) ||
+                             IsExplicitlyClaimed(node, volume.Id, volume.Name)));
+                        if (volumeMatch != null && !preserveDesiredState)
                             node.Driver = volumeMatch.Driver;
                     }
 
                     bool isConnected = node.Type switch
                     {
-                        NodeType.Container => !string.IsNullOrWhiteSpace(node.ContainerId) && containerIds.Contains(node.ContainerId),
-                        NodeType.Volume => volumeNames.Contains(node.EffectiveVolumeName),
+                        NodeType.Container => runtimeContainerMatch != null,
+                        NodeType.Volume => volumeMatch != null &&
+                                           (node.ResourceOwnership != DiagramResourceOwnership.Managed ||
+                                            HasManagedIdentity(
+                                                volumeMatch.Labels,
+                                                sheet.SheetId,
+                                                node.SyncBindingId) ||
+                                            IsExplicitlyClaimed(node, volumeMatch.Id, volumeMatch.Name)),
                         NodeType.Internet => true,
                         NodeType.HostPath => true,
                         _ => false
                     };
+                    if (node.BindingState == RuntimeBindingState.Draft ||
+                        node.ResourceSyncState == DiagramResourceSyncState.CreatePending)
+                    {
+                        isConnected = false;
+                    }
+                    else if (node.ResourceOwnership == DiagramResourceOwnership.Managed)
+                    {
+                        node.BindingState = isConnected
+                            ? RuntimeBindingState.Bound
+                            : RuntimeBindingState.Missing;
+                    }
                     if (node.Type == NodeType.Container &&
                         !node.IsDraft &&
                         !node.IsCreating &&
@@ -847,6 +932,15 @@ namespace DockerDiagram.ViewModels
                     {
                         node.SetDockerConnection(isConnected);
                     }
+                    if (isConnected &&
+                        node.ResourceOwnership == DiagramResourceOwnership.Managed &&
+                        node.BindingState != RuntimeBindingState.Applying)
+                    {
+                        string runtimeId = node.Type == NodeType.Volume
+                            ? node.EffectiveVolumeName
+                            : node.ContainerId;
+                        MarkRuntimeObservationSynchronized(sheet, node, runtimeId);
+                    }
                 }
 
                 foreach (var group in sheet.Groups)
@@ -857,44 +951,147 @@ namespace DockerDiagram.ViewModels
                         continue;
                     }
 
-                    DockerNetworkGroup? networkMatch = _rawNetworks.FirstOrDefault(network =>
-                        !string.IsNullOrWhiteSpace(group.Id) &&
-                        string.Equals(network.Id, group.Id, StringComparison.OrdinalIgnoreCase));
-                    networkMatch ??= _rawNetworks.FirstOrDefault(network =>
-                        string.Equals(network.Name, group.DockerNetworkName, StringComparison.OrdinalIgnoreCase));
-
-                    if (networkMatch == null)
+                    bool preserveDesiredState = ShouldPreserveDesiredState(group);
+                    if (group.BindingState == RuntimeBindingState.Draft ||
+                        group.ResourceSyncState == DiagramResourceSyncState.CreatePending)
                     {
                         group.IsDockerConnected = false;
                         continue;
                     }
 
+                    DockerNetworkGroup? networkMatch = _rawNetworks.FirstOrDefault(network =>
+                        !string.IsNullOrWhiteSpace(group.Id) &&
+                        string.Equals(network.Id, group.Id, StringComparison.OrdinalIgnoreCase) &&
+                        (group.ResourceOwnership != DiagramResourceOwnership.Managed ||
+                         HasManagedIdentity(
+                             network.Labels,
+                             sheet.SheetId,
+                             group.SyncBindingId) ||
+                         IsExplicitlyClaimed(group, network.Id, network.Name)));
+                    bool allowNameRebind = !(group.ResourceOwnership == DiagramResourceOwnership.Managed &&
+                                             !string.IsNullOrWhiteSpace(group.Id));
+                    if (allowNameRebind)
+                    {
+                        networkMatch ??= _rawNetworks.FirstOrDefault(network =>
+                            string.Equals(network.Name, group.DockerNetworkName, StringComparison.OrdinalIgnoreCase) &&
+                            (group.ResourceOwnership != DiagramResourceOwnership.Managed ||
+                             HasManagedIdentity(
+                                 network.Labels,
+                                 sheet.SheetId,
+                                 group.SyncBindingId) ||
+                             IsExplicitlyClaimed(group, network.Id, network.Name)));
+                    }
+
+                    if (networkMatch == null)
+                    {
+                        group.IsDockerConnected = false;
+                        if (group.ResourceOwnership == DiagramResourceOwnership.Managed)
+                            group.BindingState = RuntimeBindingState.Missing;
+                        continue;
+                    }
+
                     // 같은 이름으로 네트워크가 재생성된 경우 이전 ID를 계속 사용하지 않게 합니다.
-                    group.Id = networkMatch.Id;
-                    if (!string.IsNullOrWhiteSpace(networkMatch.Driver))
-                        group.Driver = networkMatch.Driver;
+                    if (!preserveDesiredState)
+                    {
+                        group.Id = networkMatch.Id;
+                        if (!string.IsNullOrWhiteSpace(networkMatch.Driver))
+                            group.Driver = networkMatch.Driver;
+                    }
+                    if (group.ResourceOwnership == DiagramResourceOwnership.Managed)
+                        group.BindingState = RuntimeBindingState.Bound;
                     group.IsDockerConnected = true;
+                    if (group.ResourceOwnership == DiagramResourceOwnership.Managed &&
+                        group.BindingState != RuntimeBindingState.Applying)
+                    {
+                        MarkRuntimeObservationSynchronized(sheet, group, networkMatch.Id);
+                    }
                 }
             }
         }
 
+        private static bool ShouldPreserveDesiredState(ConnectableItemViewModel item) =>
+            item.BindingState is RuntimeBindingState.Draft or RuntimeBindingState.Applying;
+
+        private static void MarkRuntimeObservationSynchronized(
+            SheetViewModel sheet,
+            ConnectableItemViewModel item,
+            string runtimeResourceId)
+        {
+            DateTime verifiedAtUtc = DateTime.UtcNow;
+            item.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+            item.RuntimeResourceId = runtimeResourceId ?? string.Empty;
+            item.HasEverApplied = true;
+            item.LastSyncVerifiedAtUtc = verifiedAtUtc;
+
+            DiagramResourceBinding? binding = sheet.ResourceBindings.FirstOrDefault(candidate =>
+                string.Equals(candidate.BindingId, item.SyncBindingId, StringComparison.Ordinal));
+            if (binding == null)
+                return;
+
+            binding.SyncState = DiagramResourceSyncState.Synchronized;
+            binding.RuntimeResourceId = runtimeResourceId ?? string.Empty;
+            binding.RuntimeResourceName = item.Name;
+            binding.HasEverApplied = true;
+            binding.LastVerifiedAtUtc = verifiedAtUtc;
+            binding.LastError = string.Empty;
+        }
+
+        private static bool HasManagedIdentity(
+            IReadOnlyDictionary<string, string> labels,
+            string sheetId,
+            string bindingId) =>
+            TryGetLabel(labels, "com.dockerdiagram.sheet", out string managedSheetId) &&
+            TryGetLabel(labels, "com.dockerdiagram.binding", out string managedBindingId) &&
+            string.Equals(managedSheetId, sheetId, StringComparison.Ordinal) &&
+            string.Equals(managedBindingId, bindingId, StringComparison.Ordinal);
+
+        private static bool IsExplicitlyClaimed(
+            ConnectableItemViewModel item,
+            string runtimeId,
+            string runtimeName) =>
+            DiagramSynchronizationOwnership.IsExplicitlyClaimed(
+                item.OwnershipLabel,
+                !string.IsNullOrWhiteSpace(runtimeId) ? runtimeId : runtimeName) ||
+            DiagramSynchronizationOwnership.IsExplicitlyClaimed(
+                item.OwnershipLabel,
+                runtimeName);
+
+        private static bool TryGetLabel(
+            IReadOnlyDictionary<string, string> labels,
+            string key,
+            out string value)
+        {
+            if (labels.TryGetValue(key, out string? direct))
+            {
+                value = direct ?? string.Empty;
+                return true;
+            }
+
+            foreach ((string candidateKey, string candidateValue) in labels)
+            {
+                if (!string.Equals(candidateKey, key, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                value = candidateValue ?? string.Empty;
+                return true;
+            }
+
+            value = string.Empty;
+            return false;
+        }
+
         private DockerContainer? FindComposeContainer(NodeViewModel node)
         {
-            if (string.IsNullOrWhiteSpace(node.ComposeServiceName))
+            if (string.IsNullOrWhiteSpace(node.ComposeServiceName) ||
+                string.IsNullOrWhiteSpace(node.ComposeProjectIdentity))
                 return null;
 
             var candidates = _rawContainers
-                .Where(container => container.IsComposeManaged)
+                .Where(container => container.IsComposeManaged && !container.IsComposeOneOff)
                 .Where(container => container.ComposeServiceName.Equals(
                     node.ComposeServiceName,
-                    StringComparison.OrdinalIgnoreCase));
-
-            if (!string.IsNullOrWhiteSpace(node.ComposeProjectName))
-            {
-                candidates = candidates.Where(container => container.ComposeProjectName.Equals(
-                    node.ComposeProjectName,
-                    StringComparison.OrdinalIgnoreCase));
-            }
+                    StringComparison.Ordinal) &&
+                    string.Equals(GetContainerProjectIdentity(container), node.ComposeProjectIdentity,
+                        StringComparison.Ordinal));
 
             if (node.ComposeContainerNumber > 0)
             {
@@ -903,11 +1100,14 @@ namespace DockerDiagram.ViewModels
             }
 
             var matches = candidates
-                .OrderBy(container => container.ComposeContainerNumber)
                 .Take(2)
                 .ToList();
             return matches.Count == 1 ? matches[0] : null;
         }
+
+        private static string GetContainerProjectIdentity(DockerContainer container) =>
+            DockerComposeProject.CreateIdentityKey(NormalizeProjectSource(container.ProjectSource),
+                container.ComposeProjectName, container.ComposeWorkingDirectory, container.ComposeConfigFiles);
 
         internal async Task DeleteContainerItemAsync(object? param)
         {

@@ -18,8 +18,7 @@ namespace DockerDiagram.Views
 
         public StackTemplateDialog(
             IDialogService dialogService,
-            StackTemplateDefinition template,
-            string? suggestedProjectName = null)
+            StackTemplateDefinition template)
         {
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
             _template = template ?? throw new ArgumentNullException(nameof(template));
@@ -28,9 +27,7 @@ namespace DockerDiagram.Views
             TemplateNameText.Text = template.Name;
             TemplateDescriptionText.Text = template.Description;
             TemplateSummaryText.Text = template.ResourceSummary;
-            ProjectNameBox.Text = string.IsNullOrWhiteSpace(suggestedProjectName)
-                ? template.DefaultProjectName
-                : suggestedProjectName;
+            ProjectNameBox.Text = template.DefaultProjectName;
 
             try
             {
@@ -135,7 +132,7 @@ namespace DockerDiagram.Views
             DeploymentOptions = new StackTemplateDeploymentOptions
             {
                 ProjectName = projectName,
-                DeployToDocker = DeployToDockerCheckBox.IsChecked == true,
+                DeployToDocker = true,
                 Variables = values
             };
 

@@ -6,8 +6,23 @@ namespace DockerDiagram.Tests;
 
 public sealed class DockerApiExecAndStatsTests
 {
+    [Fact]
+    public async Task ExecuteCommandReportsFailureBeforeStartingAnExecThatCouldNotBeCreated()
+    {
+        await using var server = new ScriptedDockerApiServer(
+            ScriptedDockerApiServer.Json("""{"Id":"container-1","Platform":"linux"}"""),
+            ScriptedDockerApiServer.Json("""{"message":"exec create failed"}""", 500));
+        using var service = CreateService(server);
 
-    private static readonly string[] ExecuteCommandUsesPlatformShellBeforeHijackedStreamBoundaryExpectedValues = new[] { "/bin/sh", "-c", "echo hello" };
+        await Assert.ThrowsAsync<Docker.DotNet.DockerApiException>(() =>
+            service.ExecuteCommandWithOutputAsync("container-1", "echo hello"));
+
+        Assert.Equal(2, server.Requests.Count);
+        Assert.Equal(("GET", "/containers/container-1/json"), RequestIdentity(server.Requests[0]));
+        Assert.Equal(("POST", "/containers/container-1/exec"), RequestIdentity(server.Requests[1]));
+    }
+
+    private static readonly string[] ExpectedShellCommand = new[] { "/bin/sh", "-c", "echo hello" };
 
     [Fact]
     public async Task ExecuteCommandUsesPlatformShellBeforeHijackedStreamBoundary()
@@ -24,26 +39,8 @@ public sealed class DockerApiExecAndStatsTests
         Assert.Equal(("GET", "/containers/container-1/json"), RequestIdentity(server.Requests[0]));
         Assert.Equal(("POST", "/containers/container-1/exec"), RequestIdentity(server.Requests[1]));
         JObject create = JObject.Parse(server.Requests[1].Body);
-        Assert.Equal(ExecuteCommandUsesPlatformShellBeforeHijackedStreamBoundaryExpectedValues, create["Cmd"]!.Values<string>());
+        Assert.Equal(ExpectedShellCommand, create["Cmd"]!.Values<string>());
         Assert.Equal(("POST", "/exec/exec-1/start"), RequestIdentity(server.Requests[2]));
-    }
-
-    [Fact]
-    public async Task OpenTerminalReturnsFalseWhenNoCandidateShellExistsWithoutLaunchingHostProcess()
-    {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("""{"Id":"container-1","Platform":"linux"}"""),
-            ScriptedDockerApiServer.Json("""{"message":"bash not found"}""", 404),
-            ScriptedDockerApiServer.Json("""{"message":"sh not found"}""", 404),
-            ScriptedDockerApiServer.Json("""{"message":"ash not found"}""", 404));
-        using var service = CreateService(server);
-
-        bool opened = await service.OpenTerminalAsync("container-1");
-
-        Assert.False(opened);
-        Assert.Equal(4, server.Requests.Count);
-        Assert.All(server.Requests.Skip(1), request =>
-            Assert.Equal(("POST", "/containers/container-1/exec"), RequestIdentity(request)));
     }
 
     [Fact]

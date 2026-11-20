@@ -30,7 +30,8 @@ namespace DockerDiagram.Views
 
         public NetworkDialog(
             IDialogService dialogService,
-            NetworkDialogMode mode = NetworkDialogMode.DockerNetwork)
+            NetworkDialogMode mode = NetworkDialogMode.DockerNetwork,
+            NetworkCreateOptions? initialOptions = null)
         {
             InitializeComponent();
             _dialogService = dialogService;
@@ -38,14 +39,41 @@ namespace DockerDiagram.Views
 
             if (_mode == NetworkDialogMode.SwarmOverlay)
             {
-                Title = "Create Swarm Overlay Network";
+                Title = "Swarm 오버레이 네트워크 설계";
                 overlayDriverItem.Visibility = Visibility.Visible;
                 SelectDriver("overlay");
                 cmbDriver.IsEnabled = false;
                 chkAttachable.IsChecked = true;
-                btnCreate.Content = "Create Overlay";
+                btnCreate.Content = "시트에 추가";
                 btnCreate.Width = 110;
-                txtComposeName.ToolTip = "For External, enter the existing Docker overlay network name";
+                txtComposeName.ToolTip = "외부 네트워크이면 기존 Docker 오버레이 네트워크 이름을 입력하세요.";
+            }
+
+            if (initialOptions != null)
+            {
+                Title = _mode == NetworkDialogMode.SwarmOverlay
+                    ? "Swarm 오버레이 네트워크 설계 편집"
+                    : "네트워크 설계 편집";
+                btnCreate.Content = "적용";
+                txtName.Text = initialOptions.Name;
+                SelectDriver(initialOptions.Driver);
+                txtSubnet.Text = initialOptions.Subnet;
+                txtGateway.Text = initialOptions.Gateway;
+                txtIpRange.Text = initialOptions.IpRange;
+                chkInternal.IsChecked = initialOptions.Internal;
+                chkAttachable.IsChecked = initialOptions.Attachable;
+                chkEnableIPv6.IsChecked = initialOptions.EnableIPv6;
+                chkExternal.IsChecked = initialOptions.External;
+                txtComposeName.Text = initialOptions.ComposeNetworkName;
+                txtLabels.Text = FormatKeyValueLines(initialOptions.Labels);
+                txtDriverOptions.Text = FormatKeyValueLines(initialOptions.DriverOptions);
+                txtAuxAddresses.Text = FormatKeyValueLines(initialOptions.AuxAddresses);
+                if (initialOptions.DriverOptions.TryGetValue("parent", out string? parent))
+                    txtParentInterface.Text = parent;
+                if (initialOptions.DriverOptions.TryGetValue("macvlan_mode", out string? macvlanMode))
+                    SelectComboValue(cmbMacvlanMode, macvlanMode);
+                if (initialOptions.DriverOptions.TryGetValue("ipvlan_mode", out string? ipvlanMode))
+                    SelectComboValue(cmbIpvlanMode, ipvlanMode);
             }
 
             UpdateDriverSpecificOptions();
@@ -145,6 +173,17 @@ namespace DockerDiagram.Views
         private static string GetComboBoxContent(ComboBox comboBox)
         {
             return (comboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
+        }
+
+        private static string FormatKeyValueLines(IReadOnlyDictionary<string, string> values) =>
+            string.Join(Environment.NewLine, values.Select(pair => $"{pair.Key}={pair.Value}"));
+
+        private static void SelectComboValue(ComboBox comboBox, string value)
+        {
+            ComboBoxItem? item = comboBox.Items.OfType<ComboBoxItem>().FirstOrDefault(candidate =>
+                string.Equals(candidate.Content?.ToString(), value, System.StringComparison.OrdinalIgnoreCase));
+            if (item != null)
+                comboBox.SelectedItem = item;
         }
     }
 }

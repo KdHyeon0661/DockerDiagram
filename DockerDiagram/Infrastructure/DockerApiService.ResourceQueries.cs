@@ -33,6 +33,7 @@ namespace DockerDiagram.Infrastructure
                             Id = repoTag,
                             Repository = repository,
                             Tag = tag,
+                            Digest = img.ID,
                             Size = img.Size
                         });
                     }
@@ -45,6 +46,7 @@ namespace DockerDiagram.Infrastructure
                         Id = img.ID, // 태그가 없으므로 도커 고유의 해시 ID(sha256)를 발급
                         Repository = "<none>",
                         Tag = "<none>",
+                        Digest = img.ID,
                         Size = img.Size
                     });
                 }
@@ -59,9 +61,10 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 도커 엔진에 생성된 물리적 볼륨(Volume) 목록을 조회합니다.
         /// </summary>
-        public async Task<List<DockerVolume>> GetVolumesAsync()
+        public async Task<List<DockerVolume>> GetVolumesAsync(
+            CancellationToken cancellationToken = default)
         {
-            var volumes = await _client.Volumes.ListAsync();
+            var volumes = await _client.Volumes.ListAsync(cancellationToken);
             return volumes.Volumes.Select(v =>
             {
                 var labels = CopyLabels(v.Labels);
@@ -92,9 +95,12 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 도커 엔진에 생성된 가상 네트워크 그룹 목록을 조회합니다.
         /// </summary>
-        public async Task<List<DockerNetworkGroup>> GetNetworksAsync() // 반환 타입 변경!
+        public async Task<List<DockerNetworkGroup>> GetNetworksAsync(
+            CancellationToken cancellationToken = default) // 반환 타입 변경!
         {
-            var networks = await _client.Networks.ListNetworksAsync();
+            var networks = await _client.Networks.ListNetworksAsync(
+                new NetworksListParameters(),
+                cancellationToken);
             return networks.Select(n =>
             {
                 var labels = CopyLabels(n.Labels);

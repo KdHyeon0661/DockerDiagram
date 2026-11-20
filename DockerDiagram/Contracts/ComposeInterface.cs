@@ -8,6 +8,25 @@ namespace DockerDiagram.Contracts
             string composeFilePath,
             ConnectionProfile profile,
             CancellationToken cancellationToken = default);
+
+        Task<ComposeCommandResult> UpTemplateAsync(
+            string composeFilePath,
+            string projectName,
+            ConnectionProfile profile,
+            IReadOnlyDictionary<string, string> environment,
+            CancellationToken cancellationToken = default);
+
+        Task<ComposeCommandResult> ListContainerIdsAsync(
+            string composeFilePath,
+            ConnectionProfile profile,
+            CancellationToken cancellationToken = default);
+
+        Task<ComposeCommandResult> DownTemplateAsync(
+            string composeFilePath,
+            string projectName,
+            ConnectionProfile profile,
+            IReadOnlyDictionary<string, string> environment,
+            CancellationToken cancellationToken = default);
     }
 
     public class ComposeCommandResult

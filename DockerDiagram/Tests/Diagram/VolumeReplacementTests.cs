@@ -10,7 +10,7 @@ namespace DockerDiagram.Tests;
 public sealed class VolumeReplacementTests
 {
 
-    private static readonly string[] ConnectVolumeCopyFailureRecreatesOriginalContainerExpectedValues = new[] { "existing:/existing" };
+    private static readonly string[] ExpectedOriginalBinds = new[] { "existing:/existing" };
 
     [Fact]
     public async Task ConnectVolumeUsesEffectiveDockerNameAndPreservesInspectConfiguration()
@@ -53,7 +53,7 @@ public sealed class VolumeReplacementTests
         Assert.False(success);
         Assert.Equal(2, docker.RecreateCount);
         Assert.Equal("replacement-2", container.ContainerId);
-        Assert.Equal(ConnectVolumeCopyFailureRecreatesOriginalContainerExpectedValues, docker.LastBinds);
+        Assert.Equal(ExpectedOriginalBinds, docker.LastBinds);
     }
 
     [Fact]

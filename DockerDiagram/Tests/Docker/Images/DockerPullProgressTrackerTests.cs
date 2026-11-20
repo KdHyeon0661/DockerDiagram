@@ -6,43 +6,35 @@ namespace DockerDiagram.Tests;
 public sealed class DockerPullProgressTrackerTests
 {
     [Fact]
-    public void UpdateWithoutLayerProgressReportsStatusWithoutInventingPercent()
+    public void UpdateTracksIndeterminateAggregateLayerAndErrorStates()
     {
         var tracker = new DockerPullProgressTracker();
 
-        DockerPullProgressSnapshot snapshot = tracker.Update(new JSONMessage
+        DockerPullProgressSnapshot indeterminate = tracker.Update(new JSONMessage
         {
             Status = "Pulling manifest"
         });
+        Assert.Equal("이미지 다운로드 중", indeterminate.Message);
+        Assert.Contains("Pulling manifest", indeterminate.DetailMessage, StringComparison.Ordinal);
+        Assert.Null(indeterminate.Percent);
 
-        Assert.Equal("Pulling manifest", snapshot.Message);
-        Assert.Null(snapshot.Percent);
-    }
+        tracker.Update(Message("layer-one", 50, 200));
+        DockerPullProgressSnapshot aggregate = tracker.Update(Message("layer-two", 150, 100));
+        Assert.Equal(50, aggregate.Percent);
+        Assert.Equal(25, aggregate.LargestLayerPercent);
+        Assert.Equal(25, aggregate.DisplayPercent);
+        Assert.Equal(150, aggregate.CurrentBytes);
+        Assert.Equal(300, aggregate.TotalBytes);
+        Assert.Equal(2, aggregate.ObservedLayerCount);
 
-    [Fact]
-    public void UpdateAggregatesProgressAcrossLayersAndClampsCompletedBytes()
-    {
-        var tracker = new DockerPullProgressTracker();
-        tracker.Update(Message("layer-one", 50, 100));
-
-        DockerPullProgressSnapshot snapshot = tracker.Update(Message("layer-two", 150, 100));
-
-        Assert.Equal(75, snapshot.Percent);
-        Assert.Contains("75%", snapshot.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void UpdatePrioritizesDockerErrorMessage()
-    {
-        var tracker = new DockerPullProgressTracker();
-
-        DockerPullProgressSnapshot snapshot = tracker.Update(new JSONMessage
+        DockerPullProgressSnapshot failed = tracker.Update(new JSONMessage
         {
             Status = "Downloading",
             ErrorMessage = "pull access denied"
         });
-
-        Assert.Equal("pull access denied", snapshot.Message);
+        Assert.Equal("이미지 다운로드 오류", failed.Message);
+        Assert.Contains("pull access denied", failed.DetailMessage, StringComparison.Ordinal);
+        Assert.DoesNotContain("Downloading", failed.DetailMessage, StringComparison.Ordinal);
     }
 
     private static JSONMessage Message(string id, long current, long total) => new()

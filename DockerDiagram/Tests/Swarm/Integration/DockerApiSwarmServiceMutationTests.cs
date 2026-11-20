@@ -7,10 +7,24 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiSwarmServiceMutationTests
 {
 
-    private static readonly string[] CreateServiceRequiresManagerPostsSpecAndReadsCreatedVersionExpectedValues = new[] { "registry digest unresolved" };
+    private static readonly string[] ExpectedCreateWarnings = new[] { "registry digest unresolved" };
 
     [Fact]
-    public async Task CreateServiceRequiresManagerPostsSpecAndReadsCreatedVersion()
+    public async Task CreateServiceEnforcesManagerRoleAndReadsCreatedVersion()
+    {
+        await CreateServiceRequiresManagerPostsSpecAndReadsCreatedVersion();
+        await CreateServiceRejectsWorkerConnectionBeforeMutation();
+    }
+
+    [Fact]
+    public async Task UpdateServicePreservesUnknownFieldsPortsAndOptimisticConcurrency()
+    {
+        await UpdateServiceUsesOptimisticVersionAndPreservesUnsupportedFields();
+        await UpdateServiceForwardsAutomaticHostUdpPublishedPort();
+        await UpdateServiceRejectsStaleVersionBeforePostingMutation();
+    }
+
+    private static async Task CreateServiceRequiresManagerPostsSpecAndReadsCreatedVersion()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
@@ -23,7 +37,7 @@ public sealed class DockerApiSwarmServiceMutationTests
 
         Assert.Equal("service-1", result.ServiceId);
         Assert.Equal(2ul, result.Version);
-        Assert.Equal(CreateServiceRequiresManagerPostsSpecAndReadsCreatedVersionExpectedValues, result.Warnings);
+        Assert.Equal(ExpectedCreateWarnings, result.Warnings);
         Assert.Equal(
             new[]
             {
@@ -38,8 +52,7 @@ public sealed class DockerApiSwarmServiceMutationTests
         Assert.Equal(3ul, body["Mode"]!["Replicated"]!.Value<ulong>("Replicas"));
     }
 
-    [Fact]
-    public async Task UpdateServiceUsesOptimisticVersionAndPreservesUnsupportedFields()
+    private static async Task UpdateServiceUsesOptimisticVersionAndPreservesUnsupportedFields()
     {
         string current = """
             {
@@ -83,8 +96,7 @@ public sealed class DockerApiSwarmServiceMutationTests
         Assert.True(body["FutureField"]!.Value<bool>("Keep"));
     }
 
-    [Fact]
-    public async Task UpdateServiceForwardsAutomaticHostUdpPublishedPort()
+    private static async Task UpdateServiceForwardsAutomaticHostUdpPublishedPort()
     {
         string current = """
             {
@@ -133,8 +145,7 @@ public sealed class DockerApiSwarmServiceMutationTests
         Assert.Null(port["PublishedPort"]);
     }
 
-    [Fact]
-    public async Task UpdateServiceRejectsStaleVersionBeforePostingMutation()
+    private static async Task UpdateServiceRejectsStaleVersionBeforePostingMutation()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
@@ -155,8 +166,7 @@ public sealed class DockerApiSwarmServiceMutationTests
         Assert.DoesNotContain(server.Requests, request => request.Method == "POST");
     }
 
-    [Fact]
-    public async Task CreateServiceRejectsWorkerConnectionBeforeMutation()
+    private static async Task CreateServiceRejectsWorkerConnectionBeforeMutation()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(WorkerInfo()));

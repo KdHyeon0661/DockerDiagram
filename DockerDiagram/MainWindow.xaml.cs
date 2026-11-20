@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Runtime.Versioning;
 using System.Threading;
@@ -115,11 +114,14 @@ namespace DockerDiagram
         private DispatcherTimer _autoSaveTimer;
         private readonly ApplicationLifetimeCoordinator _lifetime = new();
         private CancellationTokenSource? _dockerStartupCts;
-        private TaskCompletionSource<bool>? _dockerStartupPromptCompletion;
+        private Views.DockerStartupProgressWindow? _dockerStartupProgressWindow;
+        private readonly HashSet<IDockerService> _offlineRuntimeServices = new(
+            ReferenceEqualityComparer.Instance);
         private string? _recoveryFilePath;
         private long _recoveryEpoch;
         private int _autoSaveInProgress;
         private int _dockerHealthFailureCount;
+        private bool _startupConnectionCheckCompleted;
         private bool _disposed;
 
 
@@ -234,8 +236,9 @@ namespace DockerDiagram
 
         private void CleanupWindowResources()
         {
-            _dockerStartupPromptCompletion?.TrySetResult(false);
+            Views.DialogService.CloseLatestStackTemplateLog();
             _dockerStartupCts?.Cancel();
+            CloseDockerStartupProgressWindow();
             _dockerMonitorTimer.Stop();
             _dockerMonitorTimer.Tick -= DockerMonitorTimer_Tick;
             _autoSaveTimer.Stop();
@@ -272,7 +275,23 @@ namespace DockerDiagram
 
             Dispatcher.BeginInvoke(
                 DispatcherPriority.Loaded,
-                new Action(CenterActiveSheetIfNeeded));
+                new Action(HandleActiveSheetChangedAfterLayout));
+        }
+
+        private async void HandleActiveSheetChangedAfterLayout()
+        {
+            CenterActiveSheetIfNeeded();
+            if (!_startupConnectionCheckCompleted || _lifetime.Token.IsCancellationRequested)
+                return;
+
+            try
+            {
+                await CheckDockerStateAsync();
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warning("활성 세션 Docker 상태 확인 실패", ex);
+            }
         }
 
         private void CenterActiveSheetIfNeeded()
@@ -391,11 +410,14 @@ namespace DockerDiagram
                 // Docker 시작 상태 오버레이의 취소 버튼을 사용할 수 있도록
                 // 초기 파일 복원이 끝난 뒤에는 메인 창을 다시 활성화합니다.
                 IsEnabled = true;
-                bool dockerReady = await CheckDockerStateAsync();
-                await ViewModel.SheetManager.RestoreLiveStateAsync(
-                    dockerReady ? null : ViewModel.ActiveSheet?.DockerService);
+                // 시작/재연결은 연결 상태만 확인합니다. 런타임 조회는 사용자가
+                // 동기화 계획 또는 명시적 새로 고침을 요청할 때만 실행합니다.
+                await CheckDockerStateAsync(refreshRuntimeResources: false);
+                if (!IsLoaded || _lifetime.Token.IsCancellationRequested)
+                    return;
+                _startupConnectionCheckCompleted = true;
 
-                if (dockerReady && !_dockerMonitorTimer.IsEnabled) _dockerMonitorTimer.Start();
+                if (!_dockerMonitorTimer.IsEnabled) _dockerMonitorTimer.Start();
                 if (!_autoSaveTimer.IsEnabled) _autoSaveTimer.Start();
             }
             catch (Exception ex)
@@ -467,19 +489,28 @@ namespace DockerDiagram
         private async void DockerMonitorTimer_Tick(object? sender, EventArgs e)
         {
             SheetViewModel? activeSheet = ViewModel.ActiveSheet;
-            if (activeSheet?.Profile.Type != EndpointType.Local)
+            if (activeSheet?.RuntimeKind == RuntimeKind.Kubernetes ||
+                activeSheet?.Profile.Type != EndpointType.Local)
             {
                 _dockerHealthFailureCount = 0;
                 return;
             }
 
             _dockerMonitorTimer.Stop();
-            bool shouldContinue = true;
             try
             {
                 if (await activeSheet.DockerService.PingAsync())
                 {
                     _dockerHealthFailureCount = 0;
+                    bool wasOffline = _offlineRuntimeServices.Remove(activeSheet.DockerService) ||
+                                      ViewModel.SheetManager.ActiveWorkspace?.ConnectionState != RuntimeConnectionState.Connected;
+                    if (wasOffline)
+                    {
+                        await SetDockerAvailabilityAsync(
+                            activeSheet,
+                            available: true,
+                            refreshRuntimeResources: false);
+                    }
                     return;
                 }
 
@@ -487,22 +518,26 @@ namespace DockerDiagram
                 if (_dockerHealthFailureCount < DockerConnectionTiming.HealthFailureThreshold) return;
 
                 _dockerHealthFailureCount = 0;
-                shouldContinue = await CheckDockerStateAsync();
+                await SetDockerAvailabilityAsync(
+                    activeSheet,
+                    available: false,
+                    refreshRuntimeResources: false);
+                await CheckDockerStateAsync();
             }
             catch (Exception ex)
             {
-                shouldContinue = false;
                 AppLog.Warning("주기적 Docker 상태 확인 실패", ex);
-                if (!_lifetime.Token.IsCancellationRequested)
+                if (!_lifetime.Token.IsCancellationRequested && activeSheet != null)
                 {
-                    _dialogService.ShowError(
-                        $"Docker 상태를 확인하지 못했습니다.\n{ex.GetBaseException().Message}\n\nDocker 연결 없이 프로그램을 계속 사용합니다.",
-                        "Docker 상태 확인 실패");
+                    await SetDockerAvailabilityAsync(
+                        activeSheet,
+                        available: false,
+                        refreshRuntimeResources: false);
                 }
             }
             finally
             {
-                if (shouldContinue && !_lifetime.Token.IsCancellationRequested && IsLoaded)
+                if (!_lifetime.Token.IsCancellationRequested && IsLoaded)
                     _dockerMonitorTimer.Start();
             }
         }
@@ -510,205 +545,198 @@ namespace DockerDiagram
         /// <summary>
         /// 도커 엔진이 꺼져있음을 감지했을 때 사용자에게 알림을 띄우고, 승인 시 도커를 다시 실행시켜주는 자동 복구(Failover) 로직입니다.
         /// </summary>
-        private async Task<bool> CheckDockerStateAsync()
+        private async Task<bool> CheckDockerStateAsync(bool refreshRuntimeResources = false)
         {
             SheetViewModel? activeSheet = ViewModel.ActiveSheet;
-            if (activeSheet?.Profile.Type != EndpointType.Local) return true;
-            if (await activeSheet.DockerService.PingAsync()) return true;
-
-            bool dockerProcessRunning = DockerServiceHelper.IsDockerRunning();
-            string unavailableReason = dockerProcessRunning
-                ? "Docker Desktop 프로세스는 실행 중이지만 Docker 엔진이 응답하지 않습니다."
-                : "내 PC의 Docker Desktop이 종료되었습니다.";
-
-            bool result = await ShowDockerStartupPromptAsync(
-                dockerProcessRunning,
-                unavailableReason);
-
-            if (!result)
+            if (activeSheet == null) return true;
+            if (activeSheet.RuntimeKind == RuntimeKind.Kubernetes)
             {
-                HideDockerStartupOverlay();
-                return false;
-            }
-
-            using var startupCts = CancellationTokenSource.CreateLinkedTokenSource(
-                _lifetime.Token);
-            _dockerStartupCts = startupCts;
-            ShowDockerStartupOverlay();
-            var progress = new Progress<DockerStartupProgress>(UpdateDockerStartupProgress);
-
-            try
-            {
-                await DockerServiceHelper.StartDockerAsync(
-                    activeSheet.DockerService,
-                    progress,
-                    startupCts.Token);
-
-                if (DataContext is MainViewModel vm)
-                {
-                    DockerStartupPhaseText.Text = "Docker 연결 완료";
-                    DockerStartupDetailText.Text = "Docker 리소스를 최신 상태로 동기화하는 중입니다.";
-                    try
-                    {
-                        await vm.OnDockerStartedAsync();
-                    }
-                    catch (Exception syncException)
-                    {
-                        AppLog.Warning("Docker 시작 후 리소스 동기화 실패", syncException);
-                        HideDockerStartupOverlay();
-                        _dialogService.ShowError(
-                            $"Docker 엔진 연결은 완료되었지만 리소스 동기화에 실패했습니다.\n" +
-                            $"{syncException.GetBaseException().Message}",
-                            "Docker 동기화 실패");
-                    }
-                }
-
+                _dockerHealthFailureCount = 0;
                 return true;
             }
-            catch (OperationCanceledException) when (startupCts.IsCancellationRequested)
-            {
-                if (!_lifetime.Token.IsCancellationRequested)
-                {
-                    AppLog.Info("사용자가 Docker Desktop 시작 대기를 중지했습니다.");
-                    HideDockerStartupOverlay();
-                    _dialogService.ShowInfo(
-                        "Docker Desktop 시작 대기를 중지했습니다.\n프로그램은 Docker 연결 없이 계속 사용할 수 있습니다.",
-                        "Docker 대기 중지");
-                }
+            if (_dockerStartupCts != null)
                 return false;
+            if (activeSheet.Profile.Type != EndpointType.Local)
+            {
+                await SetDockerAvailabilityAsync(
+                    activeSheet,
+                    available: true,
+                    refreshRuntimeResources: refreshRuntimeResources);
+                return true;
+            }
+
+            bool isAvailable;
+            try
+            {
+                isAvailable = await activeSheet.DockerService.PingAsync();
             }
             catch (Exception ex)
             {
-                AppLog.Error("Docker Desktop 복구 실패", ex);
-                HideDockerStartupOverlay();
-                _dialogService.ShowError(
-                    $"Docker Desktop을 시작하지 못했습니다.\n{ex.GetBaseException().Message}\n\nDocker 연결 없이 프로그램을 계속 사용합니다.",
-                    "Docker 실행 실패");
-                return false;
+                isAvailable = false;
+                AppLog.WarningThrottled(
+                    "docker-startup-ping",
+                    "Docker 시작 상태 확인 실패",
+                    ex.GetBaseException());
             }
-            finally
+
+            if (isAvailable)
             {
-                if (ReferenceEquals(_dockerStartupCts, startupCts))
-                    _dockerStartupCts = null;
-                HideDockerStartupOverlay();
+                _offlineRuntimeServices.Remove(activeSheet.DockerService);
+                await SetDockerAvailabilityAsync(
+                    activeSheet,
+                    available: true,
+                    refreshRuntimeResources: refreshRuntimeResources);
+                return true;
             }
+
+            await SetDockerAvailabilityAsync(
+                activeSheet,
+                available: false,
+                refreshRuntimeResources: false);
+
+            if (_offlineRuntimeServices.Contains(activeSheet.DockerService))
+                return false;
+
+            while (!_lifetime.Token.IsCancellationRequested)
+            {
+                bool dockerProcessRunning = DockerServiceHelper.IsDockerRunning();
+                string unavailableReason = dockerProcessRunning
+                    ? "Docker Desktop 프로세스는 실행 중이지만 Docker 엔진이 응답하지 않습니다."
+                    : "내 PC의 Docker Desktop이 종료되었습니다.";
+
+                Views.DockerUnavailableChoice choice = ShowDockerStartupPrompt(
+                    dockerProcessRunning,
+                    unavailableReason);
+
+                if (choice != Views.DockerUnavailableChoice.Retry)
+                {
+                    _offlineRuntimeServices.Add(activeSheet.DockerService);
+                    if (choice == Views.DockerUnavailableChoice.Exit)
+                        Close();
+                    else if (choice == Views.DockerUnavailableChoice.Offline)
+                        ViewModel.SheetManager.EnterUnsynchronizedModeForUnavailableRuntime(activeSheet);
+                    return false;
+                }
+
+                using var startupCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    _lifetime.Token);
+                _dockerStartupCts = startupCts;
+                ShowDockerStartupProgressWindow();
+                var progress = new Progress<DockerStartupProgress>(UpdateDockerStartupProgress);
+
+                try
+                {
+                    await DockerServiceHelper.StartDockerAsync(
+                        activeSheet.DockerService,
+                        progress,
+                        startupCts.Token);
+
+                    _offlineRuntimeServices.Remove(activeSheet.DockerService);
+                    await SetDockerAvailabilityAsync(
+                        activeSheet,
+                        available: true,
+                        refreshRuntimeResources: false);
+
+                    return true;
+                }
+                catch (OperationCanceledException) when (startupCts.IsCancellationRequested)
+                {
+                    if (_lifetime.Token.IsCancellationRequested)
+                        return false;
+
+                    AppLog.Info("사용자가 Docker Desktop 시작 대기를 중지했습니다.");
+                    await SetDockerAvailabilityAsync(
+                        activeSheet,
+                        available: false,
+                        refreshRuntimeResources: false);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Error("Docker Desktop 복구 실패", ex);
+                    await SetDockerAvailabilityAsync(
+                        activeSheet,
+                        available: false,
+                        refreshRuntimeResources: false);
+                    _dialogService.ShowError(
+                        $"Docker Desktop을 시작하지 못했습니다.\n{ex.GetBaseException().Message}\n\n다시 연결하거나, 프로그램을 닫거나, 비동기화 모드로 전환해 주세요.",
+                        "Docker 실행 실패");
+                }
+                finally
+                {
+                    if (ReferenceEquals(_dockerStartupCts, startupCts))
+                        _dockerStartupCts = null;
+                    CloseDockerStartupProgressWindow();
+                }
+            }
+
+            return false;
         }
 
-        private async Task<bool> ShowDockerStartupPromptAsync(
+        private async Task SetDockerAvailabilityAsync(
+            SheetViewModel sheet,
+            bool available,
+            bool refreshRuntimeResources)
+        {
+            ViewModel.SheetManager.SetRuntimeConnectionState(
+                sheet.DockerService,
+                available ? RuntimeConnectionState.Connected : RuntimeConnectionState.Disconnected,
+                available
+                    ? string.Empty
+                    : "Docker 연결이 끊겼습니다. 다시 연결하거나 비동기화 모드로 전환하세요.",
+                sheet.RuntimeKind);
+            await ViewModel.SetDockerRuntimeAvailabilityAsync(
+                available,
+                refreshRuntimeResources);
+        }
+
+        private Views.DockerUnavailableChoice ShowDockerStartupPrompt(
             bool dockerProcessRunning,
             string unavailableReason)
         {
-            var completion = new TaskCompletionSource<bool>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            _dockerStartupPromptCompletion = completion;
-
-            DockerStartupTitleText.Text = dockerProcessRunning
-                ? "Docker Engine 응답 없음"
-                : "Docker Desktop이 꺼져 있습니다";
-            DockerStartupPhaseText.Text = unavailableReason;
-            DockerStartupDetailText.Text = dockerProcessRunning
-                ? "Docker Desktop은 실행 중이지만 엔진 연결이 아직 준비되지 않았습니다. 준비 상태를 계속 확인할 수 있습니다."
-                : "Docker Desktop을 실행하고 엔진 연결이 준비될 때까지 이 화면에서 상태를 확인할 수 있습니다.";
-            DockerStartupStartButton.Content = dockerProcessRunning
-                ? "준비 상태 확인"
-                : "Docker Desktop 실행";
-            SetDockerStartupStatus("연결 필요", isReady: false);
-            DockerStartupPromptPanel.Visibility = Visibility.Visible;
-            DockerStartupProgressPanel.Visibility = Visibility.Collapsed;
-            DockerStartupPromptActions.Visibility = Visibility.Visible;
-            DockerStartupProgressActions.Visibility = Visibility.Collapsed;
-            DockerStartupCancelButton.IsEnabled = true;
-            DockerStartupOverlay.Visibility = Visibility.Visible;
-
-            try
+            var dialog = new Views.DockerUnavailableWindow(
+                dockerProcessRunning,
+                unavailableReason)
             {
-                return await completion.Task.WaitAsync(_lifetime.Token);
-            }
-            catch (OperationCanceledException) when (_lifetime.Token.IsCancellationRequested)
-            {
-                return false;
-            }
-            finally
-            {
-                if (ReferenceEquals(_dockerStartupPromptCompletion, completion))
-                    _dockerStartupPromptCompletion = null;
-            }
+                Owner = this
+            };
+            dialog.ShowDialog();
+            return dialog.Choice;
         }
 
-        private void ShowDockerStartupOverlay()
+        private void ShowDockerStartupProgressWindow()
         {
-            DockerStartupTitleText.Text = "Docker Desktop 시작 중";
-            DockerStartupPhaseText.Text = "Docker 상태 확인 중";
-            DockerStartupDetailText.Text = "Docker 엔진 응답을 확인하고 있습니다.";
-            DockerStartupElapsedText.Text = "경과 시간 0:00";
-            SetDockerStartupStatus("시작 중", isReady: false);
-            DockerStartupPromptPanel.Visibility = Visibility.Collapsed;
-            DockerStartupProgressPanel.Visibility = Visibility.Visible;
-            DockerStartupPromptActions.Visibility = Visibility.Collapsed;
-            DockerStartupProgressActions.Visibility = Visibility.Visible;
-            DockerStartupCancelButton.IsEnabled = true;
-            DockerStartupOverlay.Visibility = Visibility.Visible;
+            CloseDockerStartupProgressWindow();
+            var window = new Views.DockerStartupProgressWindow
+            {
+                Owner = this
+            };
+            window.CancellationRequested += DockerStartupProgressWindow_CancellationRequested;
+            _dockerStartupProgressWindow = window;
+            window.Show();
+            IsEnabled = false;
+            window.Activate();
         }
 
-        private void HideDockerStartupOverlay()
+        private void CloseDockerStartupProgressWindow()
         {
-            DockerStartupOverlay.Visibility = Visibility.Collapsed;
-            DockerStartupCancelButton.IsEnabled = true;
+            Views.DockerStartupProgressWindow? window = _dockerStartupProgressWindow;
+            _dockerStartupProgressWindow = null;
+            if (window == null)
+                return;
+            window.CancellationRequested -= DockerStartupProgressWindow_CancellationRequested;
+            window.CloseAfterOperation();
+            if (!_disposed && !_lifetime.Token.IsCancellationRequested && IsLoaded)
+                IsEnabled = true;
         }
 
         private void UpdateDockerStartupProgress(DockerStartupProgress progress)
         {
-            DockerStartupPhaseText.Text = progress.Phase switch
-            {
-                DockerStartupPhase.Checking => "Docker 상태 확인 중",
-                DockerStartupPhase.Launching => "Docker Desktop 실행 중",
-                DockerStartupPhase.ProcessRunning => "Docker Desktop 프로세스 실행 중",
-                DockerStartupPhase.WaitingForEngine => "Docker 엔진 준비 중",
-                DockerStartupPhase.Ready => "Docker 연결 완료",
-                _ => "Docker 상태 확인 중"
-            };
-            DockerStartupTitleText.Text = progress.Phase == DockerStartupPhase.Ready
-                ? "Docker 연결 완료"
-                : "Docker Desktop 시작 중";
-            DockerStartupDetailText.Text = progress.Message;
-            DockerStartupElapsedText.Text = $"경과 시간 {FormatElapsed(progress.Elapsed)}";
-            SetDockerStartupStatus(
-                progress.Phase == DockerStartupPhase.Ready ? "연결됨" : "시작 중",
-                progress.Phase == DockerStartupPhase.Ready);
+            _dockerStartupProgressWindow?.UpdateProgress(progress);
         }
 
-        private void SetDockerStartupStatus(string text, bool isReady)
+        private void DockerStartupProgressWindow_CancellationRequested(object? sender, EventArgs e)
         {
-            DockerStartupStatusText.Text = text;
-            DockerStartupStatusBadge.Background = (Brush)FindResource(
-                isReady ? "DialogSuccessSurfaceBrush" : "DialogWarningSurfaceBrush");
-            DockerStartupStatusBadge.BorderBrush = (Brush)FindResource(
-                isReady ? "DialogSuccessBorderBrush" : "DialogWarningBorderBrush");
-            DockerStartupStatusText.Foreground = (Brush)FindResource(
-                isReady ? "DialogSuccessTextBrush" : "DialogWarningTextBrush");
-        }
-
-        private static string FormatElapsed(TimeSpan elapsed) =>
-            elapsed.TotalHours >= 1
-                ? elapsed.ToString(@"h\:mm\:ss", CultureInfo.InvariantCulture)
-                : elapsed.ToString(@"m\:ss", CultureInfo.InvariantCulture);
-
-        private void DockerStartupCancel_Click(object sender, RoutedEventArgs e)
-        {
-            DockerStartupCancelButton.IsEnabled = false;
-            DockerStartupPhaseText.Text = "대기 중지 중";
-            DockerStartupDetailText.Text = "진행 중인 Docker 상태 확인을 중지하고 있습니다.";
             _dockerStartupCts?.Cancel();
-        }
-
-        private void DockerStartupStart_Click(object sender, RoutedEventArgs e)
-        {
-            _dockerStartupPromptCompletion?.TrySetResult(true);
-        }
-
-        private void DockerStartupOffline_Click(object sender, RoutedEventArgs e)
-        {
-            _dockerStartupPromptCompletion?.TrySetResult(false);
         }
 
         // --- 좌표 변환 헬퍼 ---
@@ -762,6 +790,13 @@ namespace DockerDiagram
         /// </summary>
         private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            if (ViewModel.ActiveSheet?.IsDiagramInteractionLocked == true)
+            {
+                if (e.Key == Key.Delete)
+                    e.Handled = true;
+                return;
+            }
+
             if (e.Key == Key.Escape && CancelAreaDrawingMode())
             {
                 e.Handled = true;

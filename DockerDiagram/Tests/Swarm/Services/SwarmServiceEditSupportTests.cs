@@ -7,12 +7,18 @@ namespace DockerDiagram.Tests;
 public sealed class SwarmServiceEditSupportTests
 {
 
-    private static readonly string[] FormRoundTripPreservesHiddenCommandNetworkAndVolumeOptionsExpectedValues = new[] { "web" };
-    private static readonly string[] FormRoundTripUsesEditedCommandWhenExecutableChangesExpectedValues = new[] { "/new" };
-    private static readonly string[] ReaderMapsCompleteInspectResponseExpectedValues = new[] { "/app/start", "--safe" };
+    private static readonly string[] ExpectedNetworkAliases = new[] { "web" };
+    private static readonly string[] ExpectedEditedCommand = new[] { "/new" };
+    private static readonly string[] ExpectedInspectCommand = new[] { "/app/start", "--safe" };
 
     [Fact]
-    public void ReaderMapsCompleteInspectResponse()
+    public void ServiceEditRoundTripMapsRuntimeStateAndPreservesHiddenOptions()
+    {
+        ReaderMapsCompleteInspectResponse();
+        FormRoundTripPreservesHiddenCommandNetworkAndVolumeOptions();
+    }
+
+    private static void ReaderMapsCompleteInspectResponse()
     {
         JObject inspect = JObject.Parse("""
         {
@@ -79,7 +85,7 @@ public sealed class SwarmServiceEditSupportTests
         Assert.Equal("service-123", result.ServiceId);
         Assert.Equal(17UL, result.Version);
         Assert.Equal(3UL, result.Spec.Replicas);
-        Assert.Equal(ReaderMapsCompleteInspectResponseExpectedValues, result.Spec.Command);
+        Assert.Equal(ExpectedInspectCommand, result.Spec.Command);
         Assert.Equal(TimeSpan.FromSeconds(2.5), result.Spec.RestartPolicy.Delay);
         Assert.Equal(SwarmUpdateFailureAction.Rollback, result.Spec.UpdatePolicy.FailureAction);
         Assert.Equal(SwarmUpdateOrder.StartFirst, result.Spec.UpdatePolicy.Order);
@@ -88,12 +94,7 @@ public sealed class SwarmServiceEditSupportTests
         Assert.Equal("database", result.Spec.Mounts[0].VolumeLabels!["purpose"]);
         Assert.Equal("true", result.Spec.Networks[0].DriverOptions!["encrypted"]);
         Assert.Equal(8443U, result.Spec.PublishedPorts[0].PublishedPort);
-    }
-
-    [Fact]
-    public void ReaderGlobalModeUsesNullReplicasAndDefaults()
-    {
-        JObject inspect = JObject.Parse("""
+        JObject global = JObject.Parse("""
         {
           "ID": "agent",
           "Version": { "Index": 2 },
@@ -104,18 +105,7 @@ public sealed class SwarmServiceEditSupportTests
           }
         }
         """);
-
-        SwarmServiceEditSnapshot result = SwarmServiceSpecReader.Read(inspect);
-
-        Assert.Equal(SwarmServiceModeKind.Global, result.Spec.Mode);
-        Assert.Null(result.Spec.Replicas);
-        Assert.Equal(1UL, result.Spec.UpdatePolicy.Parallelism);
-    }
-
-    [Fact]
-    public void ReaderRequiresVersionForOptimisticConcurrency()
-    {
-        JObject inspect = JObject.Parse("""
+        JObject missingVersion = JObject.Parse("""
         {
           "ID": "web",
           "Spec": {
@@ -126,11 +116,14 @@ public sealed class SwarmServiceEditSupportTests
         }
         """);
 
-        Assert.Throws<InvalidOperationException>(() => SwarmServiceSpecReader.Read(inspect));
+        SwarmServiceEditSnapshot globalResult = SwarmServiceSpecReader.Read(global);
+        Assert.Equal(SwarmServiceModeKind.Global, globalResult.Spec.Mode);
+        Assert.Null(globalResult.Spec.Replicas);
+        Assert.Equal(1UL, globalResult.Spec.UpdatePolicy.Parallelism);
+        Assert.Throws<InvalidOperationException>(() => SwarmServiceSpecReader.Read(missingVersion));
     }
 
-    [Fact]
-    public void FormRoundTripPreservesHiddenCommandNetworkAndVolumeOptions()
+    private static void FormRoundTripPreservesHiddenCommandNetworkAndVolumeOptions()
     {
         var original = new SwarmServiceSpecOptions
         {
@@ -142,7 +135,7 @@ public sealed class SwarmServiceEditSupportTests
             {
                 new SwarmNetworkAttachmentOptions(
                     "frontend",
-                    FormRoundTripPreservesHiddenCommandNetworkAndVolumeOptionsExpectedValues,
+                    ExpectedNetworkAliases,
                     new Dictionary<string, string> { ["encrypted"] = "true" })
             },
             Mounts = new[]
@@ -167,12 +160,8 @@ public sealed class SwarmServiceEditSupportTests
         Assert.Equal("local", preserved.Mounts[0].VolumeDriver);
         Assert.Equal("nfs", preserved.Mounts[0].VolumeDriverOptions!["type"]);
         Assert.Equal("database", preserved.Mounts[0].VolumeLabels!["purpose"]);
-    }
 
-    [Fact]
-    public void FormRoundTripUsesEditedCommandWhenExecutableChanges()
-    {
-        var original = new SwarmServiceSpecOptions
+        var commandOriginal = new SwarmServiceSpecOptions
         {
             Name = "web",
             Image = "nginx",
@@ -185,8 +174,9 @@ public sealed class SwarmServiceEditSupportTests
             Command = new[] { "/new" }
         };
 
-        SwarmServiceSpecOptions result = SwarmServiceEditFormatter.PreserveHiddenSettings(original, edited);
+        SwarmServiceSpecOptions editedResult =
+            SwarmServiceEditFormatter.PreserveHiddenSettings(commandOriginal, edited);
 
-        Assert.Equal(FormRoundTripUsesEditedCommandWhenExecutableChangesExpectedValues, result.Command);
+        Assert.Equal(ExpectedEditedCommand, editedResult.Command);
     }
 }

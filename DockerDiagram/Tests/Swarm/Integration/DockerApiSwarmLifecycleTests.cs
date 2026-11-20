@@ -7,11 +7,31 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiSwarmLifecycleTests
 {
 
-    private static readonly string[] JoinNormalizesManagersAndDoesNotExposeTokenOutsideRequestBodyExpectedValues1 = new[] { " 10.0.0.2:2377 ", "10.0.0.2:2377" };
-    private static readonly string[] JoinNormalizesManagersAndDoesNotExposeTokenOutsideRequestBodyExpectedValues2 = new[] { "10.0.0.2:2377" };
+    private static readonly string[] JoinManagerInputs = new[] { " 10.0.0.2:2377 ", "10.0.0.2:2377" };
+    private static readonly string[] ExpectedRemoteManagers = new[] { "10.0.0.2:2377" };
 
     [Fact]
-    public async Task StateQueryMapsDockerInfoResponse()
+    public async Task StateAndInitializeFollowDockerLifecycleContract()
+    {
+        await StateQueryMapsDockerInfoResponse();
+        await InitializeRequiresInactiveStateAndPostsValidatedOptions();
+    }
+
+    [Fact]
+    public async Task JoinAndTokenQueriesNormalizeInputsAndKeepSecretsRedacted()
+    {
+        await JoinNormalizesManagersAndDoesNotExposeTokenOutsideRequestBody();
+        await ManagerTokenQueryRequiresManagerAndMapsBothTokens();
+    }
+
+    [Fact]
+    public async Task LeaveAndCancellationRespectSafeRequestBoundaries()
+    {
+        await WorkerLeaveUsesNonForcedDockerRequest();
+        await PreCanceledInitializeDoesNotReachDocker();
+    }
+
+    private static async Task StateQueryMapsDockerInfoResponse()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()));
@@ -25,8 +45,7 @@ public sealed class DockerApiSwarmLifecycleTests
         Assert.Equal(("GET", "/info"), RequestIdentity(server.Requests[0]));
     }
 
-    [Fact]
-    public async Task InitializeRequiresInactiveStateAndPostsValidatedOptions()
+    private static async Task InitializeRequiresInactiveStateAndPostsValidatedOptions()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(InactiveInfo()),
@@ -52,8 +71,7 @@ public sealed class DockerApiSwarmLifecycleTests
         Assert.True(body.Value<bool>("AutoLockManagers"));
     }
 
-    [Fact]
-    public async Task JoinNormalizesManagersAndDoesNotExposeTokenOutsideRequestBody()
+    private static async Task JoinNormalizesManagersAndDoesNotExposeTokenOutsideRequestBody()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(InactiveInfo()),
@@ -62,7 +80,7 @@ public sealed class DockerApiSwarmLifecycleTests
 
         await service.JoinSwarmAsync(new SwarmJoinOptions
         {
-            RemoteManagerAddresses = JoinNormalizesManagersAndDoesNotExposeTokenOutsideRequestBodyExpectedValues1,
+            RemoteManagerAddresses = JoinManagerInputs,
             JoinToken = " SWMTKN-secret ",
             ListenAddress = "0.0.0.0:2377",
             AdvertiseAddress = "10.0.0.3:2377"
@@ -70,13 +88,12 @@ public sealed class DockerApiSwarmLifecycleTests
 
         Assert.Equal(("POST", "/swarm/join"), RequestIdentity(server.Requests[1]));
         JObject body = JObject.Parse(server.Requests[1].Body);
-        Assert.Equal(JoinNormalizesManagersAndDoesNotExposeTokenOutsideRequestBodyExpectedValues2, body["RemoteAddrs"]!.Values<string>());
+        Assert.Equal(ExpectedRemoteManagers, body["RemoteAddrs"]!.Values<string>());
         Assert.Equal("SWMTKN-secret", body.Value<string>("JoinToken"));
         Assert.DoesNotContain("SWMTKN-secret", service.CurrentProfile.ToString(), StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task ManagerTokenQueryRequiresManagerAndMapsBothTokens()
+    private static async Task ManagerTokenQueryRequiresManagerAndMapsBothTokens()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
@@ -98,8 +115,7 @@ public sealed class DockerApiSwarmLifecycleTests
         Assert.Equal(("GET", "/swarm"), RequestIdentity(server.Requests[1]));
     }
 
-    [Fact]
-    public async Task WorkerLeaveUsesNonForcedDockerRequest()
+    private static async Task WorkerLeaveUsesNonForcedDockerRequest()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(WorkerInfo()),
@@ -114,8 +130,7 @@ public sealed class DockerApiSwarmLifecycleTests
         Assert.DoesNotContain("force=true", request.Target, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public async Task PreCanceledInitializeDoesNotReachDocker()
+    private static async Task PreCanceledInitializeDoesNotReachDocker()
     {
         await using var server = new ScriptedDockerApiServer();
         using var service = CreateService(server);

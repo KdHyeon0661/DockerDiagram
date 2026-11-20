@@ -10,12 +10,42 @@ namespace DockerDiagram.Infrastructure
     {
         private static readonly TimeSpan CommandTimeout = ContainerCreationTiming.ComposeCommandTimeout;
 
-        public async Task<ComposeCommandResult> UpAsync(
+        public Task<ComposeCommandResult> UpAsync(
             string composeFilePath,
             ConnectionProfile profile,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default) =>
+            RunCommandAsync(CreateStartInfo(composeFilePath, profile), "up", cancellationToken);
+
+        public Task<ComposeCommandResult> UpTemplateAsync(
+            string composeFilePath,
+            string projectName,
+            ConnectionProfile profile,
+            IReadOnlyDictionary<string, string> environment,
+            CancellationToken cancellationToken = default) =>
+            RunCommandAsync(CreateStartInfo(composeFilePath, profile, projectName, environment), "up", cancellationToken);
+
+        public Task<ComposeCommandResult> ListContainerIdsAsync(
+            string composeFilePath,
+            ConnectionProfile profile,
+            CancellationToken cancellationToken = default) =>
+            RunCommandAsync(CreateStartInfo(composeFilePath, profile,
+                command: ["ps", "--all", "--quiet", "--no-trunc", "--orphans=false"]), "ps", cancellationToken);
+
+        public Task<ComposeCommandResult> DownTemplateAsync(
+            string composeFilePath,
+            string projectName,
+            ConnectionProfile profile,
+            IReadOnlyDictionary<string, string> environment,
+            CancellationToken cancellationToken = default) =>
+            RunCommandAsync(CreateStartInfo(composeFilePath, profile, projectName, environment,
+                ["down"]), "down", cancellationToken);
+
+        private static async Task<ComposeCommandResult> RunCommandAsync(
+            ProcessStartInfo startInfo,
+            string command,
+            CancellationToken cancellationToken)
         {
-            ProcessStartInfo startInfo = CreateStartInfo(composeFilePath, profile);
+            cancellationToken.ThrowIfCancellationRequested();
             using var process = new Process { StartInfo = startInfo };
             using var timeout = new CancellationTokenSource(CommandTimeout);
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(
@@ -38,7 +68,10 @@ namespace DockerDiagram.Infrastructure
                 try
                 {
                     if (!process.HasExited)
+                    {
                         process.Kill(entireProcessTree: true);
+                        await process.WaitForExitAsync(CancellationToken.None);
+                    }
                 }
                 catch (Exception killException)
                 {
@@ -49,7 +82,7 @@ namespace DockerDiagram.Infrastructure
                     throw;
 
                 throw new TimeoutException(
-                    $"docker compose up이 {CommandTimeout.TotalMinutes:0}분 안에 완료되지 않아 중단했습니다.");
+                    $"docker compose {command} 명령이 {CommandTimeout.TotalMinutes:0}분 안에 완료되지 않아 중단했습니다.");
             }
 
             return new ComposeCommandResult
@@ -63,7 +96,10 @@ namespace DockerDiagram.Infrastructure
 
         internal static ProcessStartInfo CreateStartInfo(
             string composeFilePath,
-            ConnectionProfile profile)
+            ConnectionProfile profile,
+            string? templateProject = null,
+            IReadOnlyDictionary<string, string>? templateEnvironment = null,
+            IReadOnlyList<string>? command = null)
         {
             if (string.IsNullOrWhiteSpace(composeFilePath) || !File.Exists(composeFilePath))
                 throw new FileNotFoundException("Compose 파일을 찾을 수 없습니다.", composeFilePath);
@@ -78,11 +114,22 @@ namespace DockerDiagram.Infrastructure
                 WorkingDirectory = Path.GetDirectoryName(composeFilePath)
             };
             startInfo.ArgumentList.Add("compose");
+            if (templateProject != null)
+            {
+                startInfo.ArgumentList.Add("--project-name");
+                startInfo.ArgumentList.Add(templateProject);
+            }
             startInfo.ArgumentList.Add("-f");
             startInfo.ArgumentList.Add(composeFilePath);
-            startInfo.ArgumentList.Add("up");
-            startInfo.ArgumentList.Add("-d");
+            command ??= templateProject == null ? ["up", "-d"] : ["up", "-d", "--no-recreate"];
+            foreach (string argument in command)
+                startInfo.ArgumentList.Add(argument);
             DockerCliTargetEnvironment.Apply(startInfo, profile);
+            if (templateEnvironment != null)
+            {
+                foreach ((string key, string value) in templateEnvironment)
+                    startInfo.Environment[key] = value;
+            }
             return startInfo;
         }
     }

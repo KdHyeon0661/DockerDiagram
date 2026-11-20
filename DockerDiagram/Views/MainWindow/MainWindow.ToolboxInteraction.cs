@@ -27,6 +27,13 @@ namespace DockerDiagram
             var border = sender as Border;
             string typeStr = border?.Tag?.ToString() ?? "";
 
+            if (typeStr is "Container" or "Volume" or "Internet" or "Network" or "Group" &&
+                !EnsureDockerEngineDesignRuntime())
+            {
+                e.Handled = true;
+                return;
+            }
+
             if (typeStr is "SwarmOverlayNetwork" or "SwarmGroup")
             {
                 _pendingExistingNetwork = null;
@@ -166,6 +173,13 @@ namespace DockerDiagram
                 var border = sender as Border;
                 string typeStr = border?.Tag?.ToString() ?? "";
 
+                if (typeStr is "Container" or "Volume" or "Internet" or "Network" or "Group" &&
+                    !EnsureDockerEngineDesignRuntime())
+                {
+                    e.Handled = true;
+                    return;
+                }
+
                 if (typeStr is "Network" or "Group" or "SwarmOverlayNetwork" or "SwarmGroup") return;
 
                 var vm = DataContext as MainViewModel;
@@ -205,7 +219,7 @@ namespace DockerDiagram
 
                         if (type == NodeType.Container)
                         {
-                            var dlg = new Views.ContainerDialog(_dialogService, vm.ActiveSheet?.DockerService, vm.ActiveSheet?.Profile);
+                            var dlg = CreateContainerDialog(vm);
                             dlg.Owner = this;
 
                             if (dlg.ShowDialog() == true)
@@ -220,11 +234,12 @@ namespace DockerDiagram
                                         // 이미지 이름과 태그(:)를 안전하게 분리
                                         var imageReference = DockerImageReferenceParser.Split(dlg.ImageName);
 
+                                        string selectedNetwork = await AddPendingNetworkDesignAsync(vm, dlg, defaultX, defaultY);
                                         await vm.CreateNewContainerNodeAsync(
                                             dlg.ContainerName, imageReference.Repository, imageReference.Tag,
                                             dlg.Ports, dlg.EnvVars,
                                             dlg.Mounts, dlg.RestartPolicy, dlg.MemoryMb, dlg.CpuCount, defaultX, defaultY,
-                                            dlg.SelectedNetwork, dlg.Command, dlg.IsInteractive,
+                                            selectedNetwork, dlg.Command, dlg.IsInteractive,
                                             dlg.RegUser, dlg.RegPass, dlg.RegServer);
                                     }
                                     else if (dlg.SelectedCreationMode == 1) // 2. [💻 명령어로 생성 (CLI)] 탭
@@ -327,9 +342,15 @@ namespace DockerDiagram
 
                 if (string.IsNullOrEmpty(d.Id)) // "New" 아이템 (새로 생성해야 하는 객체)
                 {
+                    if (!EnsureDockerEngineDesignRuntime())
+                    {
+                        e.Handled = true;
+                        return;
+                    }
+
                     if (d is DockerContainer container)
                     {
-                        var dlg = new Views.ContainerDialog(_dialogService, vm.ActiveSheet?.DockerService, vm.ActiveSheet?.Profile);
+                        var dlg = CreateContainerDialog(vm);
                         dlg.Owner = this;
                         if (container.Image != "새 컨테이너") dlg.ImageName = container.Image;
 
@@ -344,9 +365,10 @@ namespace DockerDiagram
                                 {
                                     var imageReference = DockerImageReferenceParser.Split(dlg.ImageName);
 
+                                    string selectedNetwork = await AddPendingNetworkDesignAsync(vm, dlg, snapX, snapY);
                                     await vm.CreateNewContainerNodeAsync(dlg.ContainerName, imageReference.Repository, imageReference.Tag,
                                         dlg.Ports, dlg.EnvVars, dlg.Mounts, dlg.RestartPolicy, dlg.MemoryMb, dlg.CpuCount, snapX, snapY,
-                                        dlg.SelectedNetwork, dlg.Command, dlg.IsInteractive,
+                                        selectedNetwork, dlg.Command, dlg.IsInteractive,
                                         dlg.RegUser, dlg.RegPass, dlg.RegServer);
                                 }
                                 else if (dlg.SelectedCreationMode == 1) // 2. [💻 명령어로 생성 (CLI)] 탭
@@ -424,6 +446,100 @@ namespace DockerDiagram
                 return;
 
             KubernetesRelationshipService.RefreshRelationships(sheet);
+        }
+
+        private void EditDraftNetwork_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement { DataContext: GroupViewModel group } ||
+                !group.IsDraft || group.Type != GroupType.Network)
+            {
+                return;
+            }
+
+            Views.NetworkDialogMode mode = group.ResourceKind == RuntimeResourceKind.SwarmOverlayNetwork
+                ? Views.NetworkDialogMode.SwarmOverlay
+                : Views.NetworkDialogMode.DockerNetwork;
+            var dialog = new Views.NetworkDialog(
+                _dialogService,
+                mode,
+                group.ToNetworkCreateOptions())
+            {
+                Owner = this
+            };
+            if (dialog.ShowDialog() != true)
+                return;
+
+            group.ApplyNetworkDesignOptions(dialog.CreateOptions);
+            ViewModel.IsModified = true;
+        }
+
+        private async void EditDockerDraftContainer_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not FrameworkElement { DataContext: NodeViewModel node } ||
+                !node.IsDockerContainerDraft || node.ParentSheet is not { } sheet)
+            {
+                return;
+            }
+
+            var dialog = CreateContainerDialog(ViewModel);
+            dialog.Owner = this;
+            dialog.LoadDraft(node);
+            if (dialog.ShowDialog() != true)
+                return;
+
+            string selectedNetwork = await AddPendingNetworkDesignAsync(
+                ViewModel,
+                dialog,
+                node.X,
+                node.Y);
+            if (DockerNetworkSafety.ShouldCreateDiagramGroup(selectedNetwork) &&
+                !sheet.Groups.Any(group =>
+                    group.Type == GroupType.Network &&
+                    string.Equals(group.DockerNetworkName, selectedNetwork, StringComparison.OrdinalIgnoreCase)))
+            {
+                await ViewModel.CreateNewNetworkGroupAsync(
+                    NetworkCreateOptions.Basic(selectedNetwork, DockerNetworkSafety.Bridge),
+                    Math.Max(0, node.X - 60),
+                    Math.Max(0, node.Y - 70),
+                    360,
+                    240,
+                    sheet);
+            }
+
+            node.Name = dialog.ContainerName;
+            node.ImageName = dialog.ImageName;
+            node.PortBindings = dialog.Ports;
+            node.PortInfo = string.Join(", ", dialog.Ports);
+            node.EnvironmentVariables = dialog.EnvVars;
+            node.RestartPolicy = dialog.RestartPolicy;
+            node.ContainerMemoryMb = dialog.MemoryMb;
+            node.ContainerCpuCount = dialog.CpuCount;
+            node.ContainerNetworkMode = selectedNetwork;
+            node.ContainerCommand = dialog.Command;
+            node.ContainerTty = dialog.IsInteractive;
+            node.SetMountSpecifications(dialog.Mounts);
+            sheet.SynchronizeContainerMounts(node, dialog.Mounts);
+
+            foreach (GroupViewModel group in sheet.Groups
+                         .Where(group => group.Type == GroupType.Network && group.ContainedNodes.Contains(node))
+                         .ToArray())
+            {
+                if (!string.Equals(group.DockerNetworkName, selectedNetwork, StringComparison.OrdinalIgnoreCase))
+                    await group.RemoveNodeAsync(node, isRestoring: true);
+            }
+
+            GroupViewModel? targetGroup = sheet.Groups.FirstOrDefault(group =>
+                group.Type == GroupType.Network &&
+                string.Equals(group.DockerNetworkName, selectedNetwork, StringComparison.OrdinalIgnoreCase));
+            if (targetGroup != null)
+                await targetGroup.AddNodeAsync(node, isRestoring: true);
+
+            node.DetailStatus = "Docker 반영 대기";
+            node.StatusColor = StatusColors.Pending;
+            node.NotifyModified();
+            sheet.MarkSynchronizationDirty();
+            sheet.UpdateGroupLayering();
+            ViewModel.IsModified = true;
         }
 
         /// <summary>
@@ -708,22 +824,85 @@ namespace DockerDiagram
             double x,
             double y)
         {
-            string suggestedProjectName = template.DefaultProjectName;
-            if (ViewModel.ActiveSheet != null)
-            {
-                suggestedProjectName = await StackTemplateDeploymentService.SuggestProjectNameAsync(
-                    template,
-                    ViewModel.ActiveSheet,
-                    ViewModel.ActiveSheet.DockerService);
-            }
+            if (!EnsureDockerEngineDesignRuntime())
+                return;
 
-            var dialog = new Views.StackTemplateDialog(_dialogService, template, suggestedProjectName)
+            SheetViewModel? sheet = ViewModel.ActiveSheet;
+            if (sheet?.IsDiagramInteractionLocked == true)
+                return;
+
+            var dialog = new Views.StackTemplateDialog(
+                _dialogService,
+                template)
             {
                 Owner = this
             };
 
             if (dialog.ShowDialog() != true) return;
             await ViewModel.ApplyStackTemplateAsync(template, dialog.DeploymentOptions, x, y);
+        }
+
+        private bool EnsureDockerEngineDesignRuntime()
+        {
+            if (ViewModel.ActiveSheet?.RuntimeKind == RuntimeKind.DockerEngine)
+                return true;
+
+            _dialogService.ShowInfo(
+                "이 도구는 Standalone Docker 시트에서만 사용할 수 있습니다.\n" +
+                "Kubernetes와 Swarm에서는 해당 런타임 전용 리소스를 사용하세요.",
+                "런타임 확인");
+            return false;
+        }
+
+        private Views.ContainerDialog CreateContainerDialog(MainViewModel viewModel)
+        {
+            SheetViewModel? sheet = viewModel.ActiveSheet;
+            var runtimeService = sheet is
+                { RuntimeKind: RuntimeKind.DockerEngine, IsRuntimeUnavailable: false }
+                ? sheet.DockerService
+                : null;
+            bool allowImmediateOperations = sheet is
+                { RuntimeKind: RuntimeKind.DockerEngine, IsRuntimeUnavailable: false, IsSyncEnabled: true };
+            return new Views.ContainerDialog(
+                _dialogService,
+                runtimeService,
+                sheet?.Profile,
+                allowImmediateOperations);
+        }
+
+        private static async Task<string> AddPendingNetworkDesignAsync(
+            MainViewModel viewModel,
+            Views.ContainerDialog dialog,
+            double containerX,
+            double containerY)
+        {
+            NetworkCreateOptions? options = dialog.PendingNetworkOptions;
+            if (options == null)
+                return dialog.SelectedNetwork;
+
+            string pendingNetworkName = options.External &&
+                                        !string.IsNullOrWhiteSpace(options.ComposeNetworkName)
+                ? options.ComposeNetworkName
+                : options.Name;
+            if (!string.Equals(
+                    dialog.SelectedNetwork,
+                    pendingNetworkName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return dialog.SelectedNetwork;
+            }
+
+            const double groupWidth = 360;
+            const double groupHeight = 240;
+            await viewModel.CreateNewNetworkGroupAsync(
+                options,
+                Math.Max(0, containerX - 60),
+                Math.Max(0, containerY - 70),
+                groupWidth,
+                groupHeight);
+            return options.External && !string.IsNullOrWhiteSpace(options.ComposeNetworkName)
+                ? options.ComposeNetworkName
+                : options.Name;
         }
 
         /// <summary>

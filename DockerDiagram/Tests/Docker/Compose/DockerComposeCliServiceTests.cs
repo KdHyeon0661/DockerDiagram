@@ -7,9 +7,11 @@ namespace DockerDiagram.Tests;
 public sealed class DockerComposeCliServiceTests
 {
     [Fact]
-    public void CreateStartInfoBuildsDetachedComposeCommandForSelectedEndpoint()
+    public void CreateStartInfoBuildsSafeDetachedCommandAndRejectsMissingComposeFile()
     {
-        string directory = Path.Combine(Path.GetTempPath(), $"DockerDiagram Compose {Guid.NewGuid():N}");
+        string directory = Path.Combine(
+            Path.GetTempPath(),
+            $"DockerDiagram Compose {Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
         string composePath = Path.Combine(directory, "compose.yml");
         File.WriteAllText(composePath, "services: {}\n");
@@ -32,21 +34,22 @@ public sealed class DockerComposeCliServiceTests
             Assert.True(startInfo.RedirectStandardOutput);
             Assert.True(startInfo.RedirectStandardError);
             Assert.False(startInfo.UseShellExecute);
-            Assert.Equal("tcp://manager.example:2376", startInfo.Environment["DOCKER_HOST"]);
+            Assert.Equal(
+                "tcp://manager.example:2376",
+                startInfo.Environment["DOCKER_HOST"]);
             Assert.False(startInfo.Environment.ContainsKey("DOCKER_CONTEXT"));
+
+            string missingPath = Path.Combine(
+                directory,
+                $"missing-{Guid.NewGuid():N}.yml");
+            Assert.Throws<FileNotFoundException>(() =>
+                DockerComposeCliService.CreateStartInfo(
+                    missingPath,
+                    new ConnectionProfile()));
         }
         finally
         {
             Directory.Delete(directory, recursive: true);
         }
-    }
-
-    [Fact]
-    public void CreateStartInfoRejectsMissingComposeFileBeforeStartingDocker()
-    {
-        string missingPath = Path.Combine(Path.GetTempPath(), $"missing-{Guid.NewGuid():N}.yml");
-
-        Assert.Throws<FileNotFoundException>(() =>
-            DockerComposeCliService.CreateStartInfo(missingPath, new ConnectionProfile()));
     }
 }

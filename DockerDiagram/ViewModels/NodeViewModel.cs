@@ -39,6 +39,7 @@ namespace DockerDiagram.ViewModels
 
         private string _name = string.Empty;
         private string _imageName = string.Empty;
+        private string _imageDigest = string.Empty;
         private string _hostPath = string.Empty;
         private string _containerId = string.Empty;
         private string _portInfo = string.Empty;
@@ -69,18 +70,27 @@ namespace DockerDiagram.ViewModels
         private ulong _swarmDesiredReplicas;
         private int _targetKubernetesReplicas = 1;
         private string _swarmServiceInspectJson = string.Empty;
+        private string _swarmServiceDesignJson = string.Empty;
+        private bool _swarmDesignManagesPlacement;
         private string _kubernetesPodDescribeText = string.Empty;
         private string _kubernetesPodYamlText = string.Empty;
         private string _kubernetesPodJsonText = string.Empty;
         private bool _swarmDiagramManagesPublishedPorts;
         private bool _swarmDiagramManagesMounts;
         private bool _swarmDiagramManagesNetworks;
+        private bool _swarmDiagramManagesSecrets;
+        private bool _swarmDiagramManagesConfigs;
         private bool _isSwarmDiagramDirty;
 
         private int _networkDisplayMode;
         private List<string> _portBindings = [];
         private List<string> _environmentVariables = [];
         private List<ContainerMountSpec> _mountSpecifications = [];
+        private string _containerCommand = string.Empty;
+        private bool _containerTty;
+        private long _containerMemoryMb;
+        private double _containerCpuCount;
+        private string _containerNetworkMode = string.Empty;
         private string _hostFilePath = string.Empty;
         private string _containerFilePath = string.Empty;
         private string _newEnvInput = "";
@@ -190,6 +200,11 @@ namespace DockerDiagram.ViewModels
                 if (SetProperty(ref _imageName, value ?? string.Empty)) RaiseModified();
             }
         }
+        public string ImageDigest
+        {
+            get => _imageDigest;
+            set => SetProperty(ref _imageDigest, value ?? string.Empty);
+        }
         public string HostPath
         {
             get => _hostPath;
@@ -219,6 +234,9 @@ namespace DockerDiagram.ViewModels
             {
                 int bindingCount = _portBindings
                     .Where(binding => !string.IsNullOrWhiteSpace(binding))
+                    .Where(IsPublishedPortMapping)
+                    .Select(FormatPortMapping)
+                    .Where(mapping => !string.IsNullOrWhiteSpace(mapping))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Count();
                 if (bindingCount > 0) return bindingCount;
@@ -273,11 +291,8 @@ namespace DockerDiagram.ViewModels
             if (portSeparator >= 0) host = host[(portSeparator + 1)..];
             return string.IsNullOrWhiteSpace(host) ? target : $"{host} → {target}";
         }
-        public string ComposeProjectName { get; set; } = string.Empty;
-        public string ComposeProjectIdentity { get; set; } = string.Empty;
         public string ComposeServiceName { get; set; } = string.Empty;
         public int ComposeContainerNumber { get; set; }
-        public string ComposeLayoutInstanceId { get; set; } = string.Empty;
         public string ComposePlacementWarning
         {
             get => _composePlacementWarning;
@@ -338,7 +353,16 @@ namespace DockerDiagram.ViewModels
         public bool IsDockerRuntimeContainer => Type == NodeType.Container && !IsDraft && !IsSwarmService && !IsKubernetesResource;
         public bool IsGenericKubernetesResource => IsKubernetesResource && !IsKubernetesPod;
         public bool CanControlSwarmService => IsSwarmService && !IsDraft && !IsRuntimeUnavailable && IsDockerConnected;
-        public bool CanScaleSwarmService => CanControlSwarmService && SwarmMode.Equals("replicated", StringComparison.OrdinalIgnoreCase);
+        public bool UsesStagedSwarmDesign =>
+            ParentSheet?.RuntimeKind == RuntimeKind.DockerSwarm &&
+            (IsDraft ||
+             ResourceOwnership == DiagramResourceOwnership.LocalOnly);
+        public bool CanEditSwarmService =>
+            IsSwarmService &&
+            ParentSheet?.RuntimeKind == RuntimeKind.DockerSwarm &&
+            (UsesStagedSwarmDesign || CanControlSwarmService);
+        public bool CanScaleSwarmService => (CanEditSwarmService || CanControlSwarmService) && SwarmMode.Equals("replicated", StringComparison.OrdinalIgnoreCase);
+        public bool CanRemoveSwarmService => CanEditSwarmService || CanControlSwarmService;
         public bool CanRefreshKubernetesResource => IsKubernetesResource && !IsRuntimeUnavailable && IsDockerConnected;
         public bool CanRefreshKubernetesPod => IsKubernetesPod && CanRefreshKubernetesResource;
         public bool IsKubernetesDeployment => IsGenericKubernetesResource &&
@@ -367,6 +391,8 @@ namespace DockerDiagram.ViewModels
         public ulong TargetSwarmReplicas { get => _targetSwarmReplicas; set => SetProperty(ref _targetSwarmReplicas, value); }
         public int TargetKubernetesReplicas { get => _targetKubernetesReplicas; set => SetProperty(ref _targetKubernetesReplicas, Math.Max(0, value)); }
         public string SwarmServiceInspectJson { get => _swarmServiceInspectJson; set => SetProperty(ref _swarmServiceInspectJson, value); }
+        public string SwarmServiceDesignJson { get => _swarmServiceDesignJson; set => SetProperty(ref _swarmServiceDesignJson, value ?? string.Empty); }
+        public bool SwarmDesignManagesPlacement { get => _swarmDesignManagesPlacement; set => SetProperty(ref _swarmDesignManagesPlacement, value); }
         public string KubernetesPodDescribeText { get => _kubernetesPodDescribeText; set => SetProperty(ref _kubernetesPodDescribeText, value); }
         public string KubernetesPodYamlText
         {
@@ -506,6 +532,18 @@ namespace DockerDiagram.ViewModels
             set => SetProperty(ref _swarmDiagramManagesNetworks, value);
         }
 
+        public bool SwarmDiagramManagesSecrets
+        {
+            get => _swarmDiagramManagesSecrets;
+            set => SetProperty(ref _swarmDiagramManagesSecrets, value);
+        }
+
+        public bool SwarmDiagramManagesConfigs
+        {
+            get => _swarmDiagramManagesConfigs;
+            set => SetProperty(ref _swarmDiagramManagesConfigs, value);
+        }
+
         public bool IsSwarmDiagramDirty
         {
             get => _isSwarmDiagramDirty;
@@ -536,6 +574,8 @@ namespace DockerDiagram.ViewModels
             OnPropertyChanged(nameof(IsDockerDisconnected));
             OnPropertyChanged(nameof(CanControlSwarmService));
             OnPropertyChanged(nameof(CanScaleSwarmService));
+            _containerOperations?.RaiseCommandStates();
+            _volume?.RaiseCommandStates();
         }
 
         /// <summary>
@@ -799,6 +839,52 @@ namespace DockerDiagram.ViewModels
         }
         public List<string> EnvironmentVariables { get => _environmentVariables; set => SetProperty(ref _environmentVariables, value); }
 
+        public string ContainerCommand
+        {
+            get => _containerCommand;
+            set
+            {
+                if (SetProperty(ref _containerCommand, value ?? string.Empty)) RaiseModified();
+            }
+        }
+
+        public bool ContainerTty
+        {
+            get => _containerTty;
+            set
+            {
+                if (SetProperty(ref _containerTty, value)) RaiseModified();
+            }
+        }
+
+        public long ContainerMemoryMb
+        {
+            get => _containerMemoryMb;
+            set
+            {
+                if (SetProperty(ref _containerMemoryMb, Math.Max(0, value))) RaiseModified();
+            }
+        }
+
+        public double ContainerCpuCount
+        {
+            get => _containerCpuCount;
+            set
+            {
+                double normalized = double.IsFinite(value) ? Math.Max(0, value) : 0;
+                if (SetProperty(ref _containerCpuCount, normalized)) RaiseModified();
+            }
+        }
+
+        public string ContainerNetworkMode
+        {
+            get => _containerNetworkMode;
+            set
+            {
+                if (SetProperty(ref _containerNetworkMode, value ?? string.Empty)) RaiseModified();
+            }
+        }
+
         public string HostFilePath
         {
             get => _hostFilePath;
@@ -890,7 +976,7 @@ namespace DockerDiagram.ViewModels
             _containerOperations = new ContainerOperationsViewModel(this, _containerService, _dialogService);
             RefreshSwarmServiceCommand = new AsyncRelayCommand(_ => RefreshSwarmServiceAsync(), _ => CanControlSwarmService);
             ScaleSwarmServiceCommand = new AsyncRelayCommand(_ => ExecuteScaleSwarmServiceAsync(), _ => CanScaleSwarmService);
-            RemoveSwarmServiceCommand = new AsyncRelayCommand(_ => ExecuteRemoveSwarmServiceAsync(), _ => CanControlSwarmService);
+            RemoveSwarmServiceCommand = new AsyncRelayCommand(_ => ExecuteRemoveSwarmServiceAsync(), _ => CanRemoveSwarmService);
             RefreshKubernetesPodCommand = new AsyncRelayCommand(_ => RefreshKubernetesPodAsync(), _ => CanRefreshKubernetesPod);
             RefreshKubernetesResourceCommand = new AsyncRelayCommand(_ => RefreshKubernetesResourceAsync(), _ => CanRefreshKubernetesResource);
             ScaleKubernetesDeploymentCommand = new AsyncRelayCommand(_ => ExecuteScaleKubernetesDeploymentAsync(), _ => CanScaleKubernetesDeployment);
@@ -963,7 +1049,9 @@ namespace DockerDiagram.ViewModels
         /// <summary>
         /// 노드 타입에 맞는 자식 ViewModel에서 최신 Docker 상태를 불러옵니다.
         /// </summary>
-        public async Task RefreshDetailsAsync(bool refreshMonitoring = true)
+        public async Task RefreshDetailsAsync(
+            bool refreshMonitoring = true,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(Name)) return;
 
@@ -1018,12 +1106,18 @@ namespace DockerDiagram.ViewModels
             try
             {
                 if (Type == NodeType.Container)
-                    await _containerOperations.RefreshDetailsAsync(refreshMonitoring);
+                    await _containerOperations.RefreshDetailsAsync(
+                        refreshMonitoring,
+                        cancellationToken);
                 else if (Type == NodeType.Volume)
                     await _volume.RefreshDetailsAsync();
 
                 CommandManager.InvalidateRequerySuggested();
                 RefreshConnections();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {

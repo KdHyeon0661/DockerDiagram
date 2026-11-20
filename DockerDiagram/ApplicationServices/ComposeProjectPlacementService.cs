@@ -70,6 +70,7 @@ namespace DockerDiagram.ApplicationServices
                      string.Equals(group.DockerNetworkName, network.Name, StringComparison.OrdinalIgnoreCase)));
                 GroupViewModel group = existingGroup ??
                     CreateNetworkGroup(sheet, title, network.Name, network.Id, network.Driver, originX, originY);
+                group.ComposeProjectName = project.Name;
                 group.ComposeProjectIdentity = projectIdentity;
                 group.ComposeLayoutInstanceId = layoutInstanceId;
                 networkGroups[network.Name] = group;
@@ -180,8 +181,6 @@ namespace DockerDiagram.ApplicationServices
                                 ((!string.IsNullOrWhiteSpace(networkId) && string.Equals(candidate.Id, networkId, StringComparison.OrdinalIgnoreCase)) ||
                                  string.Equals(candidate.DockerNetworkName, networkName, StringComparison.OrdinalIgnoreCase)));
                             group ??= CreateNetworkGroup(sheet, networkName, networkName, networkId, "bridge", originX, originY);
-                            group.ComposeProjectIdentity = projectIdentity;
-                            group.ComposeLayoutInstanceId = layoutInstanceId;
                             networkGroups[networkName] = group;
                         }
 
@@ -205,9 +204,6 @@ namespace DockerDiagram.ApplicationServices
                             node.Type == NodeType.Volume &&
                             string.Equals(node.EffectiveVolumeName, volumeName, StringComparison.OrdinalIgnoreCase));
                         volumeNode ??= CreateVolumeNode(sheet, volumeName, volumeName, originX, originY);
-                        volumeNode.ComposeProjectName = project.Name;
-                        volumeNode.ComposeProjectIdentity = projectIdentity;
-                        volumeNode.ComposeLayoutInstanceId = layoutInstanceId;
                         volumeNodes[volumeName] = volumeNode;
                     }
 
@@ -295,6 +291,16 @@ namespace DockerDiagram.ApplicationServices
                 Id = networkId,
                 Driver = string.IsNullOrWhiteSpace(driver) ? "bridge" : driver,
                 ComposeNetworkName = dockerNetworkName,
+                ParentSheet = sheet,
+                RuntimeKind = RuntimeKind.DockerEngine,
+                ResourceKind = RuntimeResourceKind.DockerNetwork,
+                BindingState = RuntimeBindingState.Bound,
+                RuntimeResourceId = networkId,
+                ResourceOwnership = DiagramResourceOwnership.ExternalReference,
+                ResourceSyncState = DiagramResourceSyncState.Synchronized,
+                HasEverApplied = true,
+                LastSyncVerifiedAtUtc = DateTime.UtcNow,
+                External = true,
                 IsDockerConnected = true
             };
             sheet.AddGroup(group);

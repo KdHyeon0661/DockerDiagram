@@ -28,6 +28,7 @@ namespace DockerDiagram.ViewModels
         private string _actualStaticIPv6 = string.Empty;
         private string _actualAliasesText = string.Empty;
         private string _actualDriverOptionsText = string.Empty;
+        private ContainerNetworkOptions _actualOptions = new();
 
         public string NetworkName { get; set; } = string.Empty;
         public string IPv4
@@ -108,6 +109,14 @@ namespace DockerDiagram.ViewModels
                 ", ",
                 (driverOptions ?? new Dictionary<string, string>())
                     .Select(kv => $"{kv.Key}={kv.Value}"));
+            _actualOptions = new ContainerNetworkOptions
+            {
+                StaticIPv4 = staticIPv4 ?? string.Empty,
+                StaticIPv6 = staticIPv6 ?? string.Empty,
+                Aliases = (aliases ?? []).ToList(),
+                DriverOptions = new Dictionary<string, string>(
+                    driverOptions ?? new Dictionary<string, string>())
+            };
 
             if (resetEditor && !HasPendingChanges)
                 ResetToActual();
@@ -131,6 +140,8 @@ namespace DockerDiagram.ViewModels
         }
 
         public void MarkApplied() => HasPendingChanges = false;
+
+        public ContainerNetworkOptions GetActualOptions() => _actualOptions.Clone();
 
         private void TrackChange()
         {
@@ -334,15 +345,35 @@ namespace DockerDiagram.ViewModels
             OnPropertyChanged(nameof(IPv6Details));
         }
 
-        public async Task RefreshAvailableNetworksAsync(bool force = false)
+        public async Task RefreshAvailableNetworksAsync(
+            bool force = false,
+            CancellationToken cancellationToken = default)
         {
             if (!force && DateTimeOffset.UtcNow - _availableNetworksRefreshedAt < RuntimeSyncTiming.ResourceCacheTtl)
                 return;
-            if (_node.ParentSheet?.DockerService is not INetworkService networkService)
+            if (_node.ParentSheet is not SheetViewModel sheet)
                 return;
 
             var connected = new HashSet<string>(Details.Select(item => item.NetworkName), StringComparer.OrdinalIgnoreCase);
-            var networks = await networkService.GetNetworksAsync();
+            if (UsesLocalNetworkDesign(sheet))
+            {
+                var localCandidates = sheet.Groups
+                    .Where(group => group.Type == GroupType.Network && !group.ContainedNodes.Contains(_node))
+                    .Select(group => group.Title)
+                    .Where(name => !connected.Contains(name))
+                    .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                AvailableNetworks.Clear();
+                foreach (string network in localCandidates)
+                    AvailableNetworks.Add(network);
+                SelectedNetworkToConnect = AvailableNetworks.FirstOrDefault();
+                _availableNetworksRefreshedAt = DateTimeOffset.UtcNow;
+                return;
+            }
+
+            if (sheet.DockerService is not INetworkService networkService)
+                return;
+            var networks = await networkService.GetNetworksAsync(cancellationToken);
             var candidates = networks
                 .Select(network => string.IsNullOrWhiteSpace(network.Name) ? network.Id : network.Name)
                 .Where(name => DockerNetworkSafety.IsUserSelectable(name) && !connected.Contains(name))
@@ -359,14 +390,42 @@ namespace DockerDiagram.ViewModels
 
         private async Task ConnectSelectedNetworkAsync()
         {
-            if (_node.ParentSheet?.DockerService is not INetworkService networkService ||
-                string.IsNullOrWhiteSpace(SelectedNetworkToConnect) ||
-                string.IsNullOrWhiteSpace(_node.ContainerId)) return;
+            if (_node.ParentSheet is not SheetViewModel sheet ||
+                string.IsNullOrWhiteSpace(SelectedNetworkToConnect)) return;
 
             string networkName = SelectedNetworkToConnect;
+            if (UsesLocalNetworkDesign(sheet))
+            {
+                GroupViewModel? group = sheet.Groups.FirstOrDefault(candidate =>
+                    candidate.Type == GroupType.Network &&
+                    (candidate.Title.Equals(networkName, StringComparison.OrdinalIgnoreCase) ||
+                     candidate.DockerNetworkName.Equals(networkName, StringComparison.OrdinalIgnoreCase)));
+                if (group == null)
+                {
+                    _dialogService.ShowInfo(
+                        $"'{networkName}' 네트워크 그룹을 시트에 먼저 배치해 주세요.",
+                        "Network Design");
+                    return;
+                }
+
+                await group.AddNodeAsync(_node);
+                await RefreshAvailableNetworksAsync(force: true);
+                _node.NotifyModified();
+                return;
+            }
+
+            if (sheet.DockerService is not INetworkService networkService ||
+                string.IsNullOrWhiteSpace(_node.ContainerId)) return;
             try
             {
                 await networkService.ConnectNetworkAsync(networkName, _node.ContainerId);
+                GroupViewModel? runtimeGroup = sheet.Groups.FirstOrDefault(candidate =>
+                    candidate.Type == GroupType.Network &&
+                    (candidate.Title.Equals(networkName, StringComparison.OrdinalIgnoreCase) ||
+                     candidate.DockerNetworkName.Equals(networkName, StringComparison.OrdinalIgnoreCase) ||
+                     candidate.Id.Equals(networkName, StringComparison.OrdinalIgnoreCase)));
+                if (runtimeGroup != null && !runtimeGroup.ContainedNodes.Contains(_node))
+                    runtimeGroup.ContainedNodes.Add(_node);
                 await _node.RefreshDetailsAsync(refreshMonitoring: false);
                 await RefreshAvailableNetworksAsync(force: true);
             }
@@ -378,8 +437,33 @@ namespace DockerDiagram.ViewModels
 
         private async Task DisconnectNetworkAsync(ContainerNetworkDetailViewModel? detail)
         {
-            if (detail == null ||
-                _node.ParentSheet?.DockerService is not INetworkService networkService ||
+            if (detail == null || _node.ParentSheet is not SheetViewModel sheet) return;
+            if (UsesLocalNetworkDesign(sheet))
+            {
+                GroupViewModel? group = sheet.Groups.FirstOrDefault(candidate =>
+                    candidate.Type == GroupType.Network &&
+                    candidate.ContainedNodes.Contains(_node) &&
+                    (candidate.Title.Equals(detail.NetworkName, StringComparison.OrdinalIgnoreCase) ||
+                     candidate.DockerNetworkName.Equals(detail.NetworkName, StringComparison.OrdinalIgnoreCase)));
+                if (group == null)
+                {
+                    _dialogService.ShowInfo(
+                        "이 연결은 로컬 네트워크 그룹으로 표현되지 않아 여기서 안전하게 변경할 수 없습니다.",
+                        "Network Design");
+                    return;
+                }
+
+                if (!_dialogService.ShowConfirm(
+                        $"'{detail.NetworkName}' 연결을 로컬 설계에서 제거하시겠습니까?\nDocker에는 아직 반영하지 않습니다.",
+                        "Network Design")) return;
+                await group.RemoveNodeAsync(_node);
+                Details.Remove(detail);
+                await RefreshAvailableNetworksAsync(force: true);
+                _node.NotifyModified();
+                return;
+            }
+
+            if (sheet.DockerService is not INetworkService networkService ||
                 string.IsNullOrWhiteSpace(_node.ContainerId)) return;
             if (!_dialogService.ShowConfirm(
                     $"'{detail.NetworkName}' 네트워크 연결을 해제하시겠습니까?\n통신이 즉시 중단됩니다.",
@@ -388,6 +472,15 @@ namespace DockerDiagram.ViewModels
             try
             {
                 await networkService.DisconnectNetworkAsync(detail.NetworkName, _node.ContainerId);
+                foreach (GroupViewModel runtimeGroup in sheet.Groups.Where(candidate =>
+                             candidate.Type == GroupType.Network &&
+                             candidate.ContainedNodes.Contains(_node) &&
+                             (candidate.Title.Equals(detail.NetworkName, StringComparison.OrdinalIgnoreCase) ||
+                              candidate.DockerNetworkName.Equals(detail.NetworkName, StringComparison.OrdinalIgnoreCase) ||
+                              candidate.Id.Equals(detail.NetworkName, StringComparison.OrdinalIgnoreCase))))
+                {
+                    runtimeGroup.ContainedNodes.Remove(_node);
+                }
                 await _node.RefreshDetailsAsync(refreshMonitoring: false);
                 await RefreshAvailableNetworksAsync(force: true);
             }
@@ -537,22 +630,42 @@ namespace DockerDiagram.ViewModels
 
         private async Task ApplyOptionsAsync(string networkName)
         {
-            if (_node.ParentSheet?.DockerService is not INetworkService networkService ||
-                string.IsNullOrWhiteSpace(_node.ContainerId))
+            if (_node.ParentSheet is not SheetViewModel sheet)
             {
                 return;
             }
+
+            if (UsesLocalNetworkDesign(sheet))
+            {
+                if (!ValidateDriverOptionsText(networkName)) return;
+                ContainerNetworkDetailViewModel? localDetail = Details.FirstOrDefault(item => item.NetworkName == networkName);
+                if (localDetail == null) return;
+                SaveOptions(networkName, BuildOptions(localDetail));
+                localDetail.MarkApplied();
+                _dialogService.ShowInfo(
+                    $"'{networkName}' 네트워크 옵션을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
+                    "Network Design Updated");
+                return;
+            }
+
+            if (sheet.DockerService is not INetworkService networkService ||
+                string.IsNullOrWhiteSpace(_node.ContainerId)) return;
 
             try
             {
                 if (!ValidateDriverOptionsText(networkName)) return;
                 var detail = Details.FirstOrDefault(item => item.NetworkName == networkName);
                 if (detail == null) return;
+                ContainerNetworkOptions originalOptions = detail.GetActualOptions();
                 ContainerNetworkOptions pendingOptions = BuildOptions(detail);
                 if (!await ValidateBeforeConnectAsync(
                         networkService,
                         networkName,
                         pendingOptions: pendingOptions)) return;
+                NetworkResponse targetNetwork = await networkService.InspectNetworkAsync(networkName);
+                string networkId = string.IsNullOrWhiteSpace(targetNetwork.ID)
+                    ? networkName
+                    : targetNetwork.ID;
 
                 var result = _dialogService.ShowYesNoCancel(
                     $"'{networkName}' 네트워크 옵션을 적용하려면 컨테이너 네트워크 연결을 재생성해야 합니다.\n" +
@@ -562,7 +675,7 @@ namespace DockerDiagram.ViewModels
 
                 try
                 {
-                    await networkService.DisconnectNetworkAsync(networkName, _node.ContainerId);
+                    await networkService.DisconnectNetworkAsync(networkId, _node.ContainerId);
                 }
                 catch (Exception ex) when (DockerErrorClassifier.IsNotConnected(ex))
                 {
@@ -572,19 +685,29 @@ namespace DockerDiagram.ViewModels
                 try
                 {
                     await networkService.ConnectNetworkAsync(
-                        networkName,
+                        networkId,
                         _node.ContainerId,
                         pendingOptions.HasAnyOption ? pendingOptions : null);
                 }
-                catch
+                catch (Exception applyException)
                 {
                     try
                     {
-                        await networkService.ConnectNetworkAsync(networkName, _node.ContainerId);
+                        await networkService.ConnectNetworkAsync(
+                            networkId,
+                            _node.ContainerId,
+                            originalOptions.HasAnyOption ? originalOptions : null);
                     }
                     catch (Exception rollbackException)
                     {
                         AppLog.Warning("컨테이너 네트워크 옵션 롤백 실패", rollbackException);
+                        _node.ParentSheet?.ReportResidualCleanup(
+                            CreateNetworkConnectionRecoveryOperation(
+                                networkName,
+                                networkId,
+                                originalOptions,
+                                applyException,
+                                rollbackException));
                     }
 
                     throw;
@@ -601,6 +724,65 @@ namespace DockerDiagram.ViewModels
                     "Network Options Error");
             }
         }
+
+        private ResidualCleanupOperation CreateNetworkConnectionRecoveryOperation(
+            string networkName,
+            string networkId,
+            ContainerNetworkOptions originalOptions,
+            Exception applyException,
+            Exception rollbackException)
+        {
+            SheetViewModel? sheet = _node.ParentSheet;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string rollbackMessage = rollbackException.GetBaseException().Message;
+
+            return new ResidualCleanupOperation
+            {
+                Origin = ResidualCleanupOrigin.NetworkOptionUpdate,
+                Description = $"'{_node.Name}' 컨테이너의 '{networkName}' 네트워크 연결 복구",
+                InitialFailureMessage =
+                    $"옵션 적용 실패: {applyException.GetBaseException().Message}\n" +
+                    $"연결 복구 실패: {rollbackMessage}",
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+                ConnectionProfileId = sheet?.Profile.ProfileId ?? string.Empty,
+                ConnectionIdentity = sheet == null
+                    ? string.Empty
+                    : ResidualCleanupConnectionIdentity.Create(sheet.Profile),
+                ConnectionName = sheet?.Profile.Name ?? string.Empty,
+                ConnectionType = sheet?.Profile.Type ?? EndpointType.Local,
+                RuntimeKind = sheet?.RuntimeKind ?? RuntimeKind.DockerEngine,
+                SheetTitle = sheet?.Title ?? string.Empty,
+                Targets =
+                [
+                    new ResidualCleanupTarget
+                    {
+                        ResourceKind = ResidualCleanupResourceKind.Network,
+                        Action = ResidualCleanupAction.RestoreNetworkConnection,
+                        ResourceId = networkId,
+                        ResourceName = networkName,
+                        RelatedResourceId = _node.ContainerId,
+                        NetworkConnectionOptions = originalOptions.HasAnyOption
+                            ? originalOptions.Clone()
+                            : null,
+                        CreatedByOperation = false,
+                        State = DockerErrorClassifier.IsConflict(rollbackException)
+                            ? ResidualCleanupState.Blocked
+                            : ResidualCleanupState.Failed,
+                        AttemptCount = 1,
+                        LastError = rollbackMessage,
+                        LastAttemptedAtUtc = now
+                    }
+                ]
+            };
+        }
+
+        private bool UsesLocalNetworkDesign(SheetViewModel sheet) =>
+            sheet.RuntimeKind is RuntimeKind.DockerEngine or RuntimeKind.DockerSwarm &&
+            (sheet.IsRuntimeUnavailable ||
+             _node.IsDraft ||
+             _node.ResourceOwnership == DiagramResourceOwnership.LocalOnly ||
+             string.IsNullOrWhiteSpace(_node.ContainerId));
 
         private bool ValidateDriverOptionsText(string networkName)
         {

@@ -7,6 +7,51 @@ namespace DockerDiagram.Tests;
 public sealed class ResourceSynchronizationTests
 {
     [Fact]
+    public void ClusterNodeSnapshotRaisesDisplayPropertyNotifications()
+    {
+        var swarmNode = new DockerSwarmNode { Id = "swarm", Role = "worker" };
+        var swarmChanges = new HashSet<string?>();
+        swarmNode.PropertyChanged += (_, args) => swarmChanges.Add(args.PropertyName);
+
+        DockerResourceCollectionSynchronizer.ApplySnapshot(
+            swarmNode,
+            new DockerSwarmNode
+            {
+                Id = "swarm",
+                Hostname = "manager-1",
+                Role = "manager",
+                ManagerStatus = "leader",
+                Status = "ready"
+            });
+
+        Assert.Contains(nameof(DockerSwarmNode.Hostname), swarmChanges);
+        Assert.Contains(nameof(DockerSwarmNode.Role), swarmChanges);
+        Assert.Contains(nameof(DockerSwarmNode.RoleLabel), swarmChanges);
+        Assert.Contains(nameof(DockerSwarmNode.Status), swarmChanges);
+
+        var kubernetesNode = new DockerKubernetesNode { Id = "kube", Role = "worker" };
+        var kubernetesChanges = new HashSet<string?>();
+        kubernetesNode.PropertyChanged += (_, args) => kubernetesChanges.Add(args.PropertyName);
+
+        DockerResourceCollectionSynchronizer.ApplySnapshot(
+            kubernetesNode,
+            new DockerKubernetesNode
+            {
+                Id = "kube",
+                Role = "control-plane",
+                Status = "Ready",
+                Version = "v1.34",
+                InternalIp = "10.0.0.2"
+            });
+
+        Assert.Contains(nameof(DockerKubernetesNode.Role), kubernetesChanges);
+        Assert.Contains(nameof(DockerKubernetesNode.RoleLabel), kubernetesChanges);
+        Assert.Contains(nameof(DockerKubernetesNode.Status), kubernetesChanges);
+        Assert.Contains(nameof(DockerKubernetesNode.Version), kubernetesChanges);
+        Assert.Contains(nameof(DockerKubernetesNode.InternalIp), kubernetesChanges);
+    }
+
+    [Fact]
     public void ContainerSnapshotUpdatesExistingObjectWithoutReplacingIt()
     {
         var existing = new DockerContainer
@@ -68,36 +113,4 @@ public sealed class ResourceSynchronizationTests
         Assert.Equal("Compose", kept.ProjectSource);
     }
 
-    [Fact]
-    public void TypeSpecificSnapshotsUpdateNetworkImageAndClusterNodes()
-    {
-        var network = new DockerNetworkGroup { Id = "network", Name = "network", Driver = "bridge" };
-        DockerResourceCollectionSynchronizer.ApplySnapshot(
-            network,
-            new DockerNetworkGroup { Id = "network", Name = "renamed", Driver = "overlay" });
-        Assert.Equal("renamed", network.Name);
-        Assert.Equal("overlay", network.Driver);
-
-        var image = new DockerImage { Id = "nginx:old", Repository = "nginx", Tag = "old", Size = 1 };
-        DockerResourceCollectionSynchronizer.ApplySnapshot(
-            image,
-            new DockerImage { Id = "nginx:new", Repository = "nginx", Tag = "new", Size = 42 });
-        Assert.Equal("nginx:new", image.Id);
-        Assert.Equal("new", image.Tag);
-        Assert.Equal(42, image.Size);
-
-        var swarmNode = new DockerSwarmNode { Id = "swarm", Role = "worker" };
-        DockerResourceCollectionSynchronizer.ApplySnapshot(
-            swarmNode,
-            new DockerSwarmNode { Id = "swarm", Hostname = "manager-1", Role = "manager", ManagerStatus = "leader" });
-        Assert.Equal("manager-1", swarmNode.Hostname);
-        Assert.Equal("manager / leader", swarmNode.RoleLabel);
-
-        var kubernetesNode = new DockerKubernetesNode { Id = "kube", Status = "NotReady" };
-        DockerResourceCollectionSynchronizer.ApplySnapshot(
-            kubernetesNode,
-            new DockerKubernetesNode { Id = "kube", Role = "control-plane", Status = "Ready", InternalIp = "10.0.0.2" });
-        Assert.Equal("Ready", kubernetesNode.Status);
-        Assert.Equal("10.0.0.2", kubernetesNode.InternalIp);
-    }
 }

@@ -42,6 +42,36 @@ namespace DockerDiagram.ViewModels
         private RuntimeKind _runtimeKind = RuntimeKind.DockerEngine;
         private RuntimeResourceKind _resourceKind = RuntimeResourceKind.Unspecified;
         private RuntimeBindingState _bindingState = RuntimeBindingState.Bound;
+        private string _syncBindingId = Guid.NewGuid().ToString("N");
+        private DiagramResourceOwnership _resourceOwnership = DiagramResourceOwnership.LocalOnly;
+        private DiagramResourceSyncState _resourceSyncState = DiagramResourceSyncState.LocalOnly;
+        private string _runtimeResourceId = string.Empty;
+        private string _ownershipLabel = string.Empty;
+        private string _lastAppliedFingerprint = string.Empty;
+        private DateTime? _lastSyncVerifiedAtUtc;
+        private bool _hasEverApplied;
+        private string _lastSyncError = string.Empty;
+        private string _composeProjectName = string.Empty;
+        private string _composeProjectIdentity = string.Empty;
+        private string _composeLayoutInstanceId = string.Empty;
+
+        public string ComposeProjectName
+        {
+            get => _composeProjectName;
+            set => SetProperty(ref _composeProjectName, value);
+        }
+
+        public string ComposeProjectIdentity
+        {
+            get => _composeProjectIdentity;
+            set => SetProperty(ref _composeProjectIdentity, value);
+        }
+
+        public string ComposeLayoutInstanceId
+        {
+            get => _composeLayoutInstanceId;
+            set => SetProperty(ref _composeLayoutInstanceId, value);
+        }
 
         protected ConnectableItemViewModel(double x, double y, double width, double height)
         {
@@ -78,13 +108,100 @@ namespace DockerDiagram.ViewModels
         }
 
         public bool IsDraft => BindingState == RuntimeBindingState.Draft;
+        public bool IsSwarmDraft => IsDraft && RuntimeKind == RuntimeKind.DockerSwarm;
+        public bool IsDockerContainerDraft =>
+            IsDraft && RuntimeKind == RuntimeKind.DockerEngine &&
+            ResourceKind == RuntimeResourceKind.DockerContainer;
+        public bool IsSwarmVisualGroupDraft =>
+            IsSwarmDraft && ResourceKind == RuntimeResourceKind.SwarmVisualGroup;
         public bool HasRuntimeMetadata => ResourceKind != RuntimeResourceKind.Unspecified;
         public bool ShowRuntimeBadge =>
             HasRuntimeMetadata &&
             ResourceKind != RuntimeResourceKind.SwarmVisualGroup;
         public string RuntimeBadgeText => HasRuntimeMetadata
-            ? $"{GetResourceKindLabel(ResourceKind)} · {BindingState}"
+            ? $"{GetResourceKindLabel(ResourceKind)} · {GetBindingStateLabel(BindingState)}"
             : string.Empty;
+        public string BindingStateDisplayText => GetBindingStateLabel(BindingState);
+        public string RuntimeBadgeForeground => RuntimeKind switch
+        {
+            RuntimeKind.DockerSwarm => "#7652A8",
+            RuntimeKind.Kubernetes => "#326CE5",
+            _ when IsDraft => "#9A5A00",
+            _ => "#59636F"
+        };
+
+        /// <summary>
+        /// 시트의 리소스 바인딩 목록과 이 캔버스 요소를 연결하는 영구 식별자입니다.
+        /// </summary>
+        public string SyncBindingId
+        {
+            get => _syncBindingId;
+            set => SetSyncMetadata(ref _syncBindingId, value ?? string.Empty, nameof(SyncBindingId));
+        }
+
+        public DiagramResourceOwnership ResourceOwnership
+        {
+            get => _resourceOwnership;
+            set => SetSyncMetadata(ref _resourceOwnership, value, nameof(ResourceOwnership));
+        }
+
+        public DiagramResourceSyncState ResourceSyncState
+        {
+            get => _resourceSyncState;
+            set => SetSyncMetadata(ref _resourceSyncState, value, nameof(ResourceSyncState));
+        }
+
+        /// <summary>
+        /// 컨테이너 ID, 볼륨 이름, 네트워크 ID 등 런타임이 돌려준 식별자입니다.
+        /// 타입별 기존 속성은 이후 비교 단계에서 이 값과 연결합니다.
+        /// </summary>
+        public string RuntimeResourceId
+        {
+            get => _runtimeResourceId;
+            set => SetSyncMetadata(ref _runtimeResourceId, value ?? string.Empty, nameof(RuntimeResourceId));
+        }
+
+        public string OwnershipLabel
+        {
+            get => _ownershipLabel;
+            set => SetSyncMetadata(ref _ownershipLabel, value ?? string.Empty, nameof(OwnershipLabel));
+        }
+
+        public string LastAppliedFingerprint
+        {
+            get => _lastAppliedFingerprint;
+            set => SetSyncMetadata(ref _lastAppliedFingerprint, value ?? string.Empty, nameof(LastAppliedFingerprint));
+        }
+
+        public DateTime? LastSyncVerifiedAtUtc
+        {
+            get => _lastSyncVerifiedAtUtc;
+            set => SetSyncMetadata(ref _lastSyncVerifiedAtUtc, value, nameof(LastSyncVerifiedAtUtc));
+        }
+
+        public bool HasEverApplied
+        {
+            get => _hasEverApplied;
+            set => SetSyncMetadata(ref _hasEverApplied, value, nameof(HasEverApplied));
+        }
+
+        public string LastSyncError
+        {
+            get => _lastSyncError;
+            set => SetSyncMetadata(ref _lastSyncError, value ?? string.Empty, nameof(LastSyncError));
+        }
+
+        public bool IsManagedResource => ResourceOwnership == DiagramResourceOwnership.Managed;
+        public bool CanTakeOwnership =>
+            ResourceOwnership == DiagramResourceOwnership.ExternalReference &&
+            !IsDraft;
+        public bool HasPendingSyncChange => ResourceSyncState is
+            DiagramResourceSyncState.CreatePending or
+            DiagramResourceSyncState.UpdatePending or
+            DiagramResourceSyncState.DeletePending or
+            DiagramResourceSyncState.Applying or
+            DiagramResourceSyncState.Conflict or
+            DiagramResourceSyncState.Failed;
 
         public double X
         {
@@ -236,11 +353,27 @@ namespace DockerDiagram.ViewModels
             if (!SetProperty(ref field, value, propertyName)) return;
 
             OnPropertyChanged(nameof(IsDraft));
+            OnPropertyChanged(nameof(IsSwarmDraft));
+            OnPropertyChanged(nameof(IsDockerContainerDraft));
+            OnPropertyChanged(nameof(IsSwarmVisualGroupDraft));
             OnPropertyChanged(nameof(HasRuntimeMetadata));
             OnPropertyChanged(nameof(ShowRuntimeBadge));
             OnPropertyChanged(nameof(RuntimeBadgeText));
+            OnPropertyChanged(nameof(BindingStateDisplayText));
+            OnPropertyChanged(nameof(RuntimeBadgeForeground));
+            OnPropertyChanged(nameof(CanTakeOwnership));
             RaiseModified();
             OnRuntimeMetadataChanged(propertyName);
+        }
+
+        private void SetSyncMetadata<T>(ref T field, T value, string propertyName)
+        {
+            if (!SetProperty(ref field, value, propertyName)) return;
+
+            OnPropertyChanged(nameof(IsManagedResource));
+            OnPropertyChanged(nameof(HasPendingSyncChange));
+            OnPropertyChanged(nameof(CanTakeOwnership));
+            RaiseModified();
         }
 
         private static string GetResourceKindLabel(RuntimeResourceKind kind) => kind switch
@@ -258,6 +391,16 @@ namespace DockerDiagram.ViewModels
             RuntimeResourceKind.ExternalTraffic => "External Traffic",
             RuntimeResourceKind.VisualGroup => "Group",
             _ => kind.ToString()
+        };
+
+        private static string GetBindingStateLabel(RuntimeBindingState state) => state switch
+        {
+            RuntimeBindingState.Draft => "설계",
+            RuntimeBindingState.Bound => "연결됨",
+            RuntimeBindingState.Missing => "누락",
+            RuntimeBindingState.Applying => "반영 중",
+            RuntimeBindingState.Error => "오류",
+            _ => state.ToString()
         };
 
     }

@@ -9,6 +9,18 @@ namespace DockerDiagram.ViewModels
     {
         public async Task<SwarmServiceEditSnapshot> LoadSwarmServiceEditSnapshotAsync()
         {
+            SwarmServiceCreateOptions? localDesign = UsesStagedSwarmDesign
+                ? SwarmServiceDesignSerializer.Deserialize(SwarmServiceDesignJson)
+                : null;
+            if (localDesign != null)
+            {
+                return new SwarmServiceEditSnapshot(
+                    string.IsNullOrWhiteSpace(ContainerId) ? SyncBindingId : ContainerId,
+                    0,
+                    localDesign.Spec,
+                    string.Empty);
+            }
+
             if (!CanControlSwarmService || _containerService is not ISwarmService swarmService)
                 throw new InvalidOperationException("현재 Swarm service는 편집할 수 없습니다.");
 
@@ -28,6 +40,31 @@ namespace DockerDiagram.ViewModels
             ArgumentNullException.ThrowIfNull(snapshot);
             ArgumentNullException.ThrowIfNull(editedOptions);
             editedOptions.Validate();
+
+            if (UsesStagedSwarmDesign)
+            {
+                SwarmServiceCreateOptions? currentDesign = SwarmServiceDesignSerializer.Deserialize(
+                    SwarmServiceDesignJson);
+                SwarmServiceSpecOptions desiredLocal = SwarmServiceEditFormatter.PreserveHiddenSettings(
+                    currentDesign?.Spec ?? snapshot.Spec,
+                    editedOptions.Spec);
+                var staged = new SwarmServiceCreateOptions
+                {
+                    Spec = desiredLocal,
+                    PlacementConstraints = currentDesign?.PlacementConstraints ?? editedOptions.PlacementConstraints,
+                    Secrets = currentDesign?.Secrets ?? editedOptions.Secrets,
+                    Configs = currentDesign?.Configs ?? editedOptions.Configs
+                };
+                SwarmServiceDesignJson = SwarmServiceDesignSerializer.Serialize(staged);
+                ApplyEditedSummary(desiredLocal);
+                DetailStatus = IsDraft ? "Draft" : "Local changes pending";
+                NotifyModified();
+                RaiseSwarmCommandStates();
+                _dialogService.ShowInfo(
+                    $"'{Name}' service 변경을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
+                    "Swarm Design Updated");
+                return true;
+            }
 
             if (!CanControlSwarmService || _containerService is not ISwarmServiceMutationService mutationService)
             {
@@ -112,6 +149,27 @@ namespace DockerDiagram.ViewModels
             PortInfo = SwarmServiceNodeProjection.InitialSummary(spec);
             EnvironmentVariables = spec.EnvironmentVariables.ToList();
             RestartPolicy = SwarmServiceNodeProjection.RestartText(spec.RestartPolicy);
+        }
+
+        public void StageSwarmPlacementConstraints(IReadOnlyList<string> constraints)
+        {
+            SwarmServiceCreateOptions? current = SwarmServiceDesignSerializer.Deserialize(
+                SwarmServiceDesignJson);
+            if (current == null)
+                throw new InvalidOperationException("먼저 service 설계 정보를 불러와야 합니다.");
+
+            var staged = new SwarmServiceCreateOptions
+            {
+                Spec = current.Spec,
+                PlacementConstraints = constraints.ToArray(),
+                Secrets = current.Secrets,
+                Configs = current.Configs
+            };
+            SwarmServiceDesignJson = SwarmServiceDesignSerializer.Serialize(staged);
+            SwarmDesignManagesPlacement = true;
+            DetailStatus = IsDraft ? "Draft" : "Local changes pending";
+            NotifyModified();
+            RaiseSwarmCommandStates();
         }
 
         private void RestoreAfterEditFailure(

@@ -1,4 +1,3 @@
-using System.IO;
 using DockerDiagram.Infrastructure;
 
 namespace DockerDiagram.Tests;
@@ -6,9 +5,9 @@ namespace DockerDiagram.Tests;
 public sealed class DockerContextServiceTests
 {
     [Fact]
-    public void ParseContextInspectReadsEndpointAndTlsMaterial()
+    public void ParseContextInspectMapsTlsContextAndKeepsPlainLocalContextUnencrypted()
     {
-        const string json = """
+        const string tlsJson = """
             [
               {
                 "Name": "production",
@@ -27,27 +26,20 @@ public sealed class DockerContextServiceTests
               }
             ]
             """;
-
-        var context = DockerContextService.ParseContextInspect(json);
-
-        Assert.Equal("production", context.Name);
-        Assert.Equal("tcp://docker.example.test:2376", context.DockerEndpoint);
-        Assert.True(context.TlsEnabled);
-        Assert.False(context.TlsSkipVerify);
-        Assert.Equal(3, context.TlsFiles.Count);
-        Assert.Equal("C:\\docker-contexts\\production", context.TlsPath);
-    }
-
-    [Fact]
-    public void ParseContextInspectPlainLocalContextDoesNotEnableTls()
-    {
-        const string json = """
+        const string localJson = """
             [{"Name":"default","Endpoints":{"docker":{"Host":"npipe:////./pipe/docker_engine","SkipTLSVerify":false}},"TLSMaterial":{},"Storage":{}}]
             """;
 
-        var context = DockerContextService.ParseContextInspect(json);
+        var tls = DockerContextService.ParseContextInspect(tlsJson);
+        var local = DockerContextService.ParseContextInspect(localJson);
 
-        Assert.False(context.TlsEnabled);
-        Assert.Empty(context.TlsFiles);
+        Assert.Equal("production", tls.Name);
+        Assert.Equal("tcp://docker.example.test:2376", tls.DockerEndpoint);
+        Assert.True(tls.TlsEnabled);
+        Assert.False(tls.TlsSkipVerify);
+        Assert.Equal(3, tls.TlsFiles.Count);
+        Assert.Equal("C:\\docker-contexts\\production", tls.TlsPath);
+        Assert.False(local.TlsEnabled);
+        Assert.Empty(local.TlsFiles);
     }
 }

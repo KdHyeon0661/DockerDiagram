@@ -11,7 +11,7 @@ namespace DockerDiagram.Models
     /// </summary>
     public class DiagramFile
     {
-        public const string CurrentVersion = "1.52";
+        public const string CurrentVersion = "1.54";
 
         public string Version { get; set; } = CurrentVersion; // 파일 구조의 버전 (하위 호환성 체크용)
         public DateTime SavedAt { get; set; } = DateTime.Now; // 파일이 마지막으로 저장된 시간
@@ -20,6 +20,9 @@ namespace DockerDiagram.Models
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public DiagramRecoveryMetadata? Recovery { get; set; }
+
+        [JsonIgnore]
+        public bool WasSynchronizationMetadataMigrated { get; set; }
     }
 
     public sealed class DiagramRecoveryMetadata
@@ -33,9 +36,24 @@ namespace DockerDiagram.Models
     /// </summary>
     public class SheetData
     {
+        public const int CurrentSynchronizationMetadataVersion = 1;
+
         public string Title { get; set; } = "Sheet"; // 시트의 이름
         public ConnectionProfile Profile { get; set; } = new ConnectionProfile(); // 해당 시트가 사용하던 도커 접속 정보
         public RuntimeKind RuntimeKind { get; set; } = RuntimeKind.DockerEngine; // 시트가 바라보는 런타임 종류
+
+        // --- Docker 동기화 상태 ---
+        public int SynchronizationMetadataVersion { get; set; }
+        public string SheetId { get; set; } = string.Empty;
+        public SheetSyncParticipation SyncParticipation { get; set; } = SheetSyncParticipation.Included;
+        public SheetSyncCondition SyncCondition { get; set; } = SheetSyncCondition.Clean;
+        public long DesiredRevision { get; set; }
+        public long AppliedRevision { get; set; }
+        public DateTime? LastSyncVerifiedAtUtc { get; set; }
+        public bool HasEverApplied { get; set; }
+        public List<DiagramResourceBinding> ResourceBindings { get; set; } = [];
+        public List<DiagramSyncIssue> SyncIssues { get; set; } = [];
+        public List<string> OfflineChangedBindingIds { get; set; } = [];
 
         // --- 화면 뷰(줌/팬) 상태 ---
         public double MapWidth { get; set; } // 도화지 전체 가로 길이
@@ -61,6 +79,7 @@ namespace DockerDiagram.Models
         public string DockerId { get; set; } = string.Empty; // 실제 도커 엔진에 생성된 컨테이너/볼륨의 ID
         public string Name { get; set; } = string.Empty; // 노드(도커 리소스)의 이름
         public string ImageName { get; set; } = string.Empty; // 컨테이너인 경우 사용된 이미지 이름
+        public string ImageDigest { get; set; } = string.Empty;
         public string Driver { get; set; } = string.Empty; // 볼륨 등 저장소 노드의 Docker 드라이버
         public string HostPath { get; set; } = string.Empty; // Bind mount가 참조하는 Docker 호스트 경로
         public string PortInfo { get; set; } = string.Empty; // 포트 또는 Swarm replica 요약 표시
@@ -69,6 +88,15 @@ namespace DockerDiagram.Models
         public RuntimeKind RuntimeKind { get; set; } = RuntimeKind.DockerEngine;
         public RuntimeResourceKind ResourceKind { get; set; } = RuntimeResourceKind.Unspecified;
         public RuntimeBindingState BindingState { get; set; } = RuntimeBindingState.Bound;
+        public string SyncBindingId { get; set; } = string.Empty;
+        public DiagramResourceOwnership ResourceOwnership { get; set; } = DiagramResourceOwnership.LocalOnly;
+        public DiagramResourceSyncState ResourceSyncState { get; set; } = DiagramResourceSyncState.LocalOnly;
+        public string RuntimeResourceId { get; set; } = string.Empty;
+        public string OwnershipLabel { get; set; } = string.Empty;
+        public string LastAppliedFingerprint { get; set; } = string.Empty;
+        public DateTime? LastSyncVerifiedAtUtc { get; set; }
+        public bool HasEverApplied { get; set; }
+        public string LastSyncError { get; set; } = string.Empty;
 
         // --- 시각적 위치 및 크기 정보 ---
         public double X { get; set; }
@@ -80,6 +108,11 @@ namespace DockerDiagram.Models
         public List<string> PortBindings { get; set; } = []; // 포트 매핑 정보
         public List<string> EnvironmentVariables { get; set; } = []; // 환경 변수 정보
         public List<ContainerMountSpec> MountSpecifications { get; set; } = [];
+        public string ContainerCommand { get; set; } = string.Empty;
+        public bool ContainerTty { get; set; }
+        public long ContainerMemoryMb { get; set; }
+        public double ContainerCpuCount { get; set; }
+        public string ContainerNetworkMode { get; set; } = string.Empty;
         public Dictionary<string, string> NetworkStaticIps { get; set; } = []; // 네트워크별 정적 IPv4
         public Dictionary<string, ContainerNetworkOptions> NetworkOptions { get; set; } = []; // 네트워크별 연결 옵션
         public string DockerVolumeName { get; set; } = string.Empty; // 실제 Docker 볼륨 이름
@@ -102,8 +135,12 @@ namespace DockerDiagram.Models
         public bool SwarmDiagramManagesPublishedPorts { get; set; }
         public bool SwarmDiagramManagesMounts { get; set; }
         public bool SwarmDiagramManagesNetworks { get; set; }
+        public bool SwarmDiagramManagesSecrets { get; set; }
+        public bool SwarmDiagramManagesConfigs { get; set; }
         public bool IsSwarmDiagramDirty { get; set; }
         public bool IsAutoGeneratedSwarmTopologyNode { get; set; }
+        public string SwarmServiceDesignJson { get; set; } = string.Empty;
+        public bool SwarmDesignManagesPlacement { get; set; }
         public bool IsKubernetesPod { get; set; } // Kubernetes Pod를 읽기 전용 노드로 표시
         public string KubernetesKind { get; set; } = string.Empty;
         public string KubernetesApiResource { get; set; } = string.Empty;
@@ -162,6 +199,15 @@ namespace DockerDiagram.Models
         public RuntimeKind RuntimeKind { get; set; } = RuntimeKind.DockerEngine;
         public RuntimeResourceKind ResourceKind { get; set; } = RuntimeResourceKind.Unspecified;
         public RuntimeBindingState BindingState { get; set; } = RuntimeBindingState.Bound;
+        public string SyncBindingId { get; set; } = string.Empty;
+        public DiagramResourceOwnership ResourceOwnership { get; set; } = DiagramResourceOwnership.LocalOnly;
+        public DiagramResourceSyncState ResourceSyncState { get; set; } = DiagramResourceSyncState.LocalOnly;
+        public string RuntimeResourceId { get; set; } = string.Empty;
+        public string OwnershipLabel { get; set; } = string.Empty;
+        public string LastAppliedFingerprint { get; set; } = string.Empty;
+        public DateTime? LastSyncVerifiedAtUtc { get; set; }
+        public bool HasEverApplied { get; set; }
+        public string LastSyncError { get; set; } = string.Empty;
         public string Driver { get; set; } = "bridge";
         public string Subnet { get; set; } = string.Empty;
         public string Gateway { get; set; } = string.Empty;
@@ -171,6 +217,7 @@ namespace DockerDiagram.Models
         public bool EnableIPv6 { get; set; }
         public bool External { get; set; }
         public string ComposeNetworkName { get; set; } = string.Empty;
+        public string ComposeProjectName { get; set; } = string.Empty;
         public string ComposeProjectIdentity { get; set; } = string.Empty;
         public string ComposeLayoutInstanceId { get; set; } = string.Empty;
         public string ComposeRawNetworkYaml { get; set; } = string.Empty;

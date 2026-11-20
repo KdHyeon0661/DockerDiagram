@@ -4,6 +4,8 @@ using System.Windows.Input;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Diagram;
+using DockerDiagram.ApplicationServices;
+using DockerDiagram.Infrastructure;
 using DockerDiagram.Models;
 using DockerDiagram.ViewModels;
 
@@ -26,6 +28,17 @@ namespace DockerDiagram
         {
             CloseAllOptionPopups();
             ImageDockerPopup.IsOpen = true;
+        }
+
+        private void ShowLatestStackTemplateLog_Click(object sender, RoutedEventArgs e)
+        {
+            CloseAllOptionPopups();
+            if (!Views.DialogService.TryShowLatestStackTemplateLog(this))
+            {
+                _dialogService.ShowInfo(
+                    "아직 확인할 Stack 템플릿 로그가 없습니다.",
+                    "Stack 템플릿 로그");
+            }
         }
 
         private void SheetNavigationButton_Click(object sender, RoutedEventArgs e)
@@ -273,7 +286,25 @@ namespace DockerDiagram
                 DataContext = ViewModel.Explorer,
                 Owner = this
             };
+            imgWindow.BasicBuildRequestedAsync = () => RunBasicImageBuildAsync(imgWindow);
+            imgWindow.AdvancedBuildRequestedAsync = () => RunAdvancedImageBuildAsync(imgWindow);
+            bool buildsAvailable = ViewModel.ActiveSheet is { IsRuntimeUnavailable: false };
+            imgWindow.SetBuildAvailability(
+                buildsAvailable,
+                buildsAvailable ? null : "Docker가 오프라인이므로 이미지 빌드를 사용할 수 없습니다.");
             imgWindow.ShowDialog();
+        }
+
+        private void ShowResidualCleanupCenter_Click(object sender, RoutedEventArgs e)
+        {
+            CloseAllOptionPopups();
+            if (DataContext is not MainViewModel vm) return;
+
+            var dialog = new Views.ResidualCleanupCenterDialog(vm, _dialogService)
+            {
+                Owner = this
+            };
+            dialog.ShowDialog();
         }
 
         private async void ImportImageFromTar_Click(object sender, RoutedEventArgs e)
@@ -362,17 +393,159 @@ namespace DockerDiagram
 
         private async void MenuBuildImage_Click(object sender, RoutedEventArgs e)
         {
+            CloseAllOptionPopups();
+            await RunBasicImageBuildAsync(this);
+        }
+
+        private async Task RunBasicImageBuildAsync(Window owner)
+        {
+            if (DataContext is not MainViewModel vm || vm.ActiveSheet == null)
+            {
+                _dialogService.ShowInfo("활성화된 Docker 시트가 없습니다.", "이미지 빌드");
+                return;
+            }
+            if (vm.ActiveSheet.IsRuntimeUnavailable)
+            {
+                _dialogService.ShowInfo(
+                    "Docker가 오프라인이므로 이미지를 빌드할 수 없습니다.\nDocker 연결 후 다시 시도하세요.",
+                    "이미지 빌드 사용 불가");
+                return;
+            }
+
             var dlg = new Views.BuildImageDialog(_dialogService);
-            dlg.Owner = this;
+            dlg.Owner = owner;
 
             if (dlg.ShowDialog() == true)
             {
-                if (this.DataContext is ViewModels.MainViewModel vm)
-                {
-                    await vm.BuildImageOnlyAsync(dlg.TagName, dlg.DockerfileContent, dlg.DockerfilePath);
-                }
+                await vm.BuildImageOnlyAsync(dlg.TagName, dlg.DockerfileContent, dlg.DockerfilePath);
             }
         }
+
+        private async void MenuAdvancedBuildImage_Click(object sender, RoutedEventArgs e)
+        {
+            CloseAllOptionPopups();
+            await RunAdvancedImageBuildAsync(this);
+        }
+
+        private async Task RunAdvancedImageBuildAsync(Window owner)
+        {
+            if (DataContext is not MainViewModel vm || vm.ActiveSheet == null)
+            {
+                _dialogService.ShowInfo("활성화된 Docker 시트가 없습니다.", "Buildx 이미지 빌드");
+                return;
+            }
+            if (vm.ActiveSheet.IsRuntimeUnavailable)
+            {
+                _dialogService.ShowInfo(
+                    "Docker가 오프라인이므로 Buildx 이미지를 빌드할 수 없습니다.\nDocker 연결 후 다시 시도하세요.",
+                    "Buildx 사용 불가");
+                return;
+            }
+
+            SheetViewModel buildSheet = vm.ActiveSheet;
+            var runner = new DockerBuildxCommandRunner(buildSheet.Profile);
+            var builderProvider = new DockerBuildxBuilderProvider(runner, buildSheet.Profile);
+            var hostCapabilityProvider = new DockerBuildxHostCapabilityProvider(buildSheet.DockerService);
+            IReadOnlyList<BuildxBuilderInfo> builders;
+            BuildxHostCapabilities hostCapabilities;
+            try
+            {
+                Mouse.OverrideCursor = Cursors.Wait;
+                builders = await builderProvider.GetBuildersAsync(vm.LifetimeToken);
+                try
+                {
+                    hostCapabilities = await hostCapabilityProvider.GetCapabilitiesAsync(vm.LifetimeToken);
+                }
+                catch (OperationCanceledException) when (vm.LifetimeToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warning("Buildx 이미지 저장소 capability 확인 실패", ex);
+                    hostCapabilities = BuildxHostCapabilities.Unknown;
+                }
+            }
+            catch (OperationCanceledException) when (vm.LifetimeToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _dialogService.ShowError(ex.Message, "Buildx 사용 불가");
+                return;
+            }
+            finally
+            {
+                Mouse.OverrideCursor = null;
+            }
+
+            var settingsWindow = new Views.AdvancedImageBuildDialog(
+                _dialogService,
+                builders,
+                hostCapabilities)
+            {
+                Owner = owner
+            };
+            if (settingsWindow.ShowDialog() != true || settingsWindow.BuildRequest is not ImageBuildRequest request)
+                return;
+
+            using var progressWindow = new Views.ImageBuildProgressWindow(request.ImageReference)
+            {
+                Owner = owner
+            };
+            using var progress = progressWindow.CreateBufferedProgress();
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(
+                vm.LifetimeToken,
+                progressWindow.CancellationToken);
+            progressWindow.Show();
+
+            try
+            {
+                var coordinator = new ImageBuildCoordinator(new BuildxImageBuildBackend(
+                    runner,
+                    builderProvider,
+                    hostCapabilityProvider));
+                ImageBuildResult result = await coordinator.BuildAsync(request, progress, operation.Token);
+                if (result.UpdatesLocalImageStore && ReferenceEquals(vm.ActiveSheet, buildSheet))
+                    await vm.RefreshRuntimeResourcesAsync();
+                string digest = string.IsNullOrWhiteSpace(result.Digest)
+                    ? string.Empty
+                    : $"\nDigest: {result.Digest}";
+                _dialogService.ShowInfo(
+                    $"Buildx 이미지 빌드가 완료되었습니다.\n출력: {DescribeBuildOutput(result)}{digest}",
+                    "Buildx 빌드 완료");
+            }
+            catch (OperationCanceledException) when (vm.LifetimeToken.IsCancellationRequested)
+            {
+                AppLog.Info($"Buildx 이미지 빌드가 애플리케이션 종료로 취소되었습니다: {request.ImageReference}");
+            }
+            catch (OperationCanceledException) when (progressWindow.CancellationToken.IsCancellationRequested)
+            {
+                _dialogService.ShowInfo("Buildx 이미지 빌드를 취소했습니다.", "Buildx 빌드 취소");
+            }
+            catch (Exception ex)
+            {
+                _dialogService.ShowError(ex.Message, "Buildx 빌드 실패");
+            }
+            finally
+            {
+                progress.FlushPending();
+                progressWindow.MarkFinished();
+                progressWindow.Close();
+            }
+        }
+
+        private static string DescribeBuildOutput(ImageBuildResult result) => result.OutputType switch
+        {
+            ImageBuildOutputType.DockerImageStore => $"로컬 이미지 {result.ImageReference}",
+            ImageBuildOutputType.Registry => $"Registry {result.ImageReference}",
+            ImageBuildOutputType.OciArchive => $"OCI archive {result.OutputLocation}",
+            ImageBuildOutputType.DockerArchive => $"Docker archive {result.OutputLocation}",
+            ImageBuildOutputType.LocalDirectory => $"로컬 폴더 {result.OutputLocation}",
+            ImageBuildOutputType.CacheOnly => "BuildKit cache",
+            _ => result.OutputLocation
+        };
 
         private void ShowDiskUsage_Click(object sender, RoutedEventArgs e)
         {

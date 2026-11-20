@@ -15,6 +15,7 @@ namespace DockerDiagram.ViewModels
             ArgumentNullException.ThrowIfNull(resource);
             SheetViewModel? sheet = ActiveSheet;
             if (sheet?.RuntimeKind != RuntimeKind.DockerSwarm) return Task.CompletedTask;
+            if (sheet.IsDiagramInteractionLocked) return Task.CompletedTask;
 
             RuntimeResourceKind resourceKind = resource.Kind == SwarmDataResourceKind.Secret
                 ? RuntimeResourceKind.SwarmSecret
@@ -43,6 +44,11 @@ namespace DockerDiagram.ViewModels
                     RuntimeBindingState.Bound,
                     IsConnected: true));
             node.ContainerId = resource.Id;
+            node.RuntimeResourceId = resource.Id;
+            node.ResourceOwnership = DiagramResourceOwnership.ExternalReference;
+            node.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+            node.HasEverApplied = true;
+            node.LastSyncVerifiedAtUtc = DateTime.UtcNow;
             node.DetailStatus = $"Bound · {DockerIdFormatter.Shorten(resource.Id)}";
             node.StatusColor = resource.Kind == SwarmDataResourceKind.Secret ? "#C08A00" : "#4D7C6F";
             sheet.Nodes.Add(node);
@@ -60,6 +66,7 @@ namespace DockerDiagram.ViewModels
             options.Validate();
             SheetViewModel? sheet = ActiveSheet;
             if (sheet?.RuntimeKind != RuntimeKind.DockerSwarm ||
+                sheet.IsDiagramInteractionLocked ||
                 sheet.IsRuntimeUnavailable ||
                 sheet.DockerService is not ISwarmDataResourceMutationService mutationService)
             {
@@ -100,7 +107,20 @@ namespace DockerDiagram.ViewModels
                 SwarmDataResourceMutationResult result;
                 try
                 {
-                    result = await mutationService.CreateSwarmDataResourceAsync(options);
+                    var managedLabels = new Dictionary<string, string>(options.Labels)
+                    {
+                        ["com.dockerdiagram.managed"] = "true",
+                        ["com.dockerdiagram.sheet"] = sheet.SheetId,
+                        ["com.dockerdiagram.binding"] = node.SyncBindingId
+                    };
+                    result = await mutationService.CreateSwarmDataResourceAsync(
+                        new SwarmDataResourceCreateOptions
+                        {
+                            Kind = options.Kind,
+                            Name = options.Name,
+                            Data = options.Data,
+                            Labels = managedLabels
+                        });
                 }
                 catch (Exception ex)
                 {
@@ -112,6 +132,12 @@ namespace DockerDiagram.ViewModels
                 }
 
                 node.ContainerId = result.ResourceId;
+                node.RuntimeResourceId = result.ResourceId;
+                node.ResourceOwnership = DiagramResourceOwnership.Managed;
+                node.OwnershipLabel = node.SyncBindingId;
+                node.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+                node.HasEverApplied = true;
+                node.LastSyncVerifiedAtUtc = DateTime.UtcNow;
                 node.BindingState = RuntimeBindingState.Bound;
                 node.ClearCreationFailure();
                 node.EndCreating();

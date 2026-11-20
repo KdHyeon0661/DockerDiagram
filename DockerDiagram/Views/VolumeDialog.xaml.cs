@@ -46,10 +46,10 @@ namespace DockerDiagram.Views
 
             if (mode == VolumeDialogMode.SwarmDefinition)
             {
-                Title = "Define Swarm Volume";
-                btnOk.Content = "Add";
+                Title = "Swarm 볼륨 정의";
+                btnOk.Content = "시트에 추가";
                 SwarmDefinitionNotice.Visibility = Visibility.Visible;
-                chkExternal.Content = "Existing/external volume reference";
+                chkExternal.Content = "기존/외부 볼륨 참조";
                 DockerVolumeNameLabel.Text = "원본 볼륨 이름 (선택):";
             }
 

@@ -9,18 +9,22 @@ namespace DockerDiagram.Tests;
 
 public sealed class DiagramDeletionSupportTests
 {
-    [Theory]
-    [InlineData(RuntimeKind.DockerEngine, RelationType.VolumeMount, true)]
-    [InlineData(RuntimeKind.DockerSwarm, RelationType.VolumeMount, false)]
-    [InlineData(RuntimeKind.DockerSwarm, RelationType.SwarmPublishedPort, false)]
-    public void StandaloneVolumeUnmountIsNeverUsedForSwarmRelations(
-        RuntimeKind runtimeKind,
-        RelationType relationType,
-        bool expected)
+    [Fact]
+    public void StandaloneVolumeUnmountIsNeverUsedForSwarmRelations()
     {
-        Assert.Equal(
-            expected,
-            DiagramDeletionSupport.RequiresStandaloneVolumeUnmount(runtimeKind, relationType));
+        var cases = new[]
+        {
+            (RuntimeKind.DockerEngine, RelationType.VolumeMount, true),
+            (RuntimeKind.DockerSwarm, RelationType.VolumeMount, false),
+            (RuntimeKind.DockerSwarm, RelationType.SwarmPublishedPort, false)
+        };
+
+        foreach ((RuntimeKind runtimeKind, RelationType relationType, bool expected) in cases)
+        {
+            Assert.Equal(
+                expected,
+                DiagramDeletionSupport.RequiresStandaloneVolumeUnmount(runtimeKind, relationType));
+        }
     }
 
     [Fact]

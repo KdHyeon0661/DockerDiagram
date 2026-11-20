@@ -24,7 +24,7 @@ namespace DockerDiagram.ApplicationServices
             try
             {
                 engineReachable = await ((ISystemService)service)
-                    .PingAsync()
+                    .PingAsync(cancellationToken)
                     .WaitAsync(SwarmOperationTiming.ReadinessQueryTimeout, cancellationToken);
             }
             catch (OperationCanceledException)
@@ -105,7 +105,7 @@ namespace DockerDiagram.ApplicationServices
                 try
                 {
                     List<DockerNetworkGroup> networks = await ((INetworkService)service)
-                        .GetNetworksAsync()
+                        .GetNetworksAsync(cancellationToken)
                         .WaitAsync(SwarmOperationTiming.ReadinessQueryTimeout, cancellationToken);
                     ingressNetworkAvailable = SwarmIngressNetworkSupport.HasIngressNetwork(networks);
                 }

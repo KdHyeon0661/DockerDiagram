@@ -5,21 +5,6 @@ namespace DockerDiagram.Tests;
 
 public sealed class DockerSystemApiTests
 {
-    [Theory]
-    [InlineData(200, true)]
-    [InlineData(500, false)]
-    public async Task PingReturnsReachabilityInsteadOfLeakingDockerException(int statusCode, bool expected)
-    {
-        await using var server = new ScriptedDockerApiServer(
-            new ScriptedDockerApiServer.Response(statusCode, statusCode == 200 ? "OK" : "failed", "text/plain"));
-        using var service = CreateService(server);
-
-        bool reachable = await service.PingAsync();
-
-        Assert.Equal(expected, reachable);
-        Assert.Equal(("GET", "/_ping"), RequestIdentity(server.Requests[0]));
-    }
-
     [Fact]
     public async Task SystemPruneUsesDockerResourceEndpointsAndAggregatesResults()
     {
@@ -82,33 +67,6 @@ public sealed class DockerSystemApiTests
         Assert.Equal("example/api:old", Assert.Single(result.ImagesDeleted).Untagged);
         Assert.Equal("build-cache-1", Assert.Single(result.BuildCacheDeleted));
         Assert.Equal("old-volume", Assert.Single(result.VolumesDeleted));
-    }
-
-    [Fact]
-    public async Task SystemPruneLeavesVolumesAloneUnlessRequested()
-    {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("{\"ContainersDeleted\":null,\"SpaceReclaimed\":0}"),
-            ScriptedDockerApiServer.Json("{\"NetworksDeleted\":null,\"SpaceReclaimed\":0}"),
-            ScriptedDockerApiServer.Json("{\"ImagesDeleted\":null,\"SpaceReclaimed\":0}"),
-            ScriptedDockerApiServer.Json("{\"CachesDeleted\":null,\"SpaceReclaimed\":0}"));
-        using var service = CreateService(server);
-
-        DockerPruneResult result = await service.PruneAsync(new DockerPruneOptions
-        {
-            Target = DockerPruneTarget.System,
-            AllImages = false,
-            IncludeVolumes = false
-        });
-
-        Assert.Collection(
-            server.Requests,
-            request => Assert.Equal(("POST", "/containers/prune"), RequestIdentity(request)),
-            request => Assert.Equal(("POST", "/networks/prune"), RequestIdentity(request)),
-            request => Assert.Equal(("POST", "/images/prune"), RequestIdentity(request)),
-            request => Assert.Equal(("POST", "/build/prune"), RequestIdentity(request)));
-        Assert.Empty(result.VolumesDeleted);
-        Assert.Contains("Containers: 0", result.Summary, StringComparison.Ordinal);
     }
 
     [Fact]

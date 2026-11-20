@@ -10,7 +10,7 @@ namespace DockerDiagram
     {
         private async void EditSwarmService_Click(object sender, RoutedEventArgs e)
         {
-            if (DataContext is not NodeViewModel node || !node.CanControlSwarmService) return;
+            if (DataContext is not NodeViewModel node || !node.CanEditSwarmService) return;
             if (sender is Button actionButton) actionButton.IsEnabled = false;
 
             try
@@ -32,7 +32,7 @@ namespace DockerDiagram
             finally
             {
                 Mouse.OverrideCursor = null;
-                if (sender is Button completedButton) completedButton.IsEnabled = node.CanControlSwarmService;
+                if (sender is Button completedButton) completedButton.IsEnabled = node.CanEditSwarmService;
             }
         }
     }

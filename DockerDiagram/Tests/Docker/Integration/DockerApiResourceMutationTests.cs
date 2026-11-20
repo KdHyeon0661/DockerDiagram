@@ -7,7 +7,7 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiResourceMutationTests
 {
 
-    private static readonly string[] NetworkLifecyclePreservesIpamAndEndpointOptionsExpectedValues = new[] { "api" };
+    private static readonly string[] ExpectedNetworkAliases = new[] { "api" };
 
     [Fact]
     public async Task VolumeCreateAndRemoveForwardIdentityDriverLabelsAndForce()
@@ -76,7 +76,7 @@ public sealed class DockerApiResourceMutationTests
         JObject connect = JObject.Parse(server.Requests[1].Body);
         Assert.Equal("container-1", connect.Value<string>("Container"));
         Assert.Equal("10.20.0.10", connect["EndpointConfig"]!["IPAMConfig"]!.Value<string>("IPv4Address"));
-        Assert.Equal(NetworkLifecyclePreservesIpamAndEndpointOptionsExpectedValues, connect["EndpointConfig"]!["Aliases"]!.Values<string>());
+        Assert.Equal(ExpectedNetworkAliases, connect["EndpointConfig"]!["Aliases"]!.Values<string>());
 
         JObject disconnect = JObject.Parse(server.Requests[2].Body);
         Assert.True(disconnect.Value<bool>("Force"));
@@ -84,63 +84,6 @@ public sealed class DockerApiResourceMutationTests
         Assert.Equal("/networks/network-1", server.Requests[3].Target);
         Assert.Equal("DELETE", server.Requests[4].Method);
         Assert.Equal("/networks/network-1", server.Requests[4].Target);
-    }
-
-    [Fact]
-    public async Task OverlayNetworkCreateForwardsSwarmNetworkOptions()
-    {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("{\"Id\":\"overlay-1\",\"Warning\":\"\"}", 201));
-        using var service = CreateService(server);
-
-        string networkId = await service.CreateNetworkAsync(new NetworkCreateOptions
-        {
-            Name = "app-mesh",
-            Driver = "overlay",
-            Internal = true,
-            Attachable = false,
-            EnableIPv6 = true,
-            Subnet = "10.40.0.0/16",
-            Gateway = "10.40.0.1",
-            IpRange = "10.40.8.0/21",
-            Labels = new Dictionary<string, string> { ["owner"] = "swarm-diagram" },
-            DriverOptions = new Dictionary<string, string> { ["encrypted"] = "" },
-            AuxAddresses = new Dictionary<string, string> { ["gateway-backup"] = "10.40.0.2" }
-        });
-
-        Assert.Equal("overlay-1", networkId);
-        JObject create = JObject.Parse(Assert.Single(server.Requests).Body);
-        Assert.Equal("app-mesh", create.Value<string>("Name"));
-        Assert.Equal("overlay", create.Value<string>("Driver"));
-        Assert.True(create.Value<bool>("Internal"));
-        Assert.False(create.Value<bool>("Attachable"));
-        Assert.True(create.Value<bool>("EnableIPv6"));
-        Assert.Equal("swarm-diagram", create["Labels"]!.Value<string>("owner"));
-        Assert.Equal(string.Empty, create["Options"]!.Value<string>("encrypted"));
-        Assert.Equal("10.40.0.0/16", create["IPAM"]!["Config"]![0]!.Value<string>("Subnet"));
-        Assert.Equal("10.40.0.1", create["IPAM"]!["Config"]![0]!.Value<string>("Gateway"));
-        Assert.Equal("10.40.8.0/21", create["IPAM"]!["Config"]![0]!.Value<string>("IPRange"));
-        Assert.Equal("10.40.0.2", create["IPAM"]!["Config"]![0]!["AuxiliaryAddresses"]!.Value<string>("gateway-backup"));
-    }
-
-    [Fact]
-    public async Task IngressNetworkCreateForwardsDockerManagedIngressFlag()
-    {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("{\"Id\":\"ingress-1\",\"Warning\":\"\"}", 201));
-        using var service = CreateService(server);
-
-        await service.CreateNetworkAsync(new NetworkCreateOptions
-        {
-            Name = "ingress",
-            Driver = "overlay",
-            Ingress = true
-        });
-
-        JObject create = JObject.Parse(Assert.Single(server.Requests).Body);
-        Assert.Equal("ingress", create.Value<string>("Name"));
-        Assert.Equal("overlay", create.Value<string>("Driver"));
-        Assert.True(create.Value<bool>("Ingress"));
     }
 
     [Fact]

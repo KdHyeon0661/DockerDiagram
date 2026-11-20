@@ -310,6 +310,7 @@ namespace DockerDiagram.ApplicationServices
                             Array.Empty<GroupViewModel>(),
                             forceVolumeDelete,
                             deleteExternalVolume);
+                        sheet.ForgetSynchronizationBinding(node);
                     }
 
                     await RemoveNodesFromDiagramOnlyAsync(sheet, diagramNodes, relatedConnectors, containingGroups);
@@ -340,7 +341,15 @@ namespace DockerDiagram.ApplicationServices
                 },
                 redo: async () =>
                 {
-                    if (affectsDocker) await DeleteDockerObjectsAsync(sheet, targetService, Array.Empty<NodeViewModel>(), new[] { group });
+                    if (affectsDocker)
+                    {
+                        await DeleteDockerObjectsAsync(
+                            sheet,
+                            targetService,
+                            Array.Empty<NodeViewModel>(),
+                            new[] { group });
+                        sheet.ForgetSynchronizationBinding(group);
+                    }
                     await RemoveGroupFromDiagramOnlyAsync(sheet, group, relatedConnectors);
                     _markModified();
                 });

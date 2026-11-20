@@ -10,71 +10,130 @@ namespace DockerDiagram.ViewModels
     {
         public async Task<bool> ApplySwarmDiagramTopologyAsync()
         {
-            if (!CanControlSwarmService || ParentSheet?.RuntimeKind != RuntimeKind.DockerSwarm)
+            if (!CanEditSwarmService || ParentSheet?.RuntimeKind != RuntimeKind.DockerSwarm)
             {
-                _dialogService.ShowError("현재 Swarm service에는 다이어그램 설정을 적용할 수 없습니다.", "Apply Swarm Diagram");
+                _dialogService.ShowError("현재 Swarm service의 다이어그램 설계를 변경할 수 없습니다.", "Swarm Design");
                 return false;
             }
 
             IReadOnlyList<ConnectorViewModel> related = ParentSheet.Connectors
                 .Where(connector => ReferenceEquals(connector.Source, this) || ReferenceEquals(connector.Target, this))
                 .ToArray();
-            if (related.Any(connector => connector.RelationType is RelationType.SwarmSecretReference or RelationType.SwarmConfigReference))
-            {
-                _dialogService.ShowError(
-                    "Secret/Config 연결은 실제 Swarm 리소스 ID가 필요합니다. 아직 생성되지 않은 Draft Secret/Config 연결을 제거한 뒤 다시 적용해 주세요.",
-                    "Apply Swarm Diagram");
-                return false;
-            }
-
             GroupViewModel[] overlayGroups = ParentSheet.Groups
                 .Where(group => group.ResourceKind == RuntimeResourceKind.SwarmOverlayNetwork && group.ContainedNodes.Contains(this))
                 .ToArray();
 
-            if (!await ConfirmSwarmVolumeScopeAsync(related))
-                return false;
-
-            if (!related.Any(connector => connector.RelationType is RelationType.SwarmPublishedPort or RelationType.VolumeMount) &&
+            if (!related.Any(connector => connector.RelationType is
+                    RelationType.SwarmPublishedPort or
+                    RelationType.VolumeMount or
+                    RelationType.SwarmSecretReference or
+                    RelationType.SwarmConfigReference) &&
                 overlayGroups.Length == 0 &&
                 !SwarmDiagramManagesPublishedPorts &&
                 !SwarmDiagramManagesMounts &&
-                !SwarmDiagramManagesNetworks)
+                !SwarmDiagramManagesNetworks &&
+                !SwarmDiagramManagesSecrets &&
+                !SwarmDiagramManagesConfigs)
             {
                 _dialogService.ShowInfo(
-                    "적용할 published port, volume mount 또는 overlay network 관계가 없습니다.",
-                    "Apply Swarm Diagram");
+                    "동기화 변경에 포함할 published port, volume mount, overlay network 또는 Secret/Config 관계가 없습니다.",
+                    "Swarm Design");
                 return false;
             }
 
-            try
-            {
-                await EnsureOverlayNetworksAsync(overlayGroups);
-                SwarmServiceEditSnapshot snapshot = await LoadSwarmServiceEditSnapshotAsync();
-                SwarmDiagramTopologyInput topology = BuildTopologyInput(related, overlayGroups);
-                SwarmServiceSpecOptions compiled = SwarmDiagramTopologyCompiler.Apply(snapshot.Spec, topology);
-                bool updated = await ApplySwarmServiceEditAsync(
-                    snapshot,
-                    new SwarmServiceCreateOptions { Spec = compiled });
-                if (!updated) return false;
+            SwarmDiagramTopologyInput topology = BuildTopologyInput(related, overlayGroups);
 
-                RememberManagedTopology(topology);
-                BindAppliedDraftResources(related);
-                IsSwarmDiagramDirty = false;
-                NotifyModified();
-                return true;
-            }
-            catch (Exception ex)
+            if (!UsesStagedSwarmDesign)
             {
-                _dialogService.ShowError(
-                    $"Swarm 다이어그램 적용 실패:\n{ex.GetBaseException().Message}",
-                    "Apply Swarm Diagram");
-                return false;
+                if (!CanControlSwarmService ||
+                    _containerService is not ISwarmDataResourceMutationService mutationService)
+                {
+                    _dialogService.ShowError(
+                        "현재 Swarm Manager 연결에서는 service 토폴로지를 적용할 수 없습니다.",
+                        "Apply Swarm Diagram");
+                    return false;
+                }
+
+                if (!await ConfirmSwarmVolumeScopeAsync(related))
+                    return false;
+
+                try
+                {
+                    await EnsureOverlayNetworksAsync(overlayGroups);
+                    SwarmServiceEditSnapshot snapshot = await LoadSwarmServiceEditSnapshotAsync();
+                    SwarmServiceSpecOptions compiled = SwarmDiagramTopologyCompiler.Apply(snapshot.Spec, topology);
+                    List<SwarmServiceResourceReferenceOptions> secrets = ResolveReferencedResources(
+                            related,
+                            RelationType.SwarmSecretReference,
+                            RuntimeResourceKind.SwarmSecret)
+                        .Select(ToResourceReference)
+                        .ToList();
+                    List<SwarmServiceResourceReferenceOptions> configs = ResolveReferencedResources(
+                            related,
+                            RelationType.SwarmConfigReference,
+                            RuntimeResourceKind.SwarmConfig)
+                        .Select(ToResourceReference)
+                        .ToList();
+
+                    SwarmServiceMutationResult result = await mutationService.UpdateSwarmServiceTopologyAsync(
+                        new SwarmServiceTopologyUpdateOptions
+                        {
+                            Service = new SwarmServiceUpdateOptions
+                            {
+                                ServiceId = snapshot.ServiceId,
+                                Version = snapshot.Version,
+                                Spec = compiled
+                            },
+                            ApplySecrets = SwarmDiagramManagesSecrets || secrets.Count > 0,
+                            Secrets = secrets,
+                            ApplyConfigs = SwarmDiagramManagesConfigs || configs.Count > 0,
+                            Configs = configs
+                        });
+
+                    ApplyEditedSummary(compiled);
+                    RememberManagedTopology(topology);
+                    SwarmDiagramManagesSecrets |= secrets.Count > 0;
+                    SwarmDiagramManagesConfigs |= configs.Count > 0;
+                    BindAppliedDraftResources(related);
+                    IsSwarmDiagramDirty = false;
+                    await RefreshSwarmServiceAsync();
+                    NotifyModified();
+
+                    string warnings = result.Warnings.Count == 0
+                        ? string.Empty
+                        : $"\n\n경고:\n{string.Join("\n", result.Warnings)}";
+                    _dialogService.ShowInfo(
+                        $"'{Name}' service에 다이어그램 구성을 적용했습니다.{warnings}",
+                        "Apply Swarm Diagram");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _dialogService.ShowError(
+                        $"Swarm 다이어그램 적용 실패:\n{ex.GetBaseException().Message}",
+                        "Apply Swarm Diagram");
+                    return false;
+                }
             }
+
+            RememberManagedTopology(topology);
+            SwarmDiagramManagesSecrets |= related.Any(connector =>
+                connector.RelationType == RelationType.SwarmSecretReference);
+            SwarmDiagramManagesConfigs |= related.Any(connector =>
+                connector.RelationType == RelationType.SwarmConfigReference);
+            IsSwarmDiagramDirty = true;
+            DetailStatus = IsDraft ? "Draft" : "Local changes pending";
+            NotifyModified();
+            _dialogService.ShowInfo(
+                "현재 다이어그램 관계를 로컬 service 설계에 포함했습니다. Docker에는 아직 반영하지 않았습니다.",
+                "Swarm Design Updated");
+            await Task.CompletedTask;
+            return true;
         }
 
-        private async Task EnsureOverlayNetworksAsync(IReadOnlyList<GroupViewModel> groups)
+        private async Task EnsureOverlayNetworksAsync(GroupViewModel[] groups)
         {
-            if (groups.Count == 0) return;
+            if (groups.Length == 0) return;
             if (_containerService is not INetworkService networkService)
                 throw new InvalidOperationException("현재 연결은 Docker network 작업을 지원하지 않습니다.");
 
@@ -109,7 +168,7 @@ namespace DockerDiagram.ViewModels
 
         private SwarmDiagramTopologyInput BuildTopologyInput(
             IReadOnlyList<ConnectorViewModel> related,
-            IReadOnlyList<GroupViewModel> overlayGroups)
+            GroupViewModel[] overlayGroups)
         {
             ConnectorViewModel[] portConnectors = related
                 .Where(connector => connector.RelationType == RelationType.SwarmPublishedPort)
@@ -124,7 +183,7 @@ namespace DockerDiagram.ViewModels
                 PublishedPorts = portConnectors.Select(ParsePublishedPort).ToArray(),
                 HasDiagramMounts = SwarmDiagramManagesMounts || mountConnectors.Length > 0,
                 Mounts = mountConnectors.Select(ParseMount).ToArray(),
-                HasDiagramNetworks = SwarmDiagramManagesNetworks || overlayGroups.Count > 0,
+                HasDiagramNetworks = SwarmDiagramManagesNetworks || overlayGroups.Length > 0,
                 Networks = overlayGroups.Select(group => new SwarmNetworkAttachmentOptions(
                     string.IsNullOrWhiteSpace(group.Id) ? group.Title : group.Id)).ToArray()
             };

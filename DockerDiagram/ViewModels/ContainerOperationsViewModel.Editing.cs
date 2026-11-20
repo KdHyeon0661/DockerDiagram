@@ -146,6 +146,12 @@ namespace DockerDiagram.ViewModels
         {
             HasPendingConfigurationChanges = false;
             HasPendingStorageChanges = false;
+            if (UsesLocalContainerDesign)
+            {
+                LoadLocalDesignDrafts();
+                RecreateStatus = "변경사항을 취소하고 저장된 로컬 설계를 다시 불러왔습니다.";
+                return;
+            }
             await _node.RefreshDetailsAsync(refreshMonitoring: false);
             HasPendingConfigurationChanges = false;
             HasPendingStorageChanges = false;
@@ -154,12 +160,28 @@ namespace DockerDiagram.ViewModels
 
         private async Task ApplyRecreateChangesAsync(object? parameter)
         {
-            if (!HasPendingRecreateChanges || string.IsNullOrWhiteSpace(_node.ContainerId)) return;
+            if (!HasPendingRecreateChanges) return;
             if (!ValidateDrafts(out string validationError))
             {
                 _dialogService.ShowError(validationError, "컨테이너 설정 확인");
                 return;
             }
+
+            if (UsesLocalContainerDesign)
+            {
+                if (!_dialogService.ShowConfirm(
+                        "편집한 환경 변수, 포트 및 마운트 설정을 로컬 설계에 저장할까요?\n\n" +
+                        "지금은 Docker를 변경하지 않습니다. 동기화 대상 시트에서는 다음 계획에 변경 예정으로 표시됩니다.",
+                        "로컬 설계 변경"))
+                {
+                    return;
+                }
+
+                ApplyRecreateDraftsToLocalDesign();
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_node.ContainerId)) return;
 
             if (!_dialogService.ShowConfirm(
                     "환경 변수, 포트 또는 마운트 변경에는 컨테이너 재생성이 필요합니다.\n\n" +
@@ -226,6 +248,21 @@ namespace DockerDiagram.ViewModels
                     exposedPorts);
 
                 _node.ContainerId = replacementId;
+                _node.RuntimeResourceId = replacementId;
+                _node.LastSyncVerifiedAtUtc = DateTime.UtcNow;
+                if (_node.ParentSheet is SheetViewModel ownerSheet)
+                {
+                    using (ownerSheet.SuppressSynchronizationTracking())
+                    {
+                        DiagramResourceBinding? binding = ownerSheet.ResourceBindings.FirstOrDefault(candidate =>
+                            string.Equals(candidate.BindingId, _node.SyncBindingId, StringComparison.Ordinal));
+                        if (binding != null)
+                        {
+                            binding.RuntimeResourceId = replacementId;
+                            binding.LastVerifiedAtUtc = DateTime.UtcNow;
+                        }
+                    }
+                }
                 HasPendingConfigurationChanges = false;
                 HasPendingStorageChanges = false;
                 await _node.RefreshDetailsAsync();
@@ -248,6 +285,8 @@ namespace DockerDiagram.ViewModels
                     originalRemoved,
                     wasRunning,
                     replacementId);
+                if (recovery.CleanupOperation != null)
+                    _node.ParentSheet?.ReportResidualCleanup(recovery.CleanupOperation);
                 RecreateStatus = "재생성에 실패했습니다.";
 
                 if (!originalRemoved && !string.IsNullOrWhiteSpace(snapshotImageId) &&
@@ -272,6 +311,160 @@ namespace DockerDiagram.ViewModels
                 _dialogService.SetBusyCursor(false);
                 RaiseRecreateCommandStates();
             }
+        }
+
+        private void ApplyRecreateDraftsToLocalDesign()
+        {
+            _node.EnvironmentVariables = EnvironmentItems
+                .Select(item => $"{item.Key.Trim()}={item.Value}")
+                .ToList();
+            _node.PortBindings = PortItems
+                .Select(item => FormatNodePortBinding(
+                    item.HostIp,
+                    item.HostPort,
+                    item.ContainerPort,
+                    item.Protocol))
+                .ToList();
+            _node.PortInfo = string.Join(", ", _node.PortBindings);
+
+            List<ContainerMountSpec> mounts = NamedVolumeItems
+                .Concat(BindMountItems)
+                .Concat(TmpfsMountItems)
+                .Select(item => new ContainerMountSpec
+                {
+                    Kind = item.Kind,
+                    Source = item.Kind == MountKind.Tmpfs ? string.Empty : item.Source.Trim(),
+                    Target = item.Target.Trim(),
+                    ReadOnly = item.Mode.Trim().Equals("ro", StringComparison.OrdinalIgnoreCase),
+                    BindPropagation = string.IsNullOrWhiteSpace(item.BindPropagation)
+                        ? "rprivate"
+                        : item.BindPropagation.Trim(),
+                    VolumeNoCopy = item.VolumeNoCopy,
+                    TmpfsSizeBytes = item.TmpfsSizeBytes,
+                    TmpfsMode = item.Kind == MountKind.Tmpfs
+                        ? ContainerMountParser.ParseOctalMode(item.TmpfsMode)
+                        : Convert.ToUInt32("1777", 8)
+                })
+                .ToList();
+            _node.ParentSheet!.SynchronizeContainerMounts(_node, mounts);
+
+            HasPendingConfigurationChanges = false;
+            HasPendingStorageChanges = false;
+            RecreateStatus = "로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.";
+            _node.NotifyModified();
+            RaiseRecreateCommandStates();
+            _dialogService.ShowInfo(
+                "컨테이너 설정을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
+                "로컬 설계 변경");
+        }
+
+        private void LoadLocalDesignDrafts()
+        {
+            HasPendingConfigurationChanges = false;
+            HasPendingStorageChanges = false;
+
+            EnvironmentItems.Clear();
+            foreach (string environment in _node.EnvironmentVariables ?? [])
+            {
+                int separator = environment.IndexOf('=');
+                var item = new EnvironmentVariableDisplayItem
+                {
+                    Key = separator >= 0 ? environment[..separator] : environment,
+                    Value = separator >= 0 ? environment[(separator + 1)..] : string.Empty
+                };
+                item.Changed = MarkConfigurationDirty;
+                EnvironmentItems.Add(item);
+            }
+
+            PortItems.Clear();
+            foreach (string port in _node.PortBindings ?? [])
+            {
+                (string hostIp, string hostPort, string containerPort, string protocol) =
+                    ParseNodePortBinding(port);
+                var item = new PortBindingDisplayItem
+                {
+                    HostIp = hostIp,
+                    HostPort = hostPort,
+                    ContainerPort = containerPort,
+                    Protocol = protocol
+                };
+                item.Changed = MarkConfigurationDirty;
+                PortItems.Add(item);
+            }
+
+            NamedVolumeItems.Clear();
+            BindMountItems.Clear();
+            TmpfsMountItems.Clear();
+            foreach (ContainerMountSpec mount in _node.MountSpecifications)
+            {
+                var item = new MountDisplayItem
+                {
+                    Kind = mount.Kind,
+                    Source = mount.Source,
+                    Target = mount.Target,
+                    Mode = mount.ReadOnly ? "ro" : "rw",
+                    BindPropagation = mount.BindPropagation,
+                    VolumeNoCopy = mount.VolumeNoCopy,
+                    TmpfsSizeBytes = mount.TmpfsSizeBytes,
+                    TmpfsMode = Convert.ToString(mount.TmpfsMode, 8)
+                };
+                item.Changed = MarkStorageDirty;
+                if (mount.Kind == MountKind.Volume)
+                    NamedVolumeItems.Add(item);
+                else if (mount.Kind == MountKind.Bind)
+                    BindMountItems.Add(item);
+                else
+                    TmpfsMountItems.Add(item);
+            }
+
+            HasPendingConfigurationChanges = false;
+            HasPendingStorageChanges = false;
+        }
+
+        private static (string HostIp, string HostPort, string ContainerPort, string Protocol)
+            ParseNodePortBinding(string value)
+        {
+            string input = value?.Trim() ?? string.Empty;
+            string protocol = "tcp";
+            int protocolSeparator = input.LastIndexOf('/');
+            if (protocolSeparator >= 0)
+            {
+                protocol = input[(protocolSeparator + 1)..].Trim().ToLowerInvariant();
+                input = input[..protocolSeparator];
+            }
+
+            string hostIp = "0.0.0.0";
+            string hostPort = string.Empty;
+            if (input.StartsWith('['))
+            {
+                int closingBracket = input.IndexOf(']');
+                if (closingBracket > 1)
+                {
+                    hostIp = input[1..closingBracket];
+                    input = input[(closingBracket + 1)..].TrimStart(':');
+                }
+            }
+
+            string[] parts = input.Split(':');
+            string containerPort;
+            if (parts.Length == 1)
+            {
+                containerPort = parts[0];
+            }
+            else if (parts.Length == 2)
+            {
+                hostPort = parts[0];
+                containerPort = parts[1];
+            }
+            else
+            {
+                if (hostIp == "0.0.0.0")
+                    hostIp = string.Join(":", parts[..^2]);
+                hostPort = parts[^2];
+                containerPort = parts[^1];
+            }
+
+            return (hostIp, hostPort, containerPort, protocol);
         }
 
         private bool ValidateDrafts(out string error)

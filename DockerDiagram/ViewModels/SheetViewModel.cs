@@ -164,8 +164,17 @@ namespace DockerDiagram.ViewModels
         private readonly IContainerService _containerService;
         private readonly IVolumeService _volumeService;
         private readonly IDialogService _dialogService;
+        private DiagramSynchronizationTracker? _synchronizationTracker;
 
         private string _title = "Sheet";
+        private string _sheetId = Guid.NewGuid().ToString("N");
+        private SheetSyncParticipation _syncParticipation = SheetSyncParticipation.Included;
+        private SheetSyncCondition _syncCondition = SheetSyncCondition.Clean;
+        private long _desiredRevision;
+        private long _appliedRevision;
+        private DateTime? _lastSyncVerifiedAtUtc;
+        private bool _hasEverApplied;
+        private RuntimeKind _runtimeKind = RuntimeKind.DockerEngine;
         private double _mapWidth = 5000;
         private double _mapHeight = 3000;
         private double _scale = 1.2;
@@ -184,9 +193,183 @@ namespace DockerDiagram.ViewModels
 
         #region Basic Properties
         public string Title { get => _title; set => SetProperty(ref _title, value); } // 탭 등에 표시될 시트 이름
+        public string SheetId
+        {
+            get => _sheetId;
+            set => SetSyncMetadata(ref _sheetId, value ?? string.Empty, nameof(SheetId));
+        }
+
+        public SheetSyncParticipation SyncParticipation
+        {
+            get => _syncParticipation;
+            set => SetSyncMetadata(ref _syncParticipation, value, nameof(SyncParticipation));
+        }
+
+        public SheetSyncCondition SyncCondition
+        {
+            get => _syncCondition;
+            set => SetSyncMetadata(ref _syncCondition, value, nameof(SyncCondition));
+        }
+
+        public long DesiredRevision
+        {
+            get => _desiredRevision;
+            set => SetSyncMetadata(ref _desiredRevision, Math.Max(0, value), nameof(DesiredRevision));
+        }
+
+        public long AppliedRevision
+        {
+            get => _appliedRevision;
+            set => SetSyncMetadata(ref _appliedRevision, Math.Max(0, value), nameof(AppliedRevision));
+        }
+
+        public DateTime? LastSyncVerifiedAtUtc
+        {
+            get => _lastSyncVerifiedAtUtc;
+            set => SetSyncMetadata(ref _lastSyncVerifiedAtUtc, value, nameof(LastSyncVerifiedAtUtc));
+        }
+
+        public bool HasEverApplied
+        {
+            get => _hasEverApplied;
+            set => SetSyncMetadata(ref _hasEverApplied, value, nameof(HasEverApplied));
+        }
+
+        public bool IsSyncEnabled => SyncParticipation == SheetSyncParticipation.Included;
+        public bool IsDiagramInteractionLocked =>
+            SupportsDockerSynchronization && !IsSyncEnabled;
+        public bool IsDiagramEditingEnabled => !IsDiagramInteractionLocked;
+        public bool HasDockerResources =>
+            ResourceBindings.Any(binding => binding.ResourceKind is
+                RuntimeResourceKind.DockerContainer or
+                RuntimeResourceKind.DockerVolume or
+                RuntimeResourceKind.DockerNetwork or
+                RuntimeResourceKind.SwarmService or
+                RuntimeResourceKind.SwarmVolume or
+                RuntimeResourceKind.SwarmOverlayNetwork or
+                RuntimeResourceKind.SwarmSecret or
+                RuntimeResourceKind.SwarmConfig) ||
+            Nodes.Any(node => node.ResourceKind is not (
+                RuntimeResourceKind.ExternalTraffic or
+                RuntimeResourceKind.SwarmExternalTraffic or
+                RuntimeResourceKind.HostPathReference)) ||
+            Groups.Any(group => group.ResourceKind is
+                RuntimeResourceKind.DockerNetwork or
+                RuntimeResourceKind.SwarmOverlayNetwork);
+        public bool CanSwitchToUnsynchronized =>
+            SupportsDockerSynchronization && IsSyncEnabled && !HasDockerResources;
+        public bool HasPendingSyncChanges => IsSyncEnabled &&
+            (SyncCondition is SheetSyncCondition.Dirty or SheetSyncCondition.Applying ||
+             DesiredRevision != AppliedRevision);
+        public bool IsUnsynchronizedSheet => SyncDisplayState == SheetSyncDisplayState.Unsynchronized;
+        public bool IsPendingSynchronization => SyncDisplayState == SheetSyncDisplayState.Pending;
+        public bool IsSynchronizedSheet => SyncDisplayState == SheetSyncDisplayState.Synchronized;
+        public bool HasSynchronizationProblems =>
+            IsSyncEnabled &&
+            (SyncCondition is SheetSyncCondition.Conflict or SheetSyncCondition.Failed ||
+             SyncIssues.Count > 0);
+        public bool HasManagedRuntimeResources => ResourceBindings.Any(binding =>
+            binding.Ownership == DiagramResourceOwnership.Managed &&
+            (binding.HasEverApplied || !string.IsNullOrWhiteSpace(binding.RuntimeResourceId)));
+        public bool CanCleanupDockerResources => IsSyncEnabled && HasManagedRuntimeResources;
+        public bool SupportsDockerSynchronization =>
+            RuntimeKind is RuntimeKind.DockerEngine or RuntimeKind.DockerSwarm;
+        public bool ShowSynchronizationBadge => SupportsDockerSynchronization;
+        public bool ShowSyncToggleAction => SupportsDockerSynchronization;
+        public bool ShowPendingSynchronizationAction =>
+            SupportsDockerSynchronization && IsPendingSynchronization;
+        public bool ShowRetrySynchronizationAction =>
+            SupportsDockerSynchronization && HasSynchronizationProblems;
+        public bool ShowSynchronizedAction =>
+            SupportsDockerSynchronization && IsSynchronizedSheet;
+        public bool ShowCleanupDockerResourcesAction =>
+            SupportsDockerSynchronization && CanCleanupDockerResources;
+        public SheetSyncDisplayState SyncDisplayState
+        {
+            get
+            {
+                if (!IsSyncEnabled) return SheetSyncDisplayState.Unsynchronized;
+                if (IsRuntimeUnavailable) return SheetSyncDisplayState.Offline;
+                if (HasSynchronizationProblems) return SheetSyncDisplayState.Problem;
+                return HasPendingSyncChanges
+                    ? SheetSyncDisplayState.Pending
+                    : SheetSyncDisplayState.Synchronized;
+            }
+        }
+
+        public string SyncDisplayText => SyncDisplayState switch
+        {
+            SheetSyncDisplayState.Unsynchronized => "비동기화",
+            SheetSyncDisplayState.Pending => SyncCondition == SheetSyncCondition.Applying ? "동기화 중" : "동기화 대기",
+            SheetSyncDisplayState.Synchronized => "동기화됨",
+            SheetSyncDisplayState.Problem => SyncCondition == SheetSyncCondition.Conflict ? "동기화 충돌" : "동기화 오류",
+            SheetSyncDisplayState.Offline => "동기화 · 오프라인",
+            _ => "비동기화"
+        };
+
+        public string SyncDisplayWithConnectionText => IsRuntimeUnavailable && !IsSyncEnabled
+            ? $"{SyncDisplayText} · 오프라인"
+            : SyncDisplayText;
+
+        public string SyncDisplayBackground => SyncDisplayState switch
+        {
+            SheetSyncDisplayState.Unsynchronized => "#E9EDF1",
+            SheetSyncDisplayState.Pending => "#FFF1D6",
+            SheetSyncDisplayState.Synchronized => "#E2F4E8",
+            SheetSyncDisplayState.Problem => "#FBE6E4",
+            _ => "#E9EDF1"
+        };
+
+        public string SyncDisplayForeground => SyncDisplayState switch
+        {
+            SheetSyncDisplayState.Unsynchronized => "#59636F",
+            SheetSyncDisplayState.Pending => "#9A5A00",
+            SheetSyncDisplayState.Synchronized => "#24723B",
+            SheetSyncDisplayState.Problem => "#A2251E",
+            _ => "#59636F"
+        };
+
+        public string SyncStatusToolTip => SyncDisplayState switch
+        {
+            SheetSyncDisplayState.Unsynchronized => "이 시트는 Docker에 자동으로 반영되지 않습니다.",
+            SheetSyncDisplayState.Pending => "Docker에 반영할 변경이 있습니다.",
+            SheetSyncDisplayState.Synchronized => "Docker와 양방향으로 동기화됩니다.",
+            SheetSyncDisplayState.Problem => "Docker 동기화에 문제가 있습니다.",
+            SheetSyncDisplayState.Offline => "Docker에 연결되지 않았습니다.",
+            _ => string.Empty
+        };
+
+        public string SyncToggleActionText => IsSyncEnabled
+            ? "비동기화로 전환"
+            : "동기화 대상으로 전환";
+        public string SyncStatusSymbol => IsSyncEnabled ? "↔" : "×";
+        public string SyncStatusShortText => IsSyncEnabled ? "동기" : "비동기";
+
+        public string LocalDeleteActionText => SupportsDockerSynchronization && IsSyncEnabled
+            ? "시트 삭제"
+            : "삭제";
+
         public ConnectionProfile Profile { get; set; } // 현재 시트가 연결된 도커 접속 정보
         public IDockerService DockerService { get; set; } // 도커 엔진 통신 서비스
-        public RuntimeKind RuntimeKind { get; set; } = RuntimeKind.DockerEngine; // 현재 시트의 런타임 모델
+        internal Action<ResidualCleanupOperation>? ResidualCleanupRequested { get; set; }
+        public RuntimeKind RuntimeKind
+        {
+            get => _runtimeKind;
+            set
+            {
+                if (!SetProperty(ref _runtimeKind, value)) return;
+                OnPropertyChanged(nameof(RuntimeLabel));
+                OnPropertyChanged(nameof(RuntimeConnectionToolTip));
+                OnPropertyChanged(nameof(SupportsDockerSynchronization));
+                OnPropertyChanged(nameof(ShowSynchronizationBadge));
+                OnPropertyChanged(nameof(ShowSyncToggleAction));
+                OnPropertyChanged(nameof(ShowPendingSynchronizationAction));
+                OnPropertyChanged(nameof(ShowRetrySynchronizationAction));
+                OnPropertyChanged(nameof(ShowSynchronizedAction));
+                OnPropertyChanged(nameof(ShowCleanupDockerResourcesAction));
+                OnPropertyChanged(nameof(LocalDeleteActionText));
+            }
+        } // 현재 시트의 런타임 모델
         public string RuntimeLabel => RuntimeKind switch
         {
             RuntimeKind.DockerEngine => "Docker",
@@ -194,16 +377,25 @@ namespace DockerDiagram.ViewModels
             RuntimeKind.Kubernetes => "Kubernetes",
             _ => RuntimeKind.ToString()
         };
+        public string RuntimeConnectionToolTip => $"{RuntimeLabel} 연결 상태";
         public string ComposeRawYaml { get; set; } = string.Empty; // Compose import 원본 보존용
+
+        internal void ReportResidualCleanup(ResidualCleanupOperation operation) =>
+            ResidualCleanupRequested?.Invoke(operation);
         public bool IsRuntimeUnavailable
         {
             get => _isRuntimeUnavailable;
             set
             {
                 if (SetProperty(ref _isRuntimeUnavailable, value))
+                {
+                    OnPropertyChanged(nameof(IsRuntimeAvailable));
+                    NotifySyncDisplayChanged();
                     NotifyRuntimeAvailabilityChanged();
+                }
             }
         }
+        public bool IsRuntimeAvailable => !IsRuntimeUnavailable;
 
         public string RuntimeStatusMessage
         {
@@ -216,12 +408,79 @@ namespace DockerDiagram.ViewModels
         public ObservableCollection<NodeViewModel> Nodes { get; set; } = []; // 도화지 위의 모든 노드(컨테이너, 볼륨 등)
         public ObservableCollection<ConnectorViewModel> Connectors { get; } = new ConnectorCollection(); // 노드들을 연결하는 모든 선
         public ObservableCollection<GroupViewModel> Groups { get; set; } = []; // 노드들을 묶는 모든 그룹(네트워크 등)
+        public ObservableCollection<DiagramResourceBinding> ResourceBindings { get; } = [];
+        public ObservableCollection<DiagramSyncIssue> SyncIssues { get; } = [];
+        public HashSet<string> OfflineChangedBindingIds { get; } = new(StringComparer.Ordinal);
         #endregion
+
+        public event EventHandler? SynchronizationModified;
 
         private void NotifyRuntimeAvailabilityChanged()
         {
             foreach (var node in Nodes)
                 node.NotifyRuntimeAvailabilityChanged();
+        }
+
+        private void SetSyncMetadata<T>(ref T field, T value, string propertyName)
+        {
+            if (!SetProperty(ref field, value, propertyName)) return;
+
+            OnPropertyChanged(nameof(IsSyncEnabled));
+            OnPropertyChanged(nameof(IsDiagramInteractionLocked));
+            OnPropertyChanged(nameof(IsDiagramEditingEnabled));
+            OnPropertyChanged(nameof(CanSwitchToUnsynchronized));
+            OnPropertyChanged(nameof(HasPendingSyncChanges));
+            OnPropertyChanged(nameof(HasSynchronizationProblems));
+            OnPropertyChanged(nameof(HasManagedRuntimeResources));
+            OnPropertyChanged(nameof(CanCleanupDockerResources));
+            OnPropertyChanged(nameof(ShowSynchronizationBadge));
+            OnPropertyChanged(nameof(ShowSyncToggleAction));
+            OnPropertyChanged(nameof(ShowRetrySynchronizationAction));
+            OnPropertyChanged(nameof(ShowCleanupDockerResourcesAction));
+            NotifySyncDisplayChanged();
+            OnPropertyChanged(nameof(SyncToggleActionText));
+            OnPropertyChanged(nameof(SyncStatusSymbol));
+            OnPropertyChanged(nameof(SyncStatusShortText));
+            OnPropertyChanged(nameof(LocalDeleteActionText));
+            SynchronizationModified?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void NotifySyncDisplayChanged()
+        {
+            OnPropertyChanged(nameof(IsUnsynchronizedSheet));
+            OnPropertyChanged(nameof(IsPendingSynchronization));
+            OnPropertyChanged(nameof(IsSynchronizedSheet));
+            OnPropertyChanged(nameof(ShowPendingSynchronizationAction));
+            OnPropertyChanged(nameof(ShowSynchronizedAction));
+            OnPropertyChanged(nameof(SyncDisplayState));
+            OnPropertyChanged(nameof(SyncDisplayText));
+            OnPropertyChanged(nameof(SyncDisplayWithConnectionText));
+            OnPropertyChanged(nameof(SyncDisplayBackground));
+            OnPropertyChanged(nameof(SyncDisplayForeground));
+            OnPropertyChanged(nameof(SyncStatusToolTip));
+        }
+
+        internal void NotifyDockerResourcePresenceChanged()
+        {
+            OnPropertyChanged(nameof(HasDockerResources));
+            OnPropertyChanged(nameof(CanSwitchToUnsynchronized));
+        }
+
+        internal void ForgetSynchronizationBinding(ConnectableItemViewModel item)
+        {
+            ArgumentNullException.ThrowIfNull(item);
+            foreach (DiagramResourceBinding binding in ResourceBindings
+                         .Where(candidate =>
+                             string.Equals(candidate.BindingId, item.SyncBindingId, StringComparison.Ordinal) ||
+                             (string.Equals(candidate.LocalResourceId, item.Id, StringComparison.Ordinal) &&
+                              candidate.ResourceKind == item.ResourceKind))
+                         .ToList())
+            {
+                ResourceBindings.Remove(binding);
+                OfflineChangedBindingIds.Remove(binding.BindingId);
+            }
+
+            NotifyDockerResourcePresenceChanged();
         }
 
         #region Map Settings & View State (Zoom/Pan)
@@ -362,6 +621,68 @@ namespace DockerDiagram.ViewModels
             _containerService = dockerService;
             _volumeService = dockerService;
             _dialogService = dialogService;
+            ResourceBindings.CollectionChanged += SynchronizationCollection_CollectionChanged;
+            SyncIssues.CollectionChanged += SynchronizationCollection_CollectionChanged;
+        }
+
+        private void SynchronizationCollection_CollectionChanged(
+            object? sender,
+            System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+        {
+            NotifyDockerResourcePresenceChanged();
+            OnPropertyChanged(nameof(HasSynchronizationProblems));
+            OnPropertyChanged(nameof(HasManagedRuntimeResources));
+            OnPropertyChanged(nameof(CanCleanupDockerResources));
+            OnPropertyChanged(nameof(ShowSynchronizationBadge));
+            OnPropertyChanged(nameof(ShowRetrySynchronizationAction));
+            NotifySyncDisplayChanged();
+            OnPropertyChanged(nameof(ShowCleanupDockerResourcesAction));
+            SynchronizationModified?.Invoke(this, EventArgs.Empty);
+        }
+
+        internal void StartSynchronizationTracking()
+        {
+            _synchronizationTracker ??= new DiagramSynchronizationTracker(this);
+            _synchronizationTracker.Start();
+        }
+
+        internal void PrepareCurrentDesignForSynchronization()
+        {
+            StartSynchronizationTracking();
+            _synchronizationTracker!.PrepareCurrentDesign();
+        }
+
+        internal IDisposable SuppressSynchronizationTracking()
+        {
+            StartSynchronizationTracking();
+            return _synchronizationTracker!.SuppressTracking();
+        }
+
+        internal void RecordDeployedRuntimeResources(IEnumerable<ConnectableItemViewModel> items)
+        {
+            using IDisposable suppression = SuppressSynchronizationTracking();
+            foreach (ConnectableItemViewModel item in items)
+                _synchronizationTracker!.RecordDeployedResource(item);
+        }
+
+        internal void MarkSynchronizationDirty()
+        {
+            if (!IsSyncEnabled)
+                return;
+
+            SyncCondition = SheetSyncCondition.Dirty;
+            if (DesiredRevision < long.MaxValue)
+                DesiredRevision++;
+            if (DesiredRevision <= AppliedRevision && AppliedRevision < long.MaxValue)
+                DesiredRevision = AppliedRevision + 1;
+        }
+
+        internal void RecordOfflineDesignChange(string bindingId)
+        {
+            if (IsSyncEnabled || string.IsNullOrWhiteSpace(bindingId))
+                return;
+            if (OfflineChangedBindingIds.Add(bindingId))
+                SynchronizationModified?.Invoke(this, EventArgs.Empty);
         }
 
         internal Func<Task>? RuntimeResourcesChangedAsync { get; set; }
@@ -395,6 +716,15 @@ namespace DockerDiagram.ViewModels
             nodeVm.Y = y;
             nodeVm.Width = NodeViewModel.StandardWidth;
             nodeVm.Height = NodeViewModel.StandardHeight;
+            nodeVm.RuntimeKind = RuntimeKind;
+
+            if (RuntimeKind == RuntimeKind.DockerEngine && nodeModel.IsComposeManaged)
+            {
+                nodeVm.ComposeProjectName = nodeModel.ComposeProjectName;
+                nodeVm.ComposeProjectIdentity = DockerComposeProject.CreateIdentityKey(
+                    nodeModel.ProjectSource, nodeModel.ComposeProjectName,
+                    nodeModel.ComposeWorkingDirectory, nodeModel.ComposeConfigFiles);
+            }
 
             if (nodeModel is DockerContainer container)
             {
@@ -430,6 +760,23 @@ namespace DockerDiagram.ViewModels
                 if (!container.IsSwarmService && !container.IsKubernetesResource)
                 {
                     nodeVm.ApplyObservedContainerState(isConnected, container.State);
+
+                    if (RuntimeKind == RuntimeKind.DockerEngine)
+                    {
+                        nodeVm.ResourceKind = RuntimeResourceKind.DockerContainer;
+                        nodeVm.BindingState = isConnected
+                            ? RuntimeBindingState.Bound
+                            : RuntimeBindingState.Draft;
+                        nodeVm.RuntimeResourceId = isConnected ? container.Id : string.Empty;
+                        nodeVm.ResourceOwnership = isConnected
+                            ? DiagramResourceOwnership.ExternalReference
+                            : DiagramResourceOwnership.LocalOnly;
+                        nodeVm.ResourceSyncState = isConnected
+                            ? DiagramResourceSyncState.Synchronized
+                            : DiagramResourceSyncState.LocalOnly;
+                        nodeVm.HasEverApplied = isConnected;
+                        nodeVm.LastSyncVerifiedAtUtc = isConnected ? DateTime.UtcNow : null;
+                    }
                 }
                 else
                 {
@@ -472,12 +819,24 @@ namespace DockerDiagram.ViewModels
                     nodeVm.BindingState = RuntimeBindingState.Bound;
                     nodeVm.DetailStatus = "Manager-local volume · existing";
                 }
+                else if (RuntimeKind == RuntimeKind.DockerEngine)
+                {
+                    nodeVm.ResourceKind = RuntimeResourceKind.DockerVolume;
+                    nodeVm.BindingState = RuntimeBindingState.Bound;
+                    nodeVm.RuntimeResourceId = volume.Name;
+                    nodeVm.ResourceOwnership = DiagramResourceOwnership.ExternalReference;
+                    nodeVm.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+                    nodeVm.HasEverApplied = true;
+                    nodeVm.LastSyncVerifiedAtUtc = DateTime.UtcNow;
+                }
             }
             else if (nodeModel is DockerInternet internet)
             {
                 nodeVm.StatusColor = "#E67E22";
                 nodeVm.ContainerId = "";
                 nodeVm.SetDockerConnection(true);
+                nodeVm.ResourceKind = RuntimeResourceKind.ExternalTraffic;
+                nodeVm.BindingState = RuntimeBindingState.Bound;
             }
 
             Nodes.Add(nodeVm);
@@ -583,6 +942,24 @@ namespace DockerDiagram.ViewModels
                 isConnected: true);
             volume.DockerVolumeName = mount.Source;
             volume.ParentSheet = this;
+            volume.RuntimeKind = RuntimeKind;
+            volume.ResourceKind = RuntimeKind == RuntimeKind.DockerSwarm
+                ? RuntimeResourceKind.SwarmVolume
+                : RuntimeResourceKind.DockerVolume;
+            volume.BindingState = RuntimeBindingState.Bound;
+            volume.RuntimeResourceId = RuntimeKind == RuntimeKind.DockerEngine
+                ? mount.Source
+                : string.Empty;
+            volume.ResourceOwnership = RuntimeKind == RuntimeKind.DockerEngine
+                ? DiagramResourceOwnership.ExternalReference
+                : DiagramResourceOwnership.LocalOnly;
+            volume.ResourceSyncState = RuntimeKind == RuntimeKind.DockerEngine
+                ? DiagramResourceSyncState.Synchronized
+                : DiagramResourceSyncState.LocalOnly;
+            volume.HasEverApplied = RuntimeKind == RuntimeKind.DockerEngine;
+            volume.LastSyncVerifiedAtUtc = RuntimeKind == RuntimeKind.DockerEngine
+                ? DateTime.UtcNow
+                : null;
             volume.ImageName = "local";
             volume.Driver = "local";
             volume.StatusColor = "#E67E22";
@@ -713,6 +1090,8 @@ namespace DockerDiagram.ViewModels
 
         public void Dispose()
         {
+            _synchronizationTracker?.Dispose();
+            _synchronizationTracker = null;
             ClearContents();
             GC.SuppressFinalize(this);
         }
@@ -820,10 +1199,14 @@ namespace DockerDiagram.ViewModels
 
         /// <summary>
         /// 그룹의 크기(넓이)를 기준으로 큰 그룹이 뒤로(ZIndex 낮음), 작은 그룹이 앞으로(ZIndex 높음) 오도록 화면 겹침 순서를 업데이트합니다.
+        /// 크기가 같으면 왼쪽 그룹을 뒤로, 오른쪽 그룹을 앞으로 배치합니다.
         /// </summary>
         public void UpdateGroupLayering()
         {
-            var sortedGroups = Groups.OrderByDescending(g => g.Width * g.Height).ToList();
+            var sortedGroups = Groups
+                .OrderByDescending(group => group.Width * group.Height)
+                .ThenBy(group => group.X)
+                .ToList();
             for (int i = 0; i < sortedGroups.Count; i++)
             {
                 sortedGroups[i].ZIndex = i;

@@ -13,6 +13,7 @@ using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Models;
+using DockerDiagram.ViewModels;
 
 namespace DockerDiagram.Views
 {
@@ -41,6 +42,7 @@ namespace DockerDiagram.Views
         private readonly HashSet<string> _autoAppliedVolumes = new(StringComparer.OrdinalIgnoreCase);
         private string _autoAppliedCommand = string.Empty;
         private IReadOnlyList<string>? _validatedEnvironmentVariables;
+        private bool _isDraftEditMode;
 
         // =====================================
         // [공통] 현재 사용자가 선택한 생성 방식 (0: UI, 1: CLI, 2: Dockerfile)
@@ -90,6 +92,7 @@ namespace DockerDiagram.Views
         // [탭 2: 명령어로 생성 (CLI)] 데이터
         // =====================================
         public string CliCommand => txtCliCommand.Text.Trim();
+        public NetworkCreateOptions? PendingNetworkOptions { get; private set; }
 
         // =====================================
         // [탭 3: 도커파일 (Build)] 데이터
@@ -104,13 +107,21 @@ namespace DockerDiagram.Views
         public ContainerDialog(
             IDialogService dialogService,
             IDockerService? dockerService = null,
-            ConnectionProfile? connectionProfile = null)
+            ConnectionProfile? connectionProfile = null,
+            bool allowImmediateOperations = true)
         {
             InitializeComponent();
             _dialogService = dialogService;
             _imageService = dockerService;
             _networkService = dockerService;
             _connectionProfile = connectionProfile;
+            if (!allowImmediateOperations)
+            {
+                CliTab.IsEnabled = false;
+                CliTab.ToolTip = "Docker가 오프라인이거나 시트가 동기화 관리 중일 때는 즉시 실행을 사용할 수 없습니다.";
+                DockerfileTab.IsEnabled = false;
+                DockerfileTab.ToolTip = CliTab.ToolTip;
+            }
             lstVolumes.ItemsSource = _mounts;
             _imageLookupTimer = new DispatcherTimer
             {
@@ -126,7 +137,76 @@ namespace DockerDiagram.Views
             Loaded += ContainerDialog_Loaded;
             UpdateImageProfile();
             UpdateMountEditor();
+            UpdateCreationModePresentation();
             txtName.Focus();
+        }
+
+        public void LoadDraft(NodeViewModel node)
+        {
+            ArgumentNullException.ThrowIfNull(node);
+            _isDraftEditMode = true;
+            Title = "컨테이너 설계 편집";
+            MainTabControl.SelectedIndex = 0;
+            CliTab.Visibility = Visibility.Collapsed;
+            DockerfileTab.Visibility = Visibility.Collapsed;
+            txtName.Text = node.Name;
+            txtImage.Text = node.ImageName;
+            txtPorts.Text = string.Join(Environment.NewLine, node.PortBindings);
+            txtEnv.Text = string.Join(Environment.NewLine, node.EnvironmentVariables);
+            _mounts.Clear();
+            foreach (ContainerMountSpec mount in node.MountSpecifications)
+                _mounts.Add(mount.Clone());
+            SelectRestartPolicy(node.RestartPolicy);
+            txtMem.Text = node.ContainerMemoryMb.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            txtCpu.Text = node.ContainerCpuCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            cmbNetwork.Text = string.IsNullOrWhiteSpace(node.ContainerNetworkMode)
+                ? DockerNetworkSafety.Bridge
+                : node.ContainerNetworkMode;
+            txtCommand.Text = node.ContainerCommand;
+            chkInteractive.IsChecked = node.ContainerTty;
+            UpdateMountEditor();
+            UpdateCreationModePresentation();
+        }
+
+        private void SelectRestartPolicy(string policy)
+        {
+            ComboBoxItem? item = cmbRestart.Items.OfType<ComboBoxItem>().FirstOrDefault(candidate =>
+                string.Equals(candidate.Content?.ToString(), policy, StringComparison.OrdinalIgnoreCase));
+            if (item != null)
+                cmbRestart.SelectedItem = item;
+        }
+
+        private void MainTabControl_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (MainTabControl == null || btnOk == null || ModeDescriptionText == null)
+                return;
+            UpdateCreationModePresentation();
+        }
+
+        private void UpdateCreationModePresentation()
+        {
+            if (_isDraftEditMode)
+            {
+                btnOk.Content = "설정 적용";
+                ModeDescriptionText.Text = "변경 내용은 시트 설계에만 저장되며 Docker는 즉시 변경하지 않습니다.";
+                return;
+            }
+
+            switch (SelectedCreationMode)
+            {
+                case 1:
+                    btnOk.Content = "Docker에서 실행";
+                    ModeDescriptionText.Text = "docker run을 즉시 실행합니다. 실행 전 확인 창이 표시됩니다.";
+                    break;
+                case 2:
+                    btnOk.Content = "빌드 및 실행";
+                    ModeDescriptionText.Text = "Dockerfile을 즉시 빌드하고 Docker에 컨테이너를 생성합니다. 실행 전 확인 창이 표시됩니다.";
+                    break;
+                default:
+                    btnOk.Content = "시트에 추가";
+                    ModeDescriptionText.Text = "로컬 설계로 추가하며 Docker는 즉시 변경하지 않습니다.";
+                    break;
+            }
         }
 
         private async void ContainerDialog_Loaded(object sender, RoutedEventArgs e)
@@ -222,14 +302,6 @@ namespace DockerDiagram.Views
 
         private async void CreateNetwork_Click(object sender, RoutedEventArgs e)
         {
-            if (_networkService == null)
-            {
-                _dialogService.ShowError(
-                    "현재 Docker 연결에서는 네트워크를 생성할 수 없습니다.",
-                    "네트워크 생성");
-                return;
-            }
-
             var dialog = new NetworkDialog(_dialogService)
             {
                 Owner = this
@@ -247,7 +319,7 @@ namespace DockerDiagram.Views
 
             try
             {
-                if (options.External)
+                if (options.External && _networkService != null)
                 {
                     var existingNetworks = await _networkService.GetNetworksAsync();
                     bool exists = existingNetworks.Any(network => string.Equals(
@@ -262,26 +334,27 @@ namespace DockerDiagram.Views
                         return;
                     }
                 }
-                else
+                PendingNetworkOptions = options;
+                if (!cmbNetwork.Items.Cast<object>().Any(item =>
+                        string.Equals(item?.ToString(), dockerNetworkName, StringComparison.OrdinalIgnoreCase)))
                 {
-                    await _networkService.CreateNetworkAsync(options);
+                    cmbNetwork.Items.Add(dockerNetworkName);
                 }
-
-                await RefreshNetworkChoicesAsync(dockerNetworkName);
+                cmbNetwork.Text = dockerNetworkName;
                 txtNetworkStatus.Text = options.External
-                    ? $"기존 네트워크 '{dockerNetworkName}'을(를) 선택했습니다."
-                    : $"네트워크 '{dockerNetworkName}'을(를) 생성하고 선택했습니다.";
+                    ? $"외부 네트워크 '{dockerNetworkName}' 참조를 시트에 추가할 예정입니다."
+                    : $"네트워크 '{dockerNetworkName}' 설계를 시트에 추가할 예정입니다.";
             }
             catch (Exception ex)
             {
-                txtNetworkStatus.Text = "네트워크를 생성하지 못했습니다.";
+                txtNetworkStatus.Text = "네트워크 설계를 추가하지 못했습니다.";
                 _dialogService.ShowError(
-                    $"네트워크 '{dockerNetworkName}' 생성 실패:\n{ex.GetBaseException().Message}",
-                    "네트워크 생성");
+                    $"네트워크 '{dockerNetworkName}' 설계 추가 실패:\n{ex.GetBaseException().Message}",
+                    "네트워크 설계");
             }
             finally
             {
-                btnCreateNetwork.IsEnabled = _networkService != null;
+                btnCreateNetwork.IsEnabled = true;
             }
         }
 
@@ -299,8 +372,8 @@ namespace DockerDiagram.Views
                 cmbNetwork.Items.Add(DockerNetworkSafety.None);
                 cmbNetwork.Text = string.IsNullOrWhiteSpace(requestedNetwork) ? DockerNetworkSafety.Bridge : requestedNetwork;
                 btnRefreshNetworks.IsEnabled = false;
-                btnCreateNetwork.IsEnabled = false;
-                txtNetworkStatus.Text = "현재 Docker 연결에서는 네트워크 조회와 생성을 사용할 수 없습니다.";
+                btnCreateNetwork.IsEnabled = true;
+                txtNetworkStatus.Text = "Docker 목록은 조회할 수 없지만 네트워크 설계는 시트에 추가할 수 있습니다.";
                 return;
             }
 

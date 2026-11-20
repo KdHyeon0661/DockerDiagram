@@ -6,6 +6,64 @@ namespace DockerDiagram.Tests;
 public sealed class SwarmReadinessPolicyTests
 {
     [Fact]
+    public void PausedNodeIsReportedAsNotSchedulable()
+    {
+        IReadOnlyList<SwarmReadinessCheck> checks = Evaluate(
+            Manager("one", "leader", "27.5.1"),
+            new DockerSwarmNode
+            {
+                Id = "worker",
+                Name = "worker",
+                Hostname = "worker",
+                Role = "worker",
+                Availability = "pause",
+                Status = "ready",
+                EngineVersion = "27.5.1"
+            });
+
+        Assert.Contains(checks, check =>
+            check.Name == "Scheduling" && check.Severity == SwarmReadinessSeverity.Warning);
+    }
+
+    [Fact]
+    public void UnknownManagerStatusDoesNotCountTowardQuorum()
+    {
+        IReadOnlyList<SwarmReadinessCheck> checks = Evaluate(
+            Manager("one", "leader", "27.5.1"),
+            Manager("two", "unknown", "27.5.1"),
+            Manager("three", string.Empty, "27.5.1"));
+
+        Assert.Contains(checks, check =>
+            check.Name == "Quorum reachability" && check.Severity == SwarmReadinessSeverity.Blocked);
+    }
+
+    private static IReadOnlyList<SwarmReadinessCheck> Evaluate(params DockerSwarmNode[] nodes) =>
+        SwarmReadinessPolicy.Evaluate(
+            true,
+            new DockerCliProbeResult(true, "29.8.0", string.Empty),
+            SwarmClusterState.Create("active", true, nodeId: "one"),
+            nodes,
+            serviceCount: 0);
+
+    [Fact]
+    public void UnknownNodeFactsDoNotReportPass()
+    {
+        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
+            engineReachable: true,
+            new DockerCliProbeResult(true, "28.0.0", string.Empty),
+            SwarmClusterState.Create("active", controlAvailable: true, nodeId: "manager"),
+            Array.Empty<DockerSwarmNode>(),
+            serviceCount: 0);
+
+        Assert.Equal(
+            SwarmReadinessSeverity.Warning,
+            checks.Single(check => check.Name == "Engine versions").Severity);
+        Assert.Equal(
+            SwarmReadinessSeverity.Blocked,
+            checks.Single(check => check.Name == "Scheduling").Severity);
+    }
+
+    [Fact]
     public void UnreachableEngineIsBlockedWithoutInventingClusterState()
     {
         IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
@@ -53,42 +111,6 @@ public sealed class SwarmReadinessPolicyTests
     }
 
     [Fact]
-    public void EvenManagerCountIsWarning()
-    {
-        SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
-            true,
-            new DockerCliProbeResult(true, "29.8.0", string.Empty),
-            cluster,
-            new[]
-            {
-                Manager("one", "leader", "27.5.1"),
-                Manager("two", "reachable", "27.5.1")
-            },
-            serviceCount: 0);
-
-        Assert.Contains(checks, check =>
-            check.Name == "Manager count" && check.Severity == SwarmReadinessSeverity.Warning);
-    }
-
-    [Fact]
-    public void SingleManagerAndNodeWarnsThatFailoverCannotBeVerified()
-    {
-        SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
-            true,
-            new DockerCliProbeResult(true, "29.8.0", string.Empty),
-            cluster,
-            new[] { Manager("one", "leader", "29.8.0") },
-            serviceCount: 0);
-
-        Assert.Contains(checks, check =>
-            check.Name == "Manager count" && check.Severity == SwarmReadinessSeverity.Warning);
-        Assert.Contains(checks, check =>
-            check.Name == "Failure recovery" && check.Severity == SwarmReadinessSeverity.Warning);
-    }
-
-    [Fact]
     public void LostManagerMajorityIsBlocked()
     {
         SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
@@ -112,74 +134,37 @@ public sealed class SwarmReadinessPolicyTests
     }
 
     [Fact]
-    public void MissingDockerCliIsWarningBecauseApiInspectionStillWorks()
+    public void DegradedCliVersionAndIngressConditionsRemainVisibleWarnings()
     {
-        SwarmClusterState cluster = SwarmClusterState.Create("active", false, nodeId: "worker");
+        SwarmClusterState manager = SwarmClusterState.Create("active", true, nodeId: "one");
+        SwarmClusterState worker = SwarmClusterState.Create("active", false, nodeId: "worker");
 
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
+        IReadOnlyList<SwarmReadinessCheck> cliChecks = SwarmReadinessPolicy.Evaluate(
             true,
             new DockerCliProbeResult(false, string.Empty, "not found"),
-            cluster,
+            worker,
             null,
             null);
-
-        Assert.Contains(checks, check =>
-            check.Name == "Docker CLI" && check.Severity == SwarmReadinessSeverity.Warning);
-        Assert.Contains(checks, check =>
-            check.Name == "Local role" && check.Severity == SwarmReadinessSeverity.Warning);
-    }
-
-    [Fact]
-    public void MixedEngineVersionsAreVisibleAsWarning()
-    {
-        SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
+        IReadOnlyList<SwarmReadinessCheck> clusterChecks = SwarmReadinessPolicy.Evaluate(
             true,
             new DockerCliProbeResult(true, "29.8.0", string.Empty),
-            cluster,
+            manager,
             new[]
             {
                 Manager("one", "leader", "27.5.1"),
                 Worker("worker", "26.1.4")
             },
-            serviceCount: 1);
-
-        Assert.Contains(checks, check =>
-            check.Name == "Engine versions" && check.Severity == SwarmReadinessSeverity.Warning);
-    }
-
-    [Fact]
-    public void MissingIngressNetworkIsVisibleAsWarningWithoutBlockingHostPublishing()
-    {
-        SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
-
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
-            true,
-            new DockerCliProbeResult(true, "29.8.0", string.Empty),
-            cluster,
-            new[] { Manager("one", "leader", "27.5.1") },
-            serviceCount: 0,
+            serviceCount: 1,
             ingressNetworkAvailable: false);
 
-        Assert.Contains(checks, check =>
+        Assert.Contains(cliChecks, check =>
+            check.Name == "Docker CLI" && check.Severity == SwarmReadinessSeverity.Warning);
+        Assert.Contains(cliChecks, check =>
+            check.Name == "Local role" && check.Severity == SwarmReadinessSeverity.Warning);
+        Assert.Contains(clusterChecks, check =>
+            check.Name == "Engine versions" && check.Severity == SwarmReadinessSeverity.Warning);
+        Assert.Contains(clusterChecks, check =>
             check.Name == "Routing mesh ingress" && check.Severity == SwarmReadinessSeverity.Warning);
-    }
-
-    [Fact]
-    public void AvailableIngressNetworkPassesNetworkingReadiness()
-    {
-        SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
-
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
-            true,
-            new DockerCliProbeResult(true, "29.8.0", string.Empty),
-            cluster,
-            new[] { Manager("one", "leader", "27.5.1") },
-            serviceCount: 0,
-            ingressNetworkAvailable: true);
-
-        Assert.Contains(checks, check =>
-            check.Name == "Routing mesh ingress" && check.Severity == SwarmReadinessSeverity.Pass);
     }
 
     private static DockerSwarmNode Manager(

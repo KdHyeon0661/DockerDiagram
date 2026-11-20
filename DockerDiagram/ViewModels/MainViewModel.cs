@@ -23,9 +23,13 @@ namespace DockerDiagram.ViewModels
         private readonly IDockerService _defaultDockerService;
         private readonly IDialogService _dialogService;
         internal IDockerServiceFactory DockerServiceFactory { get; }
-        private readonly DockerSyncCoordinator _dockerSync;
+        private DockerSyncCoordinator? _dockerSync;
         private readonly DiagramHistoryService _diagramHistory;
         private readonly ResourceCreationNameService _resourceNames;
+        internal DiagramSynchronizationPlanner SynchronizationPlanner { get; } = new();
+        internal DiagramSynchronizationExecutor SynchronizationExecutor { get; }
+        private readonly Dictionary<IResidualCleanupSource, Action<ResidualCleanupOperation>> _residualCleanupSources =
+            new(ReferenceEqualityComparer.Instance);
 
         // =========================================================
         // 하위 ViewModel
@@ -35,6 +39,11 @@ namespace DockerDiagram.ViewModels
         public ResourceExplorerViewModel Explorer { get; }
         public InspectorViewModel Inspector { get; }
         public UndoRedoManagerViewModel History { get; }
+        public IResidualResourceCleanupService ResidualCleanup { get; }
+        public int PendingResidualCleanupCount => ResidualCleanup
+            .GetOperations()
+            .Sum(operation => operation.UnresolvedCount);
+        public bool HasPendingResidualCleanup => PendingResidualCleanupCount > 0;
 
         private RuntimeUiProfile _activeRuntimeUi = RuntimeUiProfiles.For(RuntimeKind.DockerEngine);
         public RuntimeUiProfile ActiveRuntimeUi
@@ -67,6 +76,8 @@ namespace DockerDiagram.ViewModels
 
         internal void RefreshRuntimeUiProfile()
         {
+            if (ActiveSheet != null)
+                AttachResidualCleanupSheet(ActiveSheet);
             RuntimeKind runtimeKind = ActiveSheet?.RuntimeKind
                                       ?? SheetManager.ActiveWorkspace?.RuntimeKind
                                       ?? RuntimeKind.DockerEngine;
@@ -81,6 +92,155 @@ namespace DockerDiagram.ViewModels
         private INetworkService _networkService => ActiveSheet?.DockerService ?? _defaultDockerService;
         private IImageService _imageService => ActiveSheet?.DockerService ?? _defaultDockerService;
 
+        private static bool ShouldDeferDockerMutation(SheetViewModel sheet) =>
+            sheet.IsRuntimeUnavailable || !sheet.IsSyncEnabled;
+
+        private static bool ShouldDeferDiagramResourceMutation(SheetViewModel sheet) =>
+            sheet.IsRuntimeUnavailable || !sheet.IsSyncEnabled;
+
+        internal async Task<bool> EnableSheetSynchronizationAsync(SheetViewModel sheet)
+        {
+            if (!sheet.SupportsDockerSynchronization)
+                return false;
+            if (sheet.IsRuntimeUnavailable)
+            {
+                _dialogService.ShowInfo(
+                    "Docker에 다시 연결한 뒤 동기화로 전환할 수 있습니다.",
+                    "동기화 전환");
+                return false;
+            }
+
+            sheet.SyncParticipation = SheetSyncParticipation.Included;
+            sheet.PrepareCurrentDesignForSynchronization();
+
+            try
+            {
+                DiagramSyncPlan plan = await SynchronizationPlanner.BuildPlanAsync(
+                    sheet,
+                    LifetimeToken);
+                if (!plan.CanApply)
+                {
+                    sheet.SyncParticipation = SheetSyncParticipation.Excluded;
+                    _dialogService.ShowError(
+                        string.IsNullOrWhiteSpace(plan.ConnectionMessage)
+                            ? "시트 전체를 Docker와 동기화할 수 없습니다."
+                            : plan.ConnectionMessage,
+                        "동기화 전환");
+                    return false;
+                }
+
+                DiagramSyncExecutionResult result = await SynchronizationExecutor.ApplyAsync(
+                    sheet,
+                    plan,
+                    cancellationToken: LifetimeToken);
+                if (!result.IsSuccessful)
+                {
+                    sheet.SyncParticipation = SheetSyncParticipation.Excluded;
+                    _dialogService.ShowError(result.SummaryMessage, "동기화 전환");
+                    return false;
+                }
+
+                await RefreshRuntimeResourcesAsync();
+                RefreshRuntimeSynchronizationForActiveSheet();
+                IsModified = true;
+                return true;
+            }
+            catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested)
+            {
+                sheet.SyncParticipation = SheetSyncParticipation.Excluded;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                sheet.SyncParticipation = SheetSyncParticipation.Excluded;
+                _dialogService.ShowError(
+                    $"시트 전체를 Docker와 동기화하지 못했습니다.\n{ex.GetBaseException().Message}",
+                    "동기화 전환");
+                return false;
+            }
+        }
+
+        internal async Task ClearSheetContentsWithSynchronizationAsync(SheetViewModel sheet)
+        {
+            if (sheet.IsDiagramInteractionLocked)
+                return;
+
+            DiagramResourceBinding[] managedBindings = sheet.ResourceBindings
+                .Where(binding => binding.Ownership == DiagramResourceOwnership.Managed &&
+                                  (binding.HasEverApplied || !string.IsNullOrWhiteSpace(binding.RuntimeResourceId)))
+                .ToArray();
+            if (managedBindings.Length == 0)
+            {
+                SheetManager.ClearSheetContents(sheet);
+                return;
+            }
+
+            if (!_dialogService.ShowConfirm(
+                    $"'{sheet.Title}' 시트의 Docker 리소스와 다이어그램 항목을 모두 삭제하시겠습니까?",
+                    "시트 비우기"))
+            {
+                return;
+            }
+
+            using (sheet.SuppressSynchronizationTracking())
+            {
+                var managedIds = managedBindings
+                    .Select(binding => binding.BindingId)
+                    .ToHashSet(StringComparer.Ordinal);
+                foreach (DiagramResourceBinding binding in managedBindings)
+                    binding.SyncState = DiagramResourceSyncState.DeletePending;
+                foreach (ConnectableItemViewModel item in sheet.Nodes.Cast<ConnectableItemViewModel>().Concat(sheet.Groups))
+                {
+                    if (managedIds.Contains(item.SyncBindingId))
+                        item.ResourceSyncState = DiagramResourceSyncState.DeletePending;
+                }
+            }
+            sheet.MarkSynchronizationDirty();
+
+            try
+            {
+                DiagramSyncPlan plan = await SynchronizationPlanner.BuildPlanAsync(sheet, LifetimeToken);
+                if (!plan.CanApply)
+                {
+                    _dialogService.ShowError("Docker 리소스 상태를 확인할 수 없어 시트를 비우지 않았습니다.", "시트 비우기");
+                    return;
+                }
+
+                DiagramSyncExecutionResult result = await SynchronizationExecutor.ApplyAsync(
+                    sheet,
+                    plan,
+                    cancellationToken: LifetimeToken);
+                if (!result.IsSuccessful)
+                {
+                    _dialogService.ShowError(result.SummaryMessage, "시트 비우기");
+                    return;
+                }
+
+                using (sheet.SuppressSynchronizationTracking())
+                    sheet.ClearContents();
+                Inspector.ClearSelection();
+                IsModified = true;
+                await RefreshRuntimeResourcesAsync();
+            }
+            catch (Exception ex)
+            {
+                _dialogService.ShowError(
+                    $"시트를 비우지 못했습니다.\n{ex.GetBaseException().Message}",
+                    "시트 비우기");
+            }
+        }
+
+        private bool EnsureStandaloneDockerDesignSheet(SheetViewModel sheet, string action)
+        {
+            if (sheet.RuntimeKind == RuntimeKind.DockerEngine)
+                return true;
+
+            _dialogService.ShowInfo(
+                $"{action}은(는) Standalone Docker 시트에서만 사용할 수 있습니다.",
+                "런타임 확인");
+            return false;
+        }
+
         private bool _disposed;
         private readonly ApplicationLifetimeCoordinator _lifetime = new();
         internal CancellationToken LifetimeToken => _lifetime.Token;
@@ -91,11 +251,23 @@ namespace DockerDiagram.ViewModels
         // 🚀 생성자 (앱 시작 시 초기화)
         // =========================================================
         public MainViewModel(IDockerService dockerService, IDialogService dialogService, IDockerServiceFactory dockerServiceFactory)
+            : this(dockerService, dialogService, dockerServiceFactory, startRuntimeSync: false)
+        {
+        }
+
+        internal MainViewModel(
+            IDockerService dockerService,
+            IDialogService dialogService,
+            IDockerServiceFactory dockerServiceFactory,
+            bool startRuntimeSync)
         {
             _defaultDockerService = dockerService ?? throw new ArgumentNullException(nameof(dockerService));
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
             DockerServiceFactory = dockerServiceFactory ?? throw new ArgumentNullException(nameof(dockerServiceFactory));
             _resourceNames = new ResourceCreationNameService(_dialogService);
+            SynchronizationExecutor = new DiagramSynchronizationExecutor(SynchronizationPlanner, _dialogService);
+            ResidualCleanup = new ResidualResourceCleanupService(new JsonResidualResourceCleanupStore());
+            ResidualCleanup.Changed += ResidualCleanup_Changed;
             History = new UndoRedoManagerViewModel(_dialogService);
 
             // 하위 ViewModel 구성
@@ -117,7 +289,9 @@ namespace DockerDiagram.ViewModels
                 () => ActiveSheet?.DockerService ?? _defaultDockerService,
                 Explorer,
                 SheetManager,
-                _dialogService);
+                _dialogService,
+                startRuntimeSync);
+            AttachResidualCleanupSource(_defaultDockerService);
             _lifetime.Register(SheetManager);
             _lifetime.Register(_dockerSync);
         }
@@ -134,9 +308,20 @@ namespace DockerDiagram.ViewModels
             }
         }
 
-        public Task OnDockerStartedAsync() => _dockerSync.OnDockerStartedAsync();
+        public Task OnDockerStartedAsync() =>
+            _dockerSync?.OnDockerStartedAsync() ?? Task.CompletedTask;
 
-        internal Task RefreshRuntimeResourcesAsync() => _dockerSync.RequestSyncAsync();
+        public Task SetDockerRuntimeAvailabilityAsync(
+            bool available,
+            bool refreshRuntimeResources = false) =>
+            _dockerSync?.SetRuntimeAvailabilityAsync(available, refreshRuntimeResources)
+            ?? Task.CompletedTask;
+
+        internal Task RefreshRuntimeResourcesAsync() =>
+            _dockerSync?.RequestSyncAsync() ?? Task.CompletedTask;
+
+        internal void RefreshRuntimeSynchronizationForActiveSheet() =>
+            _dockerSync?.RefreshForActiveSheet();
 
         public async Task PlaceComposeProjectAsync(
             DockerComposeProject project,
@@ -145,6 +330,7 @@ namespace DockerDiagram.ViewModels
             bool centerOnPoint = false)
         {
             if (ActiveSheet == null) return;
+            if (ActiveSheet.IsDiagramInteractionLocked) return;
             if (project.ResourceCount == 0)
             {
                 _dialogService.ShowInfo("배치할 수 있는 Compose 리소스가 없습니다.", "Compose 프로젝트 배치");
@@ -355,18 +541,40 @@ namespace DockerDiagram.ViewModels
             if (ActiveSheet == null) return;
 
             var sheet = ActiveSheet;
+            if (sheet.IsDiagramInteractionLocked)
+                return;
+            if (!EnsureStandaloneDockerDesignSheet(sheet, "Stack 템플릿"))
+                return;
+            if (sheet.IsRuntimeUnavailable)
+            {
+                _dialogService.ShowError(
+                    "Docker에 연결되지 않아 Stack 템플릿을 생성할 수 없습니다.",
+                    "Stack 템플릿");
+                return;
+            }
+
             var deploymentService = new StackTemplateDeploymentService(sheet.DockerService, _dialogService);
             StackTemplateApplication? application = null;
+            bool canceledByUser = false;
 
             try
             {
-                _dialogService.SetBusyCursor(true);
-                application = await deploymentService.ApplyAsync(
-                    template,
-                    options,
-                    sheet,
-                    x,
-                    y,
+                _dialogService.SetBusyCursor(false);
+                application = await _dialogService.RunStackTemplateDeploymentAsync(
+                    template.Name,
+                    options.ProjectName,
+                    (cancellationToken, progress, log, cleanupProgress) =>
+                        deploymentService.ApplyAsync(
+                            template,
+                            options,
+                            sheet,
+                            x,
+                            y,
+                            progress,
+                            log,
+                            cleanupProgress,
+                            cancellationToken),
+                    () => canceledByUser = true,
                     LifetimeToken);
                 IsModified = true;
 
@@ -376,35 +584,107 @@ namespace DockerDiagram.ViewModels
                     affectsDocker: options.DeployToDocker,
                     undo: async () =>
                     {
-                        await deploymentService.RemoveAsync(historyApplication, sheet, options.DeployToDocker);
+                        ResidualCleanupOperation? cleanupOperation = await deploymentService.RemoveAsync(
+                            historyApplication,
+                            sheet,
+                            options.DeployToDocker);
                         IsModified = true;
-                        if (ReferenceEquals(ActiveSheet, sheet))
+                        if (cleanupOperation != null)
+                        {
+                            RegisterAndShowResidualCleanup(cleanupOperation, sheet);
+                            if (ReferenceEquals(ActiveSheet, sheet))
+                                await RefreshRuntimeResourcesAsync();
+                            if (!cleanupOperation.IsResolved)
+                            {
+                                var cleanupException = new ResidualCleanupRequiredException(
+                                    $"실행 취소 후 {cleanupOperation.UnresolvedCount}개 Docker 작업이 남았습니다.",
+                                    cleanupOperation)
+                                {
+                                    UserNotified = true
+                                };
+                                throw cleanupException;
+                            }
+                        }
+                        else if (ReferenceEquals(ActiveSheet, sheet))
                             await RefreshRuntimeResourcesAsync();
                     },
                     redo: async () =>
                     {
-                        historyApplication = await deploymentService.ApplyAsync(
-                            template,
-                            options,
-                            sheet,
-                            x,
-                            y,
-                            LifetimeToken);
+                        bool redoCanceledByUser = false;
+                        try
+                        {
+                            historyApplication = await _dialogService.RunStackTemplateDeploymentAsync(
+                                template.Name,
+                                options.ProjectName,
+                                (cancellationToken, progress, log, cleanupProgress) =>
+                                    deploymentService.ApplyAsync(
+                                        template,
+                                        options,
+                                        sheet,
+                                        x,
+                                        y,
+                                        progress,
+                                        log,
+                                        cleanupProgress,
+                                        cancellationToken),
+                                () => redoCanceledByUser = true,
+                                LifetimeToken);
+                        }
+                        catch (ResidualCleanupRequiredException cleanupException)
+                            when (cleanupException.InnerException is OperationCanceledException &&
+                                  LifetimeToken.IsCancellationRequested)
+                        {
+                            ResidualCleanup.Register(cleanupException.CleanupOperation);
+                            cleanupException.UserNotified = true;
+                            throw;
+                        }
+                        catch (ResidualCleanupRequiredException cleanupException)
+                        {
+                            RegisterAndShowResidualCleanup(cleanupException.CleanupOperation, sheet);
+                            cleanupException.UserNotified = true;
+                            throw;
+                        }
+                        catch (OperationCanceledException) when (redoCanceledByUser)
+                        {
+                            AppLog.Info($"Stack template 다시 실행이 사용자에 의해 취소되었습니다: {template.Name}");
+                            throw;
+                        }
                         IsModified = true;
                         if (ReferenceEquals(ActiveSheet, sheet))
                             await RefreshRuntimeResourcesAsync();
                     }));
 
                 await RefreshRuntimeResourcesAsync();
-                _dialogService.ShowInfo(
-                    options.DeployToDocker
-                        ? $"'{template.Name}' 스택을 생성하고 실행했습니다."
-                        : $"'{template.Name}' 스택을 다이어그램에 추가했습니다.",
-                    "Stack Template");
+            }
+            catch (ResidualCleanupRequiredException ex)
+                when (ex.InnerException is OperationCanceledException && LifetimeToken.IsCancellationRequested)
+            {
+                ResidualCleanup.Register(ex.CleanupOperation);
+                AppLog.Warning(
+                    $"Stack template 적용 취소 후 {ex.CleanupOperation.UnresolvedCount}개 리소스가 남았습니다.",
+                    ex);
+            }
+            catch (ResidualCleanupRequiredException ex)
+                when (ex.InnerException is OperationCanceledException && canceledByUser)
+            {
+                RegisterAndShowResidualCleanup(ex.CleanupOperation, sheet);
+                ex.UserNotified = true;
+                AppLog.Warning(
+                    $"Stack template 사용자 취소 후 {ex.CleanupOperation.UnresolvedCount}개 리소스가 남았습니다.",
+                    ex);
+            }
+            catch (ResidualCleanupRequiredException ex)
+            {
+                RegisterAndShowResidualCleanup(ex.CleanupOperation, sheet);
+                ex.UserNotified = true;
             }
             catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested)
             {
                 AppLog.Info($"Stack template 적용이 애플리케이션 종료로 취소되었습니다: {template.Name}");
+            }
+            catch (OperationCanceledException) when (canceledByUser)
+            {
+                AppLog.Info($"Stack template 적용이 사용자에 의해 취소되었습니다: {template.Name}");
             }
             catch (Exception ex)
             {
@@ -418,10 +698,101 @@ namespace DockerDiagram.ViewModels
             }
         }
 
+        internal void RegisterAndShowResidualCleanup(
+            ResidualCleanupOperation cleanupOperation,
+            SheetViewModel sheet)
+        {
+            ResidualCleanupOperation registered = ResidualCleanup.Register(cleanupOperation);
+            _dialogService.SetBusyCursor(false);
+            _dialogService.ShowResidualCleanupDialog(
+                registered,
+                sheet.Profile,
+                sheet.DockerService,
+                ResidualCleanup);
+        }
+
+        private void AttachResidualCleanupSheet(SheetViewModel sheet)
+        {
+            sheet.ResidualCleanupRequested = operation =>
+                RegisterAndShowResidualCleanup(operation, sheet);
+            AttachResidualCleanupSource(sheet.DockerService);
+        }
+
+        private void AttachResidualCleanupSource(IDockerService dockerService)
+        {
+            if (dockerService is not IResidualCleanupSource source ||
+                _residualCleanupSources.ContainsKey(source))
+            {
+                return;
+            }
+
+            Action<ResidualCleanupOperation> handler = operation =>
+                ResidualCleanupSource_Reported(dockerService, operation);
+            _residualCleanupSources.Add(source, handler);
+            source.ResidualCleanupReported += handler;
+        }
+
+        private void ResidualCleanupSource_Reported(
+            IDockerService sourceService,
+            ResidualCleanupOperation operation)
+        {
+            SheetViewModel? sourceSheet = AllSheets.FirstOrDefault(candidate =>
+                ReferenceEquals(candidate.DockerService, sourceService) &&
+                candidate.RuntimeKind == operation.RuntimeKind)
+                ?? AllSheets.FirstOrDefault(candidate =>
+                    ReferenceEquals(candidate.DockerService, sourceService));
+            if (sourceSheet != null)
+            {
+                operation.ConnectionProfileId = sourceSheet.Profile.ProfileId;
+                operation.ConnectionIdentity = ResidualCleanupConnectionIdentity.Create(sourceSheet.Profile);
+                operation.ConnectionName = sourceSheet.Profile.Name;
+                operation.ConnectionType = sourceSheet.Profile.Type;
+                operation.RuntimeKind = sourceSheet.RuntimeKind;
+                operation.SheetTitle = sourceSheet.Title;
+            }
+
+            ResidualCleanupOperation registered = ResidualCleanup.Register(operation);
+            if (LifetimeToken.IsCancellationRequested) return;
+
+            _dialogService.BeginInvokeOnUiThread(() =>
+            {
+                SheetViewModel? sheet = AllSheets.FirstOrDefault(candidate =>
+                    candidate.RuntimeKind == registered.RuntimeKind &&
+                    ResidualCleanupConnectionIdentity.Matches(registered, candidate.Profile))
+                    ?? AllSheets.FirstOrDefault(candidate =>
+                        ResidualCleanupConnectionIdentity.Matches(registered, candidate.Profile));
+                if (sheet != null)
+                {
+                    _dialogService.ShowResidualCleanupDialog(
+                        registered,
+                        sheet.Profile,
+                        sheet.DockerService,
+                        ResidualCleanup);
+                }
+            });
+        }
+
+        private void ResidualCleanup_Changed(object? sender, EventArgs e)
+        {
+            _dialogService.BeginInvokeOnUiThread(() =>
+            {
+                OnPropertyChanged(nameof(PendingResidualCleanupCount));
+                OnPropertyChanged(nameof(HasPendingResidualCleanup));
+            });
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
+            ResidualCleanup.Changed -= ResidualCleanup_Changed;
+            foreach (KeyValuePair<IResidualCleanupSource, Action<ResidualCleanupOperation>> pair in
+                     _residualCleanupSources)
+            {
+                pair.Key.ResidualCleanupReported -= pair.Value;
+            }
+            _residualCleanupSources.Clear();
+            ResidualCleanup.Dispose();
             _lifetime.Dispose();
             GC.SuppressFinalize(this);
         }

@@ -57,6 +57,8 @@ namespace DockerDiagram.Models
         private string _state = string.Empty;
         public string State { get => _state; set => SetProperty(ref _state, value); } // 현재 상태 (running, exited 등)
 
+        public string ImageDigest { get; set; } = string.Empty;
+
         private string _ports = string.Empty;
         public string Ports { get => _ports; set => SetProperty(ref _ports, value); } // 호스트와 연결된 포트 매핑 정보
 

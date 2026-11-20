@@ -21,7 +21,8 @@ namespace DockerDiagram.ViewModels
                 _dialogService.ShowError("Swarm 서비스는 Docker Swarm 시트에서만 생성할 수 있습니다.", "Create Swarm Service");
                 return;
             }
-
+            if (creationSheet.IsDiagramInteractionLocked)
+                return;
             if (creationSheet.IsRuntimeUnavailable ||
                 creationSheet.DockerService is not ISwarmServiceMutationService mutationService)
             {
@@ -38,6 +39,7 @@ namespace DockerDiagram.ViewModels
                 return;
             }
 
+            var historyBefore = CaptureDiagramState(creationSheet);
             ulong desiredReplicas = spec.Replicas ?? 0;
             var node = DiagramNodeFactory.CreateSwarmNode(
                 creationSheet.DockerService,
@@ -52,6 +54,22 @@ namespace DockerDiagram.ViewModels
                     creationSheet,
                     RuntimeBindingState.Draft,
                     IsConnected: false));
+
+            var managedLabels = new Dictionary<string, string>(spec.Labels)
+            {
+                ["com.dockerdiagram.managed"] = "true",
+                ["com.dockerdiagram.sheet"] = creationSheet.SheetId,
+                ["com.dockerdiagram.binding"] = node.SyncBindingId
+            };
+            spec = CopySwarmSpecWithLabels(spec, managedLabels);
+            options = new SwarmServiceCreateOptions
+            {
+                Spec = spec,
+                PlacementConstraints = options.PlacementConstraints,
+                Secrets = options.Secrets,
+                Configs = options.Configs
+            };
+
             node.SwarmMode = SwarmServiceNodeProjection.ModeText(spec);
             node.SwarmDesiredReplicas = desiredReplicas;
             node.SwarmRunningReplicas = 0;
@@ -60,8 +78,11 @@ namespace DockerDiagram.ViewModels
             node.PortInfo = SwarmServiceNodeProjection.InitialSummary(spec);
             node.EnvironmentVariables = spec.EnvironmentVariables.ToList();
             node.RestartPolicy = SwarmServiceNodeProjection.RestartText(spec.RestartPolicy);
+            node.SwarmServiceDesignJson = SwarmServiceDesignSerializer.Serialize(options);
+            node.SwarmDesignManagesPlacement = true;
+            node.ResourceOwnership = DiagramResourceOwnership.Managed;
             node.ApplyRuntimeState(RuntimeConnectionState.Disconnected, RuntimeLifecycleState.Stopped);
-            node.DetailStatus = "Draft";
+            node.DetailStatus = "Creating";
             node.StatusColor = "#7652A8";
 
             creationSheet.Nodes.Add(node);
@@ -69,13 +90,10 @@ namespace DockerDiagram.ViewModels
 
             async Task ApplyCreationAsync(bool revalidate)
             {
-                if (revalidate)
+                if (revalidate && SwarmIngressNetworkSupport.RequiresIngress(spec) &&
+                    !await EnsureSwarmIngressNetworkAsync(creationSheet))
                 {
-                    if (SwarmIngressNetworkSupport.RequiresIngress(spec) &&
-                        !await EnsureSwarmIngressNetworkAsync(creationSheet))
-                    {
-                        return;
-                    }
+                    return;
                 }
 
                 node.BindingState = RuntimeBindingState.Applying;
@@ -101,6 +119,11 @@ namespace DockerDiagram.ViewModels
                 }
 
                 node.ContainerId = result.ServiceId;
+                node.RuntimeResourceId = result.ServiceId;
+                node.OwnershipLabel = node.SyncBindingId;
+                node.ResourceSyncState = DiagramResourceSyncState.Synchronized;
+                node.HasEverApplied = true;
+                node.LastSyncVerifiedAtUtc = DateTime.UtcNow;
                 node.BindingState = RuntimeBindingState.Bound;
                 node.ClearCreationFailure();
                 node.EndCreating();
@@ -109,8 +132,12 @@ namespace DockerDiagram.ViewModels
                 node.StatusColor = StatusColors.Running;
                 node.DetailStatus = SwarmServiceNodeProjection.InitialSummary(spec);
 
-                // 일반 컨테이너 history는 Docker container API를 사용하므로 Swarm service에는 적용하지 않습니다.
-                // Swarm service 생성/삭제는 확인 후 클러스터에 반영되는 영구 작업으로 취급합니다.
+                RecordAdditionsFromSnapshot(
+                    creationSheet,
+                    historyBefore,
+                    $"Create Swarm service {spec.Name}",
+                    affectsDocker: History.IncludeDockerResourceHistory);
+
                 try
                 {
                     await RestoreExistingSwarmServiceTopologyAsync(creationSheet, node);
@@ -136,6 +163,27 @@ namespace DockerDiagram.ViewModels
             await ApplyCreationAsync(revalidate: false);
         }
 
+        private static SwarmServiceSpecOptions CopySwarmSpecWithLabels(
+            SwarmServiceSpecOptions source,
+            IReadOnlyDictionary<string, string> labels) =>
+            new()
+            {
+                Name = source.Name,
+                Image = source.Image,
+                Mode = source.Mode,
+                Replicas = source.Replicas,
+                Command = source.Command,
+                Arguments = source.Arguments,
+                EnvironmentVariables = source.EnvironmentVariables,
+                Labels = labels,
+                PublishedPorts = source.PublishedPorts,
+                Mounts = source.Mounts,
+                Networks = source.Networks,
+                RestartPolicy = source.RestartPolicy,
+                UpdatePolicy = source.UpdatePolicy,
+                RollbackPolicy = source.RollbackPolicy
+            };
+
         private async Task<bool> EnsureSwarmIngressNetworkAsync(SheetViewModel sheet)
         {
             var networkService = (INetworkService)sheet.DockerService;
@@ -155,13 +203,13 @@ namespace DockerDiagram.ViewModels
             if (SwarmIngressNetworkSupport.HasIngressNetwork(networks))
                 return true;
 
-            bool repair = _dialogService.ShowConfirm(
-                "이 서비스는 ingress publish mode를 사용하지만 Docker가 관리하는 ingress 네트워크가 없습니다.\n\n" +
-                "지금 routing mesh용 ingress 네트워크를 다시 생성할까요?\n" +
-                "아니오를 선택하면 서비스는 생성되지 않습니다. 대신 포트 publish mode를 Host로 변경할 수 있습니다.",
-                "Repair Swarm Ingress");
-            if (!repair)
+            if (!_dialogService.ShowConfirm(
+                    "이 서비스는 ingress publish mode를 사용하지만 Docker가 관리하는 ingress 네트워크가 없습니다.\n\n" +
+                    "지금 routing mesh용 ingress 네트워크를 다시 생성할까요?",
+                    "Repair Swarm Ingress"))
+            {
                 return false;
+            }
 
             try
             {
@@ -171,21 +219,15 @@ namespace DockerDiagram.ViewModels
                     Driver = "overlay",
                     Ingress = true
                 });
-
                 networks = await networkService.GetNetworksAsync();
                 if (!SwarmIngressNetworkSupport.HasIngressNetwork(networks))
                     throw new InvalidOperationException("Docker API가 ingress 네트워크 생성을 완료하지 못했습니다.");
-
-                _dialogService.ShowInfo(
-                    "Swarm routing mesh용 ingress 네트워크를 복구했습니다. 서비스를 계속 생성합니다.",
-                    "Ingress Repaired");
                 return true;
             }
             catch (Exception ex)
             {
                 _dialogService.ShowError(
-                    $"ingress 네트워크 복구에 실패하여 서비스를 생성하지 않았습니다.\n" +
-                    $"포트 publish mode를 Host로 바꾸거나 Docker Swarm 상태를 점검하세요.\n\n{ex.GetBaseException().Message}",
+                    $"ingress 네트워크 복구에 실패하여 서비스를 생성하지 않았습니다.\n\n{ex.GetBaseException().Message}",
                     "Ingress Repair Failed");
                 return false;
             }

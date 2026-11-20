@@ -128,7 +128,7 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Text="replicated 모드 Service의 희망 Replica 수를 변경합니다." Foreground="{StaticResource DialogMutedTextBrush}" VerticalAlignment="Center" TextWrapping="Wrap"/>
                                 <TextBox Grid.Column="1" Text="{Binding TargetSwarmReplicas, UpdateSourceTrigger=PropertyChanged}" Width="80" Padding="6,4" TextAlignment="Right" FontFamily="Consolas" Margin="10,0"/>
-                                <Button Grid.Column="2" Command="{Binding ScaleSwarmServiceCommand}" Content="적용"
+                                <Button Grid.Column="2" Command="{Binding ScaleSwarmServiceCommand}" Content="저장/적용"
                                         Style="{StaticResource DialogSwarmButtonStyle}" Padding="14,6"/>
                             </Grid>
                         </Border>
@@ -137,16 +137,16 @@
                         <UniformGrid Rows="2" Columns="3" Margin="0,0,0,18">
                                 <Button Command="{Binding RefreshSwarmServiceCommand}" Content="새로고침"
                                     Style="{StaticResource DialogSecondaryButtonStyle}" Padding="10,8" Margin="3"/>
-                                <Button Content="다이어그램 변경 적용" Click="ApplySwarmDiagram_Click" IsEnabled="{Binding CanControlSwarmService}"
+                                <Button Content="다이어그램 저장/적용" Click="ApplySwarmDiagram_Click" IsEnabled="{Binding CanEditSwarmService}"
                                     Style="{StaticResource DialogPrimaryButtonStyle}" Padding="10,8" Margin="3"
-                                    ToolTip="다이어그램의 port, volume, overlay network, Secret, Config 관계를 실제 ServiceSpec에 적용합니다."/>
-                                <Button Content="배치 조건" Click="EditSwarmPlacement_Click" IsEnabled="{Binding CanControlSwarmService}"
+                                    ToolTip="동기화 상태에서는 변경 내용을 Docker와 다이어그램에 함께 적용합니다."/>
+                                <Button Content="배치 조건" Click="EditSwarmPlacement_Click" IsEnabled="{Binding CanEditSwarmService}"
                                     Style="{StaticResource DialogSecondaryButtonStyle}" Padding="10,8" Margin="3"/>
                                 <Button Content="진단" Click="OpenSwarmTaskDiagnostics_Click" IsEnabled="{Binding CanControlSwarmService}"
                                     Style="{StaticResource DialogWarningButtonStyle}" Padding="10,8" Margin="3"/>
-                                <Button Content="Service 편집" Click="EditSwarmService_Click" IsEnabled="{Binding CanControlSwarmService}"
+                                <Button Content="Service 편집" Click="EditSwarmService_Click" IsEnabled="{Binding CanEditSwarmService}"
                                     Style="{StaticResource DialogSwarmButtonStyle}" Padding="10,8" Margin="3"/>
-                                <Button Command="{Binding RemoveSwarmServiceCommand}" Content="Service 제거"
+                                <Button Command="{Binding RemoveSwarmServiceCommand}" Content="시트에서 제거"
                                     Style="{StaticResource DialogDangerButtonStyle}" Padding="10,8" Margin="3"/>
                         </UniformGrid>
 
@@ -538,7 +538,7 @@
 
                         <Expander IsExpanded="False" Margin="0,0,0,8">
                         <Expander.Header>
-                            <TextBlock Text="실시간 리소스 제한" FontWeight="Bold" FontSize="14" Foreground="{StaticResource DialogTextBrush}"/>
+                            <TextBlock Text="리소스 제한" FontWeight="Bold" FontSize="14" Foreground="{StaticResource DialogTextBrush}"/>
                         </Expander.Header>
                         <Border Background="{StaticResource DialogSubtleSurfaceBrush}" BorderBrush="{StaticResource DialogBorderBrush}" BorderThickness="1" CornerRadius="4" Padding="15" Margin="0,8,0,12">
                             <StackPanel>
@@ -612,7 +612,7 @@
                                                Visibility="{Binding Monitoring.HasPendingLimitChanges, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                                     <Button Command="{Binding ContainerOperations.ResetResourcesCommand}" Content="변경 취소"
                                             Style="{StaticResource DialogSecondaryButtonStyle}" Padding="14,7" Margin="0,0,8,0"/>
-                                    <Button Command="{Binding UpdateResourcesCommand}" Content="변경 적용"
+                                    <Button Command="{Binding UpdateResourcesCommand}" Content="변경 저장/적용"
                                             Style="{StaticResource DialogPrimaryButtonStyle}" Padding="14,7"/>
                                 </StackPanel>
                             </StackPanel>
@@ -756,7 +756,7 @@
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                             <Button Content="환경 변수 추가" Command="{Binding ContainerOperations.AddEnvironmentCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
                             <Button Content="변경 취소" Command="{Binding ContainerOperations.ResetRecreateChangesCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
-                            <Button Content="재생성하여 적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
+                            <Button Content="변경 저장/적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
                         </StackPanel>
                         <TextBlock Text="{Binding ContainerOperations.RecreateStatus}" Foreground="{StaticResource DialogWarningTextBrush}" HorizontalAlignment="Right" Margin="0,8,0,0"/>
                     </StackPanel>
@@ -818,7 +818,7 @@
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
                             <Button Content="포트 추가" Command="{Binding ContainerOperations.AddPortCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
                             <Button Content="변경 취소" Command="{Binding ContainerOperations.ResetRecreateChangesCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
-                            <Button Content="재생성하여 적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
+                            <Button Content="변경 저장/적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
                         </StackPanel>
                         <TextBlock Text="{Binding ContainerOperations.RecreateStatus}" Foreground="{StaticResource DialogWarningTextBrush}" HorizontalAlignment="Right" Margin="0,8,0,0"/>
                     </StackPanel>
@@ -890,7 +890,7 @@
                                                             <ColumnDefinition Width="Auto"/>
                                                         </Grid.ColumnDefinitions>
                                                         <TextBlock Text="적용 시 이 네트워크 연결을 잠시 끊었다 다시 연결합니다." Foreground="{StaticResource DialogWarningTextBrush}" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                                                        <StackPanel Grid.Column="1" Orientation="Horizontal"><Button Content="취소" Command="{Binding ResetCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/><Button Content="변경 적용" Command="{Binding ApplyCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/></StackPanel>
+                                                        <StackPanel Grid.Column="1" Orientation="Horizontal"><Button Content="취소" Command="{Binding ResetCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/><Button Content="변경 저장/적용" Command="{Binding ApplyCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/></StackPanel>
                                                     </Grid>
                                                 </StackPanel>
                                             </Expander>
@@ -965,7 +965,7 @@
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
                             <Button Content="볼륨 추가" Command="{Binding ContainerOperations.AddNamedVolumeCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
                             <Button Content="변경 취소" Command="{Binding ContainerOperations.ResetRecreateChangesCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
-                            <Button Content="재생성하여 적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
+                            <Button Content="변경 저장/적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>
@@ -1032,7 +1032,7 @@
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
                             <Button Content="바인드 마운트 추가" Command="{Binding ContainerOperations.AddBindMountCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
                             <Button Content="변경 취소" Command="{Binding ContainerOperations.ResetRecreateChangesCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
-                            <Button Content="재생성하여 적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
+                            <Button Content="변경 저장/적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>
@@ -1062,7 +1062,7 @@
                                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
                                     <Button Content="tmpfs 추가" Command="{Binding ContainerOperations.AddTmpfsMountCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
                                     <Button Content="변경 취소" Command="{Binding ContainerOperations.ResetRecreateChangesCommand}" Style="{StaticResource DialogSecondaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
-                                    <Button Content="재생성하여 적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
+                                    <Button Content="변경 저장/적용" Command="{Binding ContainerOperations.ApplyRecreateChangesCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Padding="12,6"/>
                                 </StackPanel>
                             </StackPanel>
                         </ScrollViewer>

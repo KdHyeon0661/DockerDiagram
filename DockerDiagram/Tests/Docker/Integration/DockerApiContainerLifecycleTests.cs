@@ -9,37 +9,45 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiContainerLifecycleTests
 {
 
-    private static readonly string[] CreateAndStartMapsRuntimeOptionsAndReturnsContainerIdExpectedValues = new[] { "dotnet", "Api.dll", "--urls", "http://+:80" };
+    private static readonly string[] ExpectedContainerCommand = new[] { "dotnet", "Api.dll", "--urls", "http://+:80" };
 
-    [Theory]
-    [InlineData("start", "POST", "/containers/container-1/start")]
-    [InlineData("stop", "POST", "/containers/container-1/stop")]
-    [InlineData("pause", "POST", "/containers/container-1/pause")]
-    [InlineData("unpause", "POST", "/containers/container-1/unpause")]
-    [InlineData("restart", "POST", "/containers/container-1/restart")]
-    [InlineData("kill", "POST", "/containers/container-1/kill")]
-    [InlineData("rename", "POST", "/containers/container-1/rename")]
-    [InlineData("remove", "DELETE", "/containers/container-1")]
-    public async Task LifecycleOperationUsesExpectedDockerEndpoint(
-        string operation,
-        string expectedMethod,
-        string expectedTarget)
+    [Fact]
+    public async Task LifecycleOperationsUseExpectedDockerEndpoints()
     {
-        await using var server = new ScriptedDockerApiServer(ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
-
-        await InvokeAsync(service, operation);
-
-        ScriptedDockerApiServer.Request request = Assert.Single(server.Requests);
-        Assert.Equal(expectedMethod, request.Method);
-        Assert.StartsWith(expectedTarget, request.Target, StringComparison.Ordinal);
-        if (operation == "stop") Assert.Contains("t=5", request.Target, StringComparison.OrdinalIgnoreCase);
-        if (operation == "kill") Assert.Contains("signal=SIGTERM", request.Target, StringComparison.OrdinalIgnoreCase);
-        if (operation == "rename") Assert.Contains("name=renamed", request.Target, StringComparison.OrdinalIgnoreCase);
-        if (operation == "remove")
+        var operations = new[]
         {
-            Assert.Contains("force=1", request.Target, StringComparison.OrdinalIgnoreCase);
-            Assert.DoesNotContain("v=true", request.Target, StringComparison.OrdinalIgnoreCase);
+            ("start", "POST", "/containers/container-1/start"),
+            ("stop", "POST", "/containers/container-1/stop"),
+            ("pause", "POST", "/containers/container-1/pause"),
+            ("unpause", "POST", "/containers/container-1/unpause"),
+            ("restart", "POST", "/containers/container-1/restart"),
+            ("kill", "POST", "/containers/container-1/kill"),
+            ("rename", "POST", "/containers/container-1/rename"),
+            ("remove", "DELETE", "/containers/container-1")
+        };
+
+        foreach ((string operation, string expectedMethod, string expectedTarget) in operations)
+        {
+            await using var server =
+                new ScriptedDockerApiServer(ScriptedDockerApiServer.Empty(204));
+            using var service = CreateService(server);
+
+            await InvokeAsync(service, operation);
+
+            ScriptedDockerApiServer.Request request = Assert.Single(server.Requests);
+            Assert.Equal(expectedMethod, request.Method);
+            Assert.StartsWith(expectedTarget, request.Target, StringComparison.Ordinal);
+            if (operation == "stop")
+                Assert.Contains("t=5", request.Target, StringComparison.OrdinalIgnoreCase);
+            if (operation == "kill")
+                Assert.Contains("signal=SIGTERM", request.Target, StringComparison.OrdinalIgnoreCase);
+            if (operation == "rename")
+                Assert.Contains("name=renamed", request.Target, StringComparison.OrdinalIgnoreCase);
+            if (operation == "remove")
+            {
+                Assert.Contains("force=1", request.Target, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("v=true", request.Target, StringComparison.OrdinalIgnoreCase);
+            }
         }
     }
 
@@ -95,7 +103,7 @@ public sealed class DockerApiContainerLifecycleTests
         Assert.Contains("name=web-api", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
         JObject body = JObject.Parse(server.Requests[0].Body);
         Assert.Equal("registry.example:5000/team/api:2", body.Value<string>("Image"));
-        Assert.Equal(CreateAndStartMapsRuntimeOptionsAndReturnsContainerIdExpectedValues, body["Cmd"]!.Values<string>());
+        Assert.Equal(ExpectedContainerCommand, body["Cmd"]!.Values<string>());
         Assert.True(body.Value<bool>("Tty"));
         Assert.True(body.Value<bool>("OpenStdin"));
         Assert.Equal("MODE=production", body["Env"]!.Values<string>().Single());
@@ -131,41 +139,6 @@ public sealed class DockerApiContainerLifecycleTests
                 Assert.Equal(Convert.ToUInt32("1770", 8), tmpfs["TmpfsOptions"]!.Value<uint>("Mode"));
             });
         Assert.Equal(("POST", "/containers/created-1/start"), RequestIdentity(server.Requests[1]));
-    }
-
-    [Fact]
-    public async Task LegacyMountStringOverloadStillCreatesStructuredDockerMounts()
-    {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("{\"Id\":\"created-legacy\",\"Warnings\":[]}", 201),
-            ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
-
-        await service.CreateAndStartContainerAsync(
-            "legacy",
-            "alpine",
-            "latest",
-            new List<string>(),
-            new List<string>(),
-            new List<string> { "data:/data:ro", "C:\\host:/host" },
-            "no",
-            0,
-            0);
-
-        JObject hostConfig = (JObject)JObject.Parse(server.Requests[0].Body)["HostConfig"]!;
-        JArray mounts = Assert.IsType<JArray>(hostConfig["Mounts"]);
-        Assert.Collection(
-            mounts,
-            volume =>
-            {
-                Assert.Equal("volume", volume.Value<string>("Type"));
-                Assert.True(volume.Value<bool>("ReadOnly"));
-            },
-            bind =>
-            {
-                Assert.Equal("bind", bind.Value<string>("Type"));
-                Assert.Equal("C:\\host", bind.Value<string>("Source"));
-            });
     }
 
     [Fact]

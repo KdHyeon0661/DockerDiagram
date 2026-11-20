@@ -130,6 +130,8 @@ namespace DockerDiagram.ViewModels
                 if (_activeSheet != null)
                 {
                     AttachSheetEvents();
+                    // DockerSyncCoordinator가 ActiveSheet 변경 알림을 받아 현재 연결의
+                    // 인벤토리를 다시 조회합니다. 초기 생성 중에는 로컬 필터만 갱신합니다.
                     _mainVm.Explorer?.UpdateAvailableItems();
                     _activeSheet.UpdateGroupLayering();
                 }
@@ -272,7 +274,14 @@ namespace DockerDiagram.ViewModels
             var serviceAvailability = new Dictionary<IDockerService, bool>(
                 ReferenceEqualityComparer.Instance);
             if (knownUnavailableService != null)
+            {
                 serviceAvailability[knownUnavailableService] = false;
+                SetRuntimeConnectionState(
+                    knownUnavailableService,
+                    RuntimeConnectionState.Disconnected,
+                    "Docker 연결이 끊겼습니다. 다시 연결하거나 비동기화 모드로 전환하세요.",
+                    RuntimeKind.DockerEngine);
+            }
 
             foreach (var sheet in AllSheets)
             {
@@ -281,6 +290,11 @@ namespace DockerDiagram.ViewModels
 
                 foreach (var node in sheet.Nodes)
                     node.ParentSheet = sheet;
+
+                // 비동기화 시트는 파일을 열었다는 이유만으로 Docker에 접근하지 않습니다.
+                // 사용자가 동기화 대상으로 전환하고 비교를 요청할 때만 런타임을 조회합니다.
+                if (!sheet.IsSyncEnabled)
+                    continue;
 
                 // Kubernetes 저장 노드는 런타임 조회 없이 저장된 스냅샷 상태를 복원합니다.
                 // Docker/Swarm 워크스페이스는 노드마다 실패를 반복하지 않도록 연결당 한 번만 확인합니다.
@@ -302,27 +316,86 @@ namespace DockerDiagram.ViewModels
                         }
 
                         serviceAvailability[sheet.DockerService] = available;
+                        SetRuntimeConnectionState(
+                            sheet.DockerService,
+                            available ? RuntimeConnectionState.Connected : RuntimeConnectionState.Disconnected,
+                            available
+                                ? string.Empty
+                                : "Docker 연결이 끊겼습니다. 다시 연결하거나 비동기화 모드로 전환하세요.",
+                            sheet.RuntimeKind);
                     }
 
                     if (!available)
                     {
-                        MarkSheetRuntimeUnavailable(sheet);
                         continue;
                     }
                 }
 
-                sheet.IsRuntimeUnavailable = false;
-                sheet.RuntimeStatusMessage = string.Empty;
-                foreach (var node in sheet.Nodes)
+                foreach (NodeViewModel node in sheet.Nodes.Where(node =>
+                             !node.IsDraft &&
+                             !string.IsNullOrWhiteSpace(node.ContainerId)))
+                {
                     await node.RefreshDetailsAsync();
+                }
+
+                foreach (GroupViewModel group in sheet.Groups.Where(group =>
+                             group.Type == GroupType.Network &&
+                             !group.IsDraft &&
+                             !string.IsNullOrWhiteSpace(group.Id)))
+                {
+                    await group.RefreshNetworkDetailsAsync();
+                }
             }
         }
 
-        private static void MarkSheetRuntimeUnavailable(SheetViewModel sheet)
+        public void SetRuntimeConnectionState(
+            IDockerService dockerService,
+            RuntimeConnectionState state,
+            string? statusMessage = null,
+            RuntimeKind? runtimeKind = null)
+        {
+            string workspaceStatus = state switch
+            {
+                RuntimeConnectionState.Connected => "온라인",
+                RuntimeConnectionState.Disconnected => "오프라인",
+                _ => "확인 중"
+            };
+
+            foreach (ConnectionWorkspaceViewModel workspace in Workspaces.Where(workspace =>
+                         ReferenceEquals(workspace.DockerService, dockerService) &&
+                         (!runtimeKind.HasValue || workspace.RuntimeKind == runtimeKind.Value)))
+            {
+                workspace.ConnectionState = state;
+                workspace.StatusText = workspaceStatus;
+
+                foreach (SheetViewModel sheet in workspace.Sheets)
+                {
+                    if (state == RuntimeConnectionState.Disconnected)
+                    {
+                        MarkSheetRuntimeUnavailable(
+                            sheet,
+                            string.IsNullOrWhiteSpace(statusMessage)
+                                ? "Docker 연결이 끊겼습니다. 다시 연결하거나 비동기화 모드로 전환하세요."
+                                : statusMessage);
+                    }
+                    else if (state == RuntimeConnectionState.Connected)
+                    {
+                        sheet.IsRuntimeUnavailable = false;
+                        sheet.RuntimeStatusMessage = string.Empty;
+                    }
+                }
+            }
+        }
+
+        private static void MarkSheetRuntimeUnavailable(
+            SheetViewModel sheet,
+            string? statusMessage = null)
         {
             RuntimeAvailabilityMarker.MarkUnavailable(
                 sheet,
-                "저장된 다이어그램을 오프라인 스냅샷으로 표시합니다. 런타임 연결 후 다시 동기화하세요.");
+                string.IsNullOrWhiteSpace(statusMessage)
+                    ? "Docker 연결이 끊겼습니다. 다시 연결하거나 비동기화 모드로 전환하세요."
+                    : statusMessage);
 
             foreach (NodeViewModel node in sheet.Nodes.Where(node =>
                          !node.IsDraft && node.Type is NodeType.Container or NodeType.Volume))
@@ -501,6 +574,9 @@ namespace DockerDiagram.ViewModels
 
         private void ConfigureRuntimeRefresh(SheetViewModel sheet)
         {
+            sheet.SynchronizationModified -= Sheet_SynchronizationModified;
+            sheet.SynchronizationModified += Sheet_SynchronizationModified;
+            sheet.StartSynchronizationTracking();
             sheet.RuntimeResourcesChangedAsync = async () =>
             {
                 if (ReferenceEquals(ActiveSheet, sheet) && _mainVm.Explorer != null)
@@ -508,21 +584,68 @@ namespace DockerDiagram.ViewModels
             };
         }
 
-        public void DeleteSheet(SheetViewModel sheet)
+        public bool DeleteSheet(SheetViewModel sheet)
         {
             var workspace = FindWorkspaceContaining(sheet);
-            if (workspace == null || workspace.Sheets.Count <= 1) return;
+            if (workspace == null || workspace.Sheets.Count <= 1) return false;
 
             if (ActiveSheet == sheet)
             {
                 int index = workspace.Sheets.IndexOf(sheet);
                 int nextIndex = index > 0 ? index - 1 : index + 1;
-                ActiveSheet = workspace.Sheets[nextIndex];
+                SheetViewModel nextSheet = workspace.Sheets[nextIndex];
+                ActiveSheet = nextSheet;
+                // 진행 중 작업 때문에 시트 전환을 사용자가 취소했다면 삭제도 중단합니다.
+                if (!ReferenceEquals(ActiveSheet, nextSheet))
+                    return false;
             }
 
             DetachSheet(sheet);
             workspace.Sheets.Remove(sheet);
             OnPropertyChanged(nameof(Sheets));
+            MarkAsModified();
+            return true;
+        }
+
+        public async Task ToggleSheetSynchronizationAsync(SheetViewModel sheet)
+        {
+            if (!AllSheets.Contains(sheet))
+                return;
+
+            if (sheet.IsSyncEnabled)
+            {
+                if (sheet.HasDockerResources)
+                {
+                    _dialogService.ShowInfo(
+                        "Docker 관련 리소스가 남아 있는 시트는 비동기화로 전환할 수 없습니다.",
+                        "비동기화 전환");
+                    return;
+                }
+
+                sheet.SyncParticipation = SheetSyncParticipation.Excluded;
+                _mainVm.Inspector?.ClearSelection();
+                if (ReferenceEquals(ActiveSheet, sheet))
+                    _mainVm.RefreshRuntimeSynchronizationForActiveSheet();
+                MarkAsModified();
+                return;
+            }
+
+            if (await _mainVm.EnableSheetSynchronizationAsync(sheet))
+                MarkAsModified();
+        }
+
+        public void ToggleSheetSynchronization(SheetViewModel sheet) =>
+            _ = ToggleSheetSynchronizationAsync(sheet);
+
+        public void EnterUnsynchronizedModeForUnavailableRuntime(SheetViewModel sheet)
+        {
+            if (!AllSheets.Contains(sheet) || !sheet.SupportsDockerSynchronization)
+                return;
+
+            sheet.SyncParticipation = SheetSyncParticipation.Excluded;
+            _mainVm.Inspector?.ClearSelection();
+            if (ReferenceEquals(ActiveSheet, sheet))
+                _mainVm.RefreshRuntimeSynchronizationForActiveSheet();
             MarkAsModified();
         }
 
@@ -536,6 +659,15 @@ namespace DockerDiagram.ViewModels
 
         private void ExecuteResetProject(object? obj)
         {
+            if (AllSheets.Any(sheet =>
+                    sheet.SupportsDockerSynchronization && sheet.HasDockerResources))
+            {
+                _dialogService.ShowInfo(
+                    "Docker 리소스가 남아 있는 시트는 먼저 '현재 시트 비우기'로 Docker와 함께 정리해 주세요.",
+                    "모든 시트 비우기");
+                return;
+            }
+
             if (HasActiveCreationTasks)
             {
                 int count = ActiveCreationTaskCount;
@@ -687,6 +819,7 @@ namespace DockerDiagram.ViewModels
                     node.Dispose();
                 }
             }
+            ownerSheet?.NotifyDockerResourcePresenceChanged();
             _mainVm.Explorer?.UpdateAvailableItems();
             MarkAsModified();
         }
@@ -701,6 +834,7 @@ namespace DockerDiagram.ViewModels
 
         private void Groups_CollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
         {
+            var ownerSheet = AllSheets.FirstOrDefault(sheet => ReferenceEquals(sheet.Groups, sender));
             if (e.NewItems != null)
             {
                 foreach (GroupViewModel group in e.NewItems)
@@ -717,6 +851,7 @@ namespace DockerDiagram.ViewModels
                     group.OnPositionChanged -= Connectable_OnPositionChanged;
                 }
             }
+            ownerSheet?.NotifyDockerResourcePresenceChanged();
             _mainVm.Explorer?.UpdateAvailableItems();
             MarkAsModified();
         }
@@ -851,6 +986,7 @@ namespace DockerDiagram.ViewModels
         private void DetachSheet(SheetViewModel sheet)
         {
             UnsubscribeSheetEvents(sheet);
+            sheet.SynchronizationModified -= Sheet_SynchronizationModified;
             sheet.RuntimeResourcesChangedAsync = null;
 
             foreach (NodeViewModel node in sheet.Nodes.ToList())
@@ -1000,6 +1136,11 @@ namespace DockerDiagram.ViewModels
         };
 
         private void Node_OnModified(object? sender, EventArgs e)
+        {
+            MarkAsModified();
+        }
+
+        private void Sheet_SynchronizationModified(object? sender, EventArgs e)
         {
             MarkAsModified();
         }

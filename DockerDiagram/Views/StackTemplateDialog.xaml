@@ -35,9 +35,10 @@
 
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
             <StackPanel Margin="22,20">
-                <TextBlock Text="프로젝트 이름" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
+                <TextBlock Text="기본 프로젝트 이름" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
                 <TextBox x:Name="ProjectNameBox"
                          MinHeight="38"
+                         ToolTip="같은 이름이 사용 중이면 생성할 때 번호를 자동으로 붙입니다."
                          Margin="0,7,0,20"
                          Padding="9,5"
                          VerticalContentAlignment="Center"
@@ -46,13 +47,6 @@
 
                 <StackPanel x:Name="VariablesPanel"/>
 
-                <Border Style="{StaticResource DialogInfoPanelStyle}" Padding="12" Margin="0,8,0,0">
-                    <CheckBox x:Name="DeployToDockerCheckBox"
-                          Content="Docker 리소스 생성 및 시작"
-                              IsChecked="True"
-                              FontWeight="SemiBold"
-                              Foreground="{StaticResource DialogTextBrush}"/>
-                </Border>
             </StackPanel>
         </ScrollViewer>
 

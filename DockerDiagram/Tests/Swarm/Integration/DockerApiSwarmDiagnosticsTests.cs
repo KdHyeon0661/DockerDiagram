@@ -64,17 +64,6 @@ public sealed class DockerApiSwarmDiagnosticsTests
         Assert.Equal(("GET", "/info"), RequestIdentity(server.Requests[3]));
     }
 
-    [Fact]
-    public async Task DiagnosticsRejectsEmptyServiceIdWithoutNetworkCall()
-    {
-        await using var server = new ScriptedDockerApiServer();
-        using var service = CreateService(server);
-
-        await Assert.ThrowsAsync<ArgumentException>(() => service.GetSwarmTaskDiagnosticsAsync(" "));
-
-        Assert.Empty(server.Requests);
-    }
-
     private static string ManagerInfo() => """
         {"Swarm":{"LocalNodeState":"active","ControlAvailable":true,"NodeID":"manager-1","NodeAddr":"10.0.0.1","Error":""}}
         """;

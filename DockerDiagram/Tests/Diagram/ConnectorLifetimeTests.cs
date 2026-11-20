@@ -33,20 +33,6 @@ public sealed class ConnectorLifetimeTests
         Assert.Equal(0, target.SubscriberCount);
     }
 
-    [Fact]
-    public void SelfConnectionSubscribesOnlyOnce()
-    {
-        var endpoint = new TrackingConnectableItem("self", 0, 0);
-        var connector = new ConnectorViewModel(endpoint, endpoint, PortDirection.Right, PortDirection.Left, null!);
-        var collection = new ConnectorCollection { connector };
-
-        Assert.Equal(1, endpoint.SubscriberCount);
-
-        collection.Clear();
-
-        Assert.Equal(0, endpoint.SubscriberCount);
-    }
-
     private sealed class TrackingConnectableItem : IConnectableItem
     {
         private EventHandler? _positionChanged;

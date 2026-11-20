@@ -25,14 +25,26 @@
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
 
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,15">
-                        <Path Data="{StaticResource DialogSearchIcon}" Width="16" Height="16" Stretch="Uniform"
-                              Fill="{StaticResource DialogMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                        <TextBlock Text="로컬 검색" VerticalAlignment="Center" Style="{StaticResource DialogSectionTitleStyle}" Margin="0,0,10,0"/>
-                        <TextBox Text="{Binding ImageSearchText, UpdateSourceTrigger=PropertyChanged}" Width="250"/>
-                        <TextBlock Text="내 PC에 다운로드된 Repository 이름 검색" VerticalAlignment="Center"
-                                   Style="{StaticResource DialogHintStyle}" Margin="10,0,0,0"/>
-                    </StackPanel>
+                    <Grid Margin="0,0,0,15">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{StaticResource DialogSearchIcon}" Width="16" Height="16" Stretch="Uniform"
+                                  Fill="{StaticResource DialogMutedTextBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
+                            <TextBlock Text="로컬 검색" VerticalAlignment="Center" Style="{StaticResource DialogSectionTitleStyle}" Margin="0,0,10,0"/>
+                            <TextBox Text="{Binding ImageSearchText, UpdateSourceTrigger=PropertyChanged}" Width="220"/>
+                        </StackPanel>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                            <Button x:Name="BasicBuildButton" Content="기본 빌드..." Click="BasicBuildButton_Click"
+                                    Style="{StaticResource DialogSecondaryButtonStyle}" MinHeight="38" Padding="12,5" Margin="8,0,0,0"
+                                    ToolTip="Docker Engine API로 Dockerfile 이미지를 빌드합니다."/>
+                            <Button x:Name="AdvancedBuildButton" Content="Buildx 고급 빌드..." Click="AdvancedBuildButton_Click"
+                                    Style="{StaticResource DialogPrimaryButtonStyle}" MinHeight="38" Padding="12,5" Margin="8,0,0,0"
+                                    ToolTip="Builder, 플랫폼과 출력 방식을 지정해 BuildKit으로 빌드합니다."/>
+                        </StackPanel>
+                    </Grid>
 
                     <DataGrid x:Name="LocalImagesGrid" Grid.Row="1" ItemsSource="{Binding LocalImages}" AutoGenerateColumns="False"
                               CanUserAddRows="False" CanUserDeleteRows="False" CanUserReorderColumns="False"

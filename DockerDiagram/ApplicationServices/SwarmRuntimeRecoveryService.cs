@@ -145,13 +145,19 @@ namespace DockerDiagram.ApplicationServices
                     service => service.Id,
                     service => service.Name);
 
-                if (match.Resource == null)
+                if (match.Resource == null ||
+                    (match.ReboundByName && node.ResourceOwnership == DiagramResourceOwnership.Managed))
                 {
-                    MarkMissing(node, "Service missing from manager snapshot");
+                    MarkMissing(
+                        node,
+                        match.ReboundByName
+                            ? "Service ID changed; synchronization plan confirmation required"
+                            : "Service missing from manager snapshot");
                     continue;
                 }
 
                 DockerContainer service = match.Resource;
+                bool preserveDesiredState = ShouldPreserveDesiredState(node);
                 node.ContainerId = service.Id;
                 node.BindingState = RuntimeBindingState.Bound;
                 node.ApplyRuntimeState(
@@ -162,10 +168,13 @@ namespace DockerDiagram.ApplicationServices
                     service.Ports);
                 node.StatusColor = service.StateColor;
                 node.DetailStatus = service.Ports;
-                node.SwarmMode = service.SwarmMode;
                 node.SwarmDesiredReplicas = service.SwarmDesiredReplicas;
                 node.SwarmRunningReplicas = service.SwarmRunningReplicas;
-                node.TargetSwarmReplicas = service.SwarmDesiredReplicas;
+                if (!preserveDesiredState)
+                {
+                    node.SwarmMode = service.SwarmMode;
+                    node.TargetSwarmReplicas = service.SwarmDesiredReplicas;
+                }
             }
         }
 
@@ -185,7 +194,8 @@ namespace DockerDiagram.ApplicationServices
                     network => network.Id,
                     network => network.Name);
 
-                if (match.Resource == null)
+                if (match.Resource == null ||
+                    (match.ReboundByName && group.ResourceOwnership == DiagramResourceOwnership.Managed))
                 {
                     group.BindingState = RuntimeBindingState.Missing;
                     group.IsDockerConnected = false;
@@ -195,7 +205,8 @@ namespace DockerDiagram.ApplicationServices
                 group.Id = match.Resource.Id;
                 group.BindingState = RuntimeBindingState.Bound;
                 group.IsDockerConnected = true;
-                group.Driver = match.Resource.Driver;
+                if (!ShouldPreserveDesiredState(group))
+                    group.Driver = match.Resource.Driver;
             }
         }
 
@@ -228,9 +239,14 @@ namespace DockerDiagram.ApplicationServices
                     resource => resource.Id,
                     resource => resource.Name);
 
-                if (match.Resource == null)
+                if (match.Resource == null ||
+                    (match.ReboundByName && node.ResourceOwnership == DiagramResourceOwnership.Managed))
                 {
-                    MarkMissing(node, $"Swarm {kind} missing from manager snapshot");
+                    MarkMissing(
+                        node,
+                        match.ReboundByName
+                            ? $"Swarm {kind} ID changed; synchronization plan confirmation required"
+                            : $"Swarm {kind} missing from manager snapshot");
                     continue;
                 }
 
@@ -251,6 +267,16 @@ namespace DockerDiagram.ApplicationServices
             node.StatusColor = StatusColors.Unknown;
             node.DetailStatus = detail;
         }
+
+        private static bool ShouldPreserveDesiredState(ConnectableItemViewModel item) =>
+            item.BindingState == RuntimeBindingState.Draft ||
+            item.ResourceOwnership == DiagramResourceOwnership.Managed ||
+            item.ResourceSyncState is
+                DiagramResourceSyncState.CreatePending or
+                DiagramResourceSyncState.UpdatePending or
+                DiagramResourceSyncState.Applying or
+                DiagramResourceSyncState.Conflict or
+                DiagramResourceSyncState.Failed;
 
         private static bool IsSwarmRuntimeNode(NodeViewModel node) =>
             node.RuntimeKind == RuntimeKind.DockerSwarm ||

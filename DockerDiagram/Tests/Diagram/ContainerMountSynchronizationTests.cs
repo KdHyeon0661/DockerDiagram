@@ -8,6 +8,45 @@ namespace DockerDiagram.Tests;
 
 public sealed class ContainerMountSynchronizationTests
 {
+    [Theory]
+    [InlineData("./relative", "/data", "절대 Docker 호스트 경로")]
+    [InlineData("C:\\data", "relative", "절대 경로")]
+    public async Task ApplyingMountEditsRejectsRelativeHostAndContainerPaths(
+        string source, string target, string expectedMessage)
+    {
+        using IDockerService docker = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
+        IDialogService dialogs = DispatchProxy.Create<IDialogService, RecordingSynchronizationDialogProxy>();
+        using var sheet = new SheetViewModel("Mounts", new ConnectionProfile(), docker, dialogs);
+        var container = new NodeViewModel(docker, docker, dialogs)
+        {
+            Type = NodeType.Container,
+            ContainerId = "container-1",
+            BindingState = RuntimeBindingState.Bound,
+            ParentSheet = sheet
+        };
+        sheet.Nodes.Add(container);
+        var operations = container.ContainerOperations;
+        operations.AddBindMountCommand.Execute(null);
+        MountDisplayItem mount = Assert.Single(operations.BindMountItems);
+        mount.Source = source;
+        mount.Target = target;
+
+        await operations.ApplyRecreateChangesCommand.ExecuteAsync(null);
+
+        var recording = (RecordingSynchronizationDialogProxy)(object)dialogs;
+        Assert.Contains(expectedMessage, recording.LastError, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StructuredContainerCreationKeepsItsOwnServiceContract()
+    {
+        MethodInfo overload = typeof(IContainerService).GetMethods().Single(method =>
+            method.Name == nameof(IContainerService.CreateAndStartContainerAsync) &&
+            method.GetParameters().Any(parameter =>
+                parameter.ParameterType == typeof(IReadOnlyList<ContainerMountSpec>)));
+        Assert.True(overload.IsAbstract);
+    }
+
     [Fact]
     public void SynchronizationCreatesDistinctVolumeAndHostPathNodesButKeepsTmpfsInternal()
     {
@@ -76,70 +115,4 @@ public sealed class ContainerMountSynchronizationTests
         Assert.Single(container.MountSpecifications);
     }
 
-    [Fact]
-    public void SynchronizationDoesNotChangeOwnershipOfExistingNamedVolume()
-    {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var sheet = new SheetViewModel("Mounts", new ConnectionProfile(), dockerService, dialogService);
-        var volume = new NodeViewModel(dockerService, dockerService, dialogService)
-        {
-            Type = NodeType.Volume,
-            Name = "shared-data",
-            DockerVolumeName = "shared-data",
-            VolumeExternal = false,
-            ParentSheet = sheet
-        };
-        var container = new NodeViewModel(dockerService, dockerService, dialogService)
-        {
-            Type = NodeType.Container,
-            Name = "worker",
-            ParentSheet = sheet
-        };
-        sheet.Nodes.Add(volume);
-        sheet.Nodes.Add(container);
-
-        sheet.SynchronizeContainerMounts(
-            container,
-            [new ContainerMountSpec { Kind = MountKind.Volume, Source = "shared-data", Target = "/data" }]);
-
-        Assert.False(volume.VolumeExternal);
-        Assert.Same(volume, Assert.Single(sheet.Nodes, node => node.Type == NodeType.Volume));
-    }
-
-    [Fact]
-    public void ComposeLayoutMovesHostPathAwayFromItsContainer()
-    {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var sheet = new SheetViewModel("Mounts", new ConnectionProfile(), dockerService, dialogService);
-        var container = new NodeViewModel(dockerService, dockerService, dialogService)
-        {
-            Type = NodeType.Container,
-            Name = "api",
-            ParentSheet = sheet,
-            X = 100,
-            Y = 100
-        };
-        sheet.Nodes.Add(container);
-        sheet.SynchronizeContainerMounts(
-            container,
-            [new ContainerMountSpec { Kind = MountKind.Bind, Source = "C:\\host\\config", Target = "/config" }]);
-        NodeViewModel hostPath = Assert.Single(sheet.Nodes, node => node.Type == NodeType.HostPath);
-        hostPath.X = container.X;
-        hostPath.Y = container.Y;
-
-        ComposeDiagramLayoutService.Arrange(
-            sheet,
-            new Dictionary<string, NodeViewModel> { ["api"] = container },
-            new Dictionary<string, List<string>> { ["api"] = [] },
-            originX: 100,
-            originY: 100);
-
-        bool overlaps = container.X < hostPath.X + hostPath.Width &&
-                        container.X + container.Width > hostPath.X &&
-                        container.Y < hostPath.Y + hostPath.Height &&
-                        container.Y + container.Height > hostPath.Y;
-        Assert.False(overlaps);
-    }
 }

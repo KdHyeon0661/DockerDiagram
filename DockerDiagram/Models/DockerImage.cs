@@ -17,6 +17,9 @@ namespace DockerDiagram.Models
         private string _tag = string.Empty;
         public string Tag { get => _tag; set => SetProperty(ref _tag, value); } // 이미지의 버전 태그 (예: latest, 8.0)
 
+        private string _digest = string.Empty;
+        public string Digest { get => _digest; set => SetProperty(ref _digest, value); }
+
         private long _size;
         public long Size
         {

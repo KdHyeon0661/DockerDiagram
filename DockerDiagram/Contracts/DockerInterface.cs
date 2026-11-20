@@ -28,8 +28,8 @@ namespace DockerDiagram.Contracts
     /// </summary>
     public interface IContainerService
     {
-        Task<List<DockerContainer>> GetContainersAsync();
-        Task<ContainerInspectResponse> InspectContainerAsync(string containerId);
+        Task<List<DockerContainer>> GetContainersAsync(CancellationToken cancellationToken = default);
+        Task<ContainerInspectResponse> InspectContainerAsync(string containerId, CancellationToken cancellationToken = default);
         Task StartContainerAsync(string id);
         Task StopContainerAsync(string id);
         Task PauseContainerAsync(string id);
@@ -37,11 +37,11 @@ namespace DockerDiagram.Contracts
         Task RestartContainerAsync(string id);
         Task KillContainerAsync(string id, string signal = "SIGKILL");
         Task RenameContainerAsync(string id, string newName, CancellationToken cancellationToken = default);
-        Task RemoveContainerAsync(string id);
+        Task RemoveContainerAsync(string id, CancellationToken cancellationToken = default);
         Task<string> CommitContainerAsync(string containerId, string repository, string tag, string comment, string author, bool pause, CancellationToken cancellationToken = default);
         Task ExportContainerAsync(string containerId, string tarFilePath, CancellationToken cancellationToken = default);
 
-        Task<string> CreateAndStartContainerAsync(string name, string image, string tag, List<string> ports, List<string> envs, List<string> volumes, string restartPolicy, long memoryMb, double cpuCount, string command = "", bool tty = false, string networkName = "", Dictionary<string, string>? labels = null, IProgress<ContainerCreationProgress>? progress = null);
+        Task<string> CreateAndStartContainerAsync(string name, string image, string tag, List<string> ports, List<string> envs, List<string> volumes, string restartPolicy, long memoryMb, double cpuCount, string command = "", bool tty = false, string networkName = "", Dictionary<string, string>? labels = null, IProgress<ContainerCreationProgress>? progress = null, CancellationToken cancellationToken = default);
         Task<string> CreateAndStartContainerAsync(
             string name,
             string image,
@@ -56,7 +56,25 @@ namespace DockerDiagram.Contracts
             bool tty = false,
             string networkName = "",
             Dictionary<string, string>? labels = null,
-            IProgress<ContainerCreationProgress>? progress = null);
+            IProgress<ContainerCreationProgress>? progress = null,
+            CancellationToken cancellationToken = default);
+        Task<string> CreateContainerAsync(
+            string name,
+            string image,
+            string tag,
+            List<string> ports,
+            List<string> envs,
+            IReadOnlyList<ContainerMountSpec> mounts,
+            string restartPolicy,
+            long memoryMb,
+            double cpuCount,
+            string command = "",
+            bool tty = false,
+            string networkName = "",
+            Dictionary<string, string>? labels = null,
+            IProgress<ContainerCreationProgress>? progress = null,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("이 컨테이너 서비스는 시작하지 않는 생성을 지원하지 않습니다.");
         Task<string> RecreateContainerFromInspectAsync(
             string name,
             ContainerInspectResponse source,
@@ -84,13 +102,13 @@ namespace DockerDiagram.Contracts
     /// </summary>
     public interface IVolumeService
     {
-        Task<List<DockerVolume>> GetVolumesAsync();
-        Task<VolumeResponse> InspectVolumeAsync(string name);
-        Task CreateVolumeAsync(string name, string driver);
-        Task CreateVolumeAsync(VolumeCreateOptions options);
-        Task RemoveVolumeAsync(string name, bool force = false);
-        Task<List<string>> GetContainersUsingVolumeAsync(string volumeName);
-        Task<List<VolumeUsageInfo>> GetVolumeUsageDetailsAsync(string volumeName);
+        Task<List<DockerVolume>> GetVolumesAsync(CancellationToken cancellationToken = default);
+        Task<VolumeResponse> InspectVolumeAsync(string name, CancellationToken cancellationToken = default);
+        Task CreateVolumeAsync(string name, string driver, CancellationToken cancellationToken = default);
+        Task CreateVolumeAsync(VolumeCreateOptions options, CancellationToken cancellationToken = default);
+        Task RemoveVolumeAsync(string name, bool force = false, CancellationToken cancellationToken = default);
+        Task<List<string>> GetContainersUsingVolumeAsync(string volumeName, CancellationToken cancellationToken = default);
+        Task<List<VolumeUsageInfo>> GetVolumeUsageDetailsAsync(string volumeName, CancellationToken cancellationToken = default);
         Task BackupVolumeAsync(string volumeName, string hostTarFilePath, CancellationToken cancellationToken = default);
         Task RestoreVolumeAsync(string volumeName, string hostTarFilePath, CancellationToken cancellationToken = default);
     }
@@ -100,13 +118,13 @@ namespace DockerDiagram.Contracts
     /// </summary>
     public interface INetworkService
     {
-        Task<List<DockerNetworkGroup>> GetNetworksAsync();
-        Task<NetworkResponse> InspectNetworkAsync(string networkId);
-        Task<string> CreateNetworkAsync(string name, string driver);
-        Task<string> CreateNetworkAsync(NetworkCreateOptions options);
-        Task RemoveNetworkAsync(string id);
-        Task ConnectNetworkAsync(string networkId, string containerId, ContainerNetworkOptions? options = null);
-        Task DisconnectNetworkAsync(string networkId, string containerId);
+        Task<List<DockerNetworkGroup>> GetNetworksAsync(CancellationToken cancellationToken = default);
+        Task<NetworkResponse> InspectNetworkAsync(string networkId, CancellationToken cancellationToken = default);
+        Task<string> CreateNetworkAsync(string name, string driver, CancellationToken cancellationToken = default);
+        Task<string> CreateNetworkAsync(NetworkCreateOptions options, CancellationToken cancellationToken = default);
+        Task RemoveNetworkAsync(string id, CancellationToken cancellationToken = default);
+        Task ConnectNetworkAsync(string networkId, string containerId, ContainerNetworkOptions? options = null, CancellationToken cancellationToken = default);
+        Task DisconnectNetworkAsync(string networkId, string containerId, CancellationToken cancellationToken = default);
     }
 
     /// <summary>
@@ -114,7 +132,7 @@ namespace DockerDiagram.Contracts
     /// </summary>
     public interface ISystemService
     {
-        Task<bool> PingAsync();
+        Task<bool> PingAsync(CancellationToken cancellationToken = default);
         Task MonitorDockerEventsAsync(IProgress<Message> progress, CancellationToken cancellationToken);
         Task<SystemDiskUsage> GetSystemDiskUsageAsync();
         Task<DockerPruneResult> PruneAsync(DockerPruneOptions options);

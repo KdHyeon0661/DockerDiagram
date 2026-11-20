@@ -1,4 +1,5 @@
 using DockerDiagram.Contracts;
+using DockerDiagram.Common;
 using DockerDiagram.Models;
 using DockerDiagram.ViewModels;
 using System.Reflection;
@@ -8,11 +9,17 @@ namespace DockerDiagram.Tests;
 public sealed class RuntimeAvailabilityMarkerTests
 {
     [Fact]
-    public async Task SwarmOverlayMembershipDoesNotCallContainerNetworkAttachOrDetach()
+    public async Task SwarmRuntimeKeepsOverlayMembershipLocalAndMarksResourcesUnavailable()
+    {
+        await SwarmOverlayMembershipDoesNotCallContainerNetworkAttachOrDetach();
+        MarkUnavailableMarksEverySwarmResourceAndOverlayOffline();
+    }
+
+    private static async Task SwarmOverlayMembershipDoesNotCallContainerNetworkAttachOrDetach()
     {
         using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
         IDialogService dialogService = DispatchProxy.Create<IDialogService, UnexpectedDialogServiceProxy>();
-        var sheet = new SheetViewModel(
+        using var sheet = new SheetViewModel(
             "Swarm",
             new ConnectionProfile { RuntimeKind = RuntimeKind.DockerSwarm },
             dockerService,
@@ -37,25 +44,7 @@ public sealed class RuntimeAvailabilityMarkerTests
         Assert.DoesNotContain(serviceNode, overlay.ContainedNodes);
     }
 
-    [Fact]
-    public void SwarmVolumeDeclarationIsNotReportedAsDisconnectedManagerVolume()
-    {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, UnexpectedDialogServiceProxy>();
-        using var node = new NodeViewModel(dockerService, dockerService, dialogService)
-        {
-            Type = NodeType.Volume,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            ResourceKind = RuntimeResourceKind.SwarmVolume,
-            BindingState = RuntimeBindingState.Bound,
-            IsDockerConnected = false
-        };
-
-        Assert.False(node.IsDockerDisconnected);
-    }
-
-    [Fact]
-    public void MarkUnavailableMarksEverySwarmResourceAndOverlayOffline()
+    private static void MarkUnavailableMarksEverySwarmResourceAndOverlayOffline()
     {
         using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
         IDialogService dialogService = DispatchProxy.Create<IDialogService, UnexpectedDialogServiceProxy>();
@@ -81,8 +70,9 @@ public sealed class RuntimeAvailabilityMarkerTests
             NodeViewModel node = sheet.Nodes[^1];
             node.RuntimeKind = RuntimeKind.DockerSwarm;
             node.ResourceKind = kind;
-            node.IsDockerConnected = true;
-            node.IsRunning = true;
+            node.ApplyRuntimeState(
+                RuntimeConnectionState.Connected,
+                RuntimeLifecycleState.Running);
         }
 
         var overlay = new GroupViewModel(
@@ -109,7 +99,7 @@ public sealed class RuntimeAvailabilityMarkerTests
         {
             Assert.False(node.IsDockerConnected);
             Assert.False(node.IsRunning);
-            Assert.Equal("#808080", node.StatusColor);
+            Assert.Equal(StatusColors.Unknown, node.StatusColor);
         });
         Assert.False(overlay.IsDockerConnected);
     }

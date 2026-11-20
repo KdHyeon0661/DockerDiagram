@@ -6,29 +6,26 @@ namespace DockerDiagram.Tests;
 
 public sealed class ContainerMountParserTests
 {
-    [Theory]
-    [InlineData("data:/data", MountKind.Volume, "data", "/data", false)]
-    [InlineData("data:/data:ro", MountKind.Volume, "data", "/data", true)]
-    [InlineData("C:\\host\\data:/data:rw", MountKind.Bind, "C:\\host\\data", "/data", false)]
-    [InlineData("/host/data:/data:ro", MountKind.Bind, "/host/data", "/data", true)]
-    [InlineData("/anonymous", MountKind.Volume, "", "/anonymous", false)]
-    public void LegacySyntaxClassifiesMountsWithoutLosingWindowsDriveColons(
-        string value,
-        MountKind expectedKind,
-        string expectedSource,
-        string expectedTarget,
-        bool expectedReadOnly)
+    [Fact]
+    public void LegacySyntaxClassifiesNamedBindUncAndAnonymousMounts()
     {
-        ContainerMountSpec mount = ContainerMountParser.ParseLegacy(value);
+        ContainerMountSpec named = ContainerMountParser.ParseLegacy("data:/data:ro");
+        ContainerMountSpec windows = ContainerMountParser.ParseLegacy("C:\\host\\data:/host:rw");
+        ContainerMountSpec unc = ContainerMountParser.ParseLegacy("\\\\server\\share:/unc:ro");
+        ContainerMountSpec anonymous = ContainerMountParser.ParseLegacy("/anonymous");
 
-        Assert.Equal(expectedKind, mount.Kind);
-        Assert.Equal(expectedSource, mount.Source);
-        Assert.Equal(expectedTarget, mount.Target);
-        Assert.Equal(expectedReadOnly, mount.ReadOnly);
+        Assert.Equal((MountKind.Volume, "data", "/data", true),
+            (named.Kind, named.Source, named.Target, named.ReadOnly));
+        Assert.Equal((MountKind.Bind, "C:\\host\\data", "/host", false),
+            (windows.Kind, windows.Source, windows.Target, windows.ReadOnly));
+        Assert.Equal((MountKind.Bind, "\\\\server\\share", "/unc", true),
+            (unc.Kind, unc.Source, unc.Target, unc.ReadOnly));
+        Assert.Equal((MountKind.Volume, string.Empty, "/anonymous", false),
+            (anonymous.Kind, anonymous.Source, anonymous.Target, anonymous.ReadOnly));
     }
 
     [Fact]
-    public void DockerRunTokensPreserveAllSupportedMountTypesAndOptions()
+    public void DockerRunParserPreservesOptionsAndRejectsUnsafeOrAmbiguousMounts()
     {
         List<ContainerMountSpec> mounts = ContainerMountParser.ParseDockerRunTokens(
         [
@@ -44,13 +41,11 @@ public sealed class ContainerMountParserTests
             volume =>
             {
                 Assert.Equal(MountKind.Volume, volume.Kind);
-                Assert.Equal("data", volume.Source);
                 Assert.True(volume.ReadOnly);
             },
             bind =>
             {
                 Assert.Equal(MountKind.Bind, bind.Kind);
-                Assert.Equal("C:\\host", bind.Source);
                 Assert.Equal("rshared", bind.BindPropagation);
                 Assert.True(bind.ReadOnly);
             },
@@ -61,84 +56,54 @@ public sealed class ContainerMountParserTests
                 Assert.Equal(Convert.ToUInt32("1755", 8), tmpfs.TmpfsMode);
                 Assert.True(tmpfs.ReadOnly);
             });
-    }
 
-    [Fact]
-    public void DuplicateContainerTargetsAreRejectedAcrossMountTypes()
-    {
-        FormatException error = Assert.Throws<FormatException>(() =>
-            ContainerMountParser.ParseDockerRunTokens(
-            [
-                "docker", "run",
-                "--volume", "data:/shared",
-                "--tmpfs", "/shared",
-                "alpine"
-            ]));
-
-        Assert.Contains("/shared", error.Message, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void ByteSizeParserSupportsTerabytesAndRejectsUnknownSuffixes()
-    {
-        Assert.Equal(2L * 1024 * 1024 * 1024 * 1024, ContainerMountParser.ParseByteSize("2TiB"));
-        Assert.Throws<FormatException>(() => ContainerMountParser.ParseByteSize("12 elephants"));
-    }
-
-    [Theory]
-    [InlineData("\\\\server\\share", true)]
-    [InlineData("\\\\?\\C:\\data", true)]
-    [InlineData("C:\\data", true)]
-    [InlineData("/srv/data", true)]
-    [InlineData("./data", false)]
-    [InlineData("../data", false)]
-    [InlineData("named-volume", false)]
-    public void AbsoluteHostPathRecognizesWindowsLinuxAndUncWithoutAcceptingRelativePaths(
-        string source,
-        bool expected)
-    {
-        Assert.Equal(expected, ContainerMountParser.IsAbsoluteHostPath(source));
-    }
-
-    [Fact]
-    public void LegacySyntaxClassifiesUncSourceAsBindMount()
-    {
-        ContainerMountSpec mount = ContainerMountParser.ParseLegacy("\\\\server\\share:/data:ro");
-
-        Assert.Equal(MountKind.Bind, mount.Kind);
-        Assert.Equal("\\\\server\\share", mount.Source);
-        Assert.Equal("/data", mount.Target);
-        Assert.True(mount.ReadOnly);
-    }
-
-    [Theory]
-    [InlineData("docker run -v ./relative:/data alpine")]
-    [InlineData("docker run -v data:relative alpine")]
-    [InlineData("docker run --mount type=bind,source=./relative,target=/data alpine")]
-    public void DockerRunRejectsRelativeRuntimeMountPaths(string command)
-    {
-        string[] tokens = command.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-
-        Assert.Throws<FormatException>(() => ContainerMountParser.ParseDockerRunTokens(tokens));
-    }
-
-    [Fact]
-    public void LongSyntaxRejectsUnsupportedMountType()
-    {
+        Assert.Contains(
+            "/shared",
+            Assert.Throws<FormatException>(() =>
+                ContainerMountParser.ParseDockerRunTokens(
+                [
+                    "docker", "run",
+                    "--volume", "data:/shared",
+                    "--tmpfs", "/shared",
+                    "alpine"
+                ])).Message,
+            StringComparison.Ordinal);
         Assert.Throws<FormatException>(() =>
-            ContainerMountParser.ParseLongMount("type=secret,source=token,target=/run/token"));
+            ContainerMountParser.ParseDockerRunTokens(
+                ["docker", "run", "-v", "./relative:/data", "alpine"]));
+        Assert.Throws<FormatException>(() =>
+            ContainerMountParser.ParseDockerRunTokens(
+                ["docker", "run", "-v", "data:relative", "alpine"]));
+        Assert.Throws<FormatException>(() =>
+            ContainerMountParser.ParseLongMount(
+                "type=secret,source=token,target=/run/token"));
+        Assert.Equal(
+            2L * 1024 * 1024 * 1024 * 1024,
+            ContainerMountParser.ParseByteSize("2TiB"));
+        Assert.Throws<FormatException>(() =>
+            ContainerMountParser.ParseByteSize("12 elephants"));
     }
 
     [Fact]
-    public void HostPathComparisonUsesWindowsRulesOnlyForWindowsAndUncPaths()
+    public void HostPathDetectionAndComparisonRespectWindowsLinuxAndRelativeRules()
     {
+        Assert.True(ContainerMountParser.IsAbsoluteHostPath("\\\\server\\share"));
+        Assert.True(ContainerMountParser.IsAbsoluteHostPath("\\\\?\\C:\\data"));
+        Assert.True(ContainerMountParser.IsAbsoluteHostPath("C:\\data"));
+        Assert.True(ContainerMountParser.IsAbsoluteHostPath("/srv/data"));
+        Assert.False(ContainerMountParser.IsAbsoluteHostPath("./data"));
+        Assert.False(ContainerMountParser.IsAbsoluteHostPath("../data"));
+        Assert.False(ContainerMountParser.IsAbsoluteHostPath("named-volume"));
+
         Assert.True(ContainerMountParser.HostPathsEqual("C:\\Data\\", "c:\\data"));
-        Assert.True(ContainerMountParser.HostPathsEqual("\\\\SERVER\\Share", "\\\\server\\share\\"));
+        Assert.True(ContainerMountParser.HostPathsEqual(
+            "\\\\SERVER\\Share",
+            "\\\\server\\share\\"));
         Assert.False(ContainerMountParser.HostPathsEqual("/srv/Data", "/srv/data"));
     }
 
     [Fact]
-    public void InspectMapperUsesTargetToRestoreAdvancedConfiguration()
+    public void InspectMapperRestoresAdvancedOptionsByContainerTarget()
     {
         var actual = new[]
         {

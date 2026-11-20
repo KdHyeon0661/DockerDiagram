@@ -10,8 +10,9 @@ using DockerDiagram.ViewModels;
 namespace DockerDiagram.ApplicationServices
 {
     /// <summary>
-    /// Docker 이벤트 스트림과 보조 주기 동기화의 수명 주기를 관리합니다.
-    /// 실행 중 들어온 갱신 요청은 한 번으로 합쳐 후속 실행하므로 이벤트 유실이 없습니다.
+    /// Docker 리소스 목록의 읽기 전용 갱신을 직렬화합니다.
+    /// 시트 동기화 참여 여부는 Docker 변경 계획에만 적용하며,
+    /// 연결된 Docker의 런타임 인벤토리는 이벤트와 보조 주기로 계속 갱신합니다.
     /// </summary>
     public sealed class DockerSyncCoordinator : IDisposable
     {
@@ -26,17 +27,19 @@ namespace DockerDiagram.ApplicationServices
         private CancellationTokenSource? _eventsCts;
         private IDockerService? _eventsService;
         private Task? _eventsTask;
+        private bool _runtimeSyncEnabled;
         private bool _disposed;
 
         public DockerSyncCoordinator(
             Func<IDockerService> getActiveService,
             ResourceExplorerViewModel explorer,
             SheetManagerViewModel sheetManager,
-            IDialogService dialogService)
+            IDialogService dialogService,
+            bool startImmediately = true)
         {
-            _getActiveService = getActiveService;
-            _explorer = explorer;
-            _sheetManager = sheetManager;
+            _getActiveService = getActiveService ?? throw new ArgumentNullException(nameof(getActiveService));
+            _explorer = explorer ?? throw new ArgumentNullException(nameof(explorer));
+            _sheetManager = sheetManager ?? throw new ArgumentNullException(nameof(sheetManager));
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
             _swarmRecovery = new SwarmRuntimeRecoveryService(explorer);
             _syncPump = new CoalescingAsyncRequestPump(SyncOnceAsync);
@@ -46,7 +49,6 @@ namespace DockerDiagram.ApplicationServices
                 Interval = RuntimeSyncTiming.FullSyncInterval
             };
             _autoSyncTimer.Tick += AutoSyncTimer_Tick;
-            _autoSyncTimer.Start();
 
             _eventSyncTimer = new DispatcherTimer
             {
@@ -55,50 +57,106 @@ namespace DockerDiagram.ApplicationServices
             _eventSyncTimer.Tick += EventSyncTimer_Tick;
 
             _sheetManager.PropertyChanged += SheetManager_PropertyChanged;
-            _ = _syncPump.RequestAsync();
-            RestartEventMonitor();
+            _runtimeSyncEnabled = startImmediately;
+            if (startImmediately)
+            {
+                _autoSyncTimer.Start();
+                _ = _syncPump.RequestAsync();
+                RestartEventMonitor();
+            }
         }
 
-        public async Task OnDockerStartedAsync()
-        {
-            AppLog.Info("Docker started signal received; refreshing runtime resources.");
-            await _syncPump.RequestAsync();
-            await _sheetManager.RestoreLiveStateAsync();
-            await _syncPump.RequestAsync();
-            RestartEventMonitor();
-        }
+        public Task OnDockerStartedAsync() =>
+            SetRuntimeAvailabilityAsync(available: true, refreshRuntimeResources: true);
 
-        public Task RequestSyncAsync() => _syncPump.RequestAsync();
-
-        private async Task SyncOnceAsync()
+        public async Task SetRuntimeAvailabilityAsync(
+            bool available,
+            bool refreshRuntimeResources = false)
         {
             if (_disposed) return;
 
+            _runtimeSyncEnabled = available;
+            if (!available)
+            {
+                _autoSyncTimer.Stop();
+                _eventSyncTimer.Stop();
+                StopEventMonitor();
+                _explorer.LastSyncTime = "Docker 오프라인 · 마지막 화면 유지";
+                return;
+            }
+
+            _explorer.LastSyncTime = "Docker 리소스 불러오는 중…";
+            _autoSyncTimer.Start();
+
+            // 온라인 전환 시 refreshRuntimeResources 값과 관계없이 최초 인벤토리는 반드시 읽습니다.
+            // 이 작업은 Docker를 변경하지 않는 조회이며 시트의 동기화 참여 여부와도 무관합니다.
+            await _syncPump.RequestAsync();
+            if (_disposed || !_runtimeSyncEnabled) return;
+            RestartEventMonitor();
+        }
+
+        /// <summary>
+        /// 메뉴, 런타임 작업 완료 등 사용자가 촉발한 명시적 목록 갱신입니다.
+        /// 목록 조회는 읽기 전용이므로 시트 동기화 참여 여부와 무관합니다.
+        /// </summary>
+        public Task RequestSyncAsync() =>
+            _runtimeSyncEnabled && _sheetManager.ActiveSheet?.IsSyncEnabled == true
+                ? _syncPump.RequestAsync()
+                : Task.CompletedTask;
+
+        /// <summary>
+        /// 시트 전환 시 이전 연결의 목록을 지우고 현재 연결의 목록을 한 번 조회합니다.
+        /// </summary>
+        public void RefreshForActiveSheet()
+        {
+            if (_disposed) return;
+            _explorer.ResetRuntimeViewWithoutQuery();
+            if (!_runtimeSyncEnabled || _sheetManager.ActiveSheet?.IsSyncEnabled != true)
+            {
+                StopEventMonitor();
+                return;
+            }
+
+            RestartEventMonitor();
+            _ = _syncPump.RequestAsync();
+        }
+
+        private async Task SyncOnceAsync()
+        {
+            if (_disposed || !_runtimeSyncEnabled) return;
+
             SheetViewModel? sheet = _sheetManager.ActiveSheet;
+            if (sheet?.IsSyncEnabled != true)
+                return;
+
             IDockerService service = _getActiveService();
             SwarmRuntimeRecoveryService.SwarmSyncCheckpoint? checkpoint = _swarmRecovery.Capture(sheet);
 
             try
             {
                 await _explorer.SyncCoreWithDockerEngineAsync(sheet, service);
-                await _swarmRecovery.ReconcileAsync(
-                    checkpoint,
-                    _sheetManager.ActiveSheet);
+                if (_disposed || !_runtimeSyncEnabled) return;
+                if (checkpoint != null)
+                {
+                    await _swarmRecovery.ReconcileAsync(
+                        checkpoint,
+                        _sheetManager.ActiveSheet);
+                }
             }
             catch (Exception ex)
             {
-                // 타이머/이벤트 기반 fire-and-forget 호출에서 예외가 UI dispatcher까지 전파되지 않게 합니다.
                 AppLog.WarningThrottled(
                     "docker-sync-refresh",
-                    "Docker 리소스 동기화 실패",
+                    "Docker 리소스 목록 갱신 실패",
                     ex.GetBaseException());
                 if (ReferenceEquals(sheet, _sheetManager.ActiveSheet))
-                    _explorer.LastSyncTime = "Sync failed; retry scheduled";
+                    _explorer.LastSyncTime = "갱신 실패 · 자동 재시도 예정";
             }
         }
 
         private async void AutoSyncTimer_Tick(object? sender, EventArgs e)
         {
+            if (_disposed || !_runtimeSyncEnabled) return;
             await _syncPump.RequestAsync();
             RestartEventMonitor();
         }
@@ -106,21 +164,19 @@ namespace DockerDiagram.ApplicationServices
         private async void EventSyncTimer_Tick(object? sender, EventArgs e)
         {
             _eventSyncTimer.Stop();
+            if (_disposed || !_runtimeSyncEnabled) return;
             await _syncPump.RequestAsync();
         }
 
         private void SheetManager_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
             if (e.PropertyName != nameof(SheetManagerViewModel.ActiveSheet)) return;
-
-            _eventSyncTimer.Stop();
-            RestartEventMonitor();
-            _ = _syncPump.RequestAsync();
+            RefreshForActiveSheet();
         }
 
         private void RestartEventMonitor()
         {
-            if (_disposed) return;
+            if (_disposed || !_runtimeSyncEnabled || _sheetManager.ActiveSheet?.IsSyncEnabled != true) return;
 
             IDockerService service = _getActiveService();
             if (ReferenceEquals(service, _eventsService) &&
@@ -170,7 +226,8 @@ namespace DockerDiagram.ApplicationServices
                     {
                         await _dialogService.InvokeOnUiThreadAsync(() =>
                         {
-                            if (!_disposed) _explorer.LastSyncTime = "Docker events reconnecting; snapshot preserved";
+                            if (!_disposed && _runtimeSyncEnabled)
+                                _explorer.LastSyncTime = "Docker 이벤트 재연결 중 · 목록 유지";
                         });
                     }
                     catch (Exception) when (cancellationToken.IsCancellationRequested)
@@ -195,18 +252,18 @@ namespace DockerDiagram.ApplicationServices
 
         private void OnDockerEventReceived(Message message, CancellationToken cancellationToken)
         {
-            if (cancellationToken.IsCancellationRequested || _disposed) return;
+            if (cancellationToken.IsCancellationRequested || _disposed || !_runtimeSyncEnabled) return;
             if (!IsDiagramRelevantDockerEvent(message)) return;
 
             _dialogService.BeginInvokeOnUiThread(() =>
             {
-                if (_disposed || cancellationToken.IsCancellationRequested) return;
+                if (_disposed || !_runtimeSyncEnabled || cancellationToken.IsCancellationRequested) return;
 
                 string action = string.IsNullOrWhiteSpace(message.Action) ? "changed" : message.Action;
                 string type = string.IsNullOrWhiteSpace(message.Type) ? "docker" : message.Type;
-                _explorer.LastSyncTime = $"Docker event: {type}/{action}";
+                _explorer.LastSyncTime = $"Docker 변경 감지: {type}/{action}";
 
-                // 마지막 관련 이벤트 이후 600ms가 지나면 한 번만 동기화합니다.
+                // 마지막 관련 이벤트 이후 짧은 지연을 두고 한 번만 목록을 다시 읽습니다.
                 _eventSyncTimer.Stop();
                 _eventSyncTimer.Start();
             });
@@ -271,6 +328,7 @@ namespace DockerDiagram.ApplicationServices
         {
             if (_disposed) return;
             _disposed = true;
+            _runtimeSyncEnabled = false;
 
             _sheetManager.PropertyChanged -= SheetManager_PropertyChanged;
             _autoSyncTimer.Stop();

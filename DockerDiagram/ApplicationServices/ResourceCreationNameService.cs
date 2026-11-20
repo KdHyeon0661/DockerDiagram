@@ -24,7 +24,8 @@ namespace DockerDiagram.ApplicationServices
         public async Task<string?> ResolveContainerNameAsync(
             SheetViewModel sheet,
             IContainerService containerService,
-            string requestedName)
+            string requestedName,
+            bool queryRuntime = true)
         {
             var usedNames = sheet.Nodes
                 .Where(node => node.Type == NodeType.Container)
@@ -34,11 +35,14 @@ namespace DockerDiagram.ApplicationServices
 
             try
             {
-                var containers = await containerService.GetContainersAsync();
-                foreach (var container in containers)
+                if (queryRuntime)
                 {
-                    if (!string.IsNullOrWhiteSpace(container.Name))
-                        usedNames.Add(container.Name.TrimStart('/'));
+                    var containers = await containerService.GetContainersAsync();
+                    foreach (var container in containers)
+                    {
+                        if (!string.IsNullOrWhiteSpace(container.Name))
+                            usedNames.Add(container.Name.TrimStart('/'));
+                    }
                 }
             }
             catch (Exception ex)
@@ -54,7 +58,8 @@ namespace DockerDiagram.ApplicationServices
             IVolumeService volumeService,
             string requestedDisplayName,
             string requestedDockerName,
-            bool external)
+            bool external,
+            bool queryRuntime = true)
         {
             var usedDisplayNames = sheet.Nodes
                 .Where(node => node.Type == NodeType.Volume)
@@ -79,11 +84,14 @@ namespace DockerDiagram.ApplicationServices
 
             try
             {
-                var volumes = await volumeService.GetVolumesAsync();
-                foreach (var volume in volumes)
+                if (queryRuntime)
                 {
-                    if (!string.IsNullOrWhiteSpace(volume.Name))
-                        usedDockerNames.Add(volume.Name);
+                    var volumes = await volumeService.GetVolumesAsync();
+                    foreach (var volume in volumes)
+                    {
+                        if (!string.IsNullOrWhiteSpace(volume.Name))
+                            usedDockerNames.Add(volume.Name);
+                    }
                 }
             }
             catch (Exception ex)
@@ -128,7 +136,8 @@ namespace DockerDiagram.ApplicationServices
             SheetViewModel sheet,
             INetworkService networkService,
             string requestedName,
-            bool external)
+            bool external,
+            bool queryRuntime = true)
         {
             var usedNames = sheet.Groups
                 .Where(group => group.Type == GroupType.Network)
@@ -136,7 +145,7 @@ namespace DockerDiagram.ApplicationServices
                 .Where(name => !string.IsNullOrWhiteSpace(name))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            if (!external)
+            if (!external && queryRuntime)
             {
                 try
                 {

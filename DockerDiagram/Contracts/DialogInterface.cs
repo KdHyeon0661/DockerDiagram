@@ -1,7 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Models;
 
 namespace DockerDiagram.Contracts
@@ -33,6 +35,24 @@ namespace DockerDiagram.Contracts
             DockerPruneResult result,
             string operationName,
             IReadOnlyList<string>? failures = null);
+        void ShowResidualCleanupDialog(
+            ResidualCleanupOperation operation,
+            ConnectionProfile connectionProfile,
+            IDockerService dockerService,
+            IResidualResourceCleanupService cleanupService)
+        {
+        }
+        Task<StackTemplateApplication> RunStackTemplateDeploymentAsync(
+            string templateName,
+            string projectName,
+            Func<
+                CancellationToken,
+                IProgress<StackTemplateDeploymentProgress>,
+                IProgress<StackTemplateDeploymentLogEntry>,
+                IProgress<StackTemplateCleanupItemResult>,
+                Task<StackTemplateApplication>> operation,
+            Action onCanceledByUser,
+            CancellationToken lifetimeToken);
         bool TryShowVolumeOptionsDialog(VolumeCreateOptions initialOptions, out VolumeCreateOptions options);
         void ShowContainerDetail(object dataContext);
         bool TryShowContainerRenameDialog(object ownerContext, string currentName, out string newName);

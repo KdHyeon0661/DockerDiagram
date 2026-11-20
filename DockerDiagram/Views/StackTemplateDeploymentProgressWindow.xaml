@@ -1,0 +1,192 @@
+<Window x:Class="DockerDiagram.Views.StackTemplateDeploymentProgressWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource DialogWindowStyle}"
+        Title="스택 템플릿 로그"
+        Width="980"
+        Height="690"
+        MinWidth="820"
+        MinHeight="580"
+        WindowStartupLocation="CenterOwner"
+        ShowActivated="False"
+        Background="{StaticResource DialogWindowBackgroundBrush}"
+        FontFamily="Segoe UI">
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="Themes/DialogControlDefaults.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock x:Name="TitleText" Text="스택 템플릿 로그" Style="{StaticResource DialogTitleStyle}"/>
+                <TextBlock x:Name="ProjectText" Style="{StaticResource DialogHintStyle}"
+                           Margin="0,5,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+            <Border Grid.Column="1" Style="{StaticResource DialogInfoPanelStyle}"
+                    Padding="12,7" Margin="14,0,0,0" VerticalAlignment="Top">
+                <TextBlock x:Name="OverallStateText" Text="준비 중"
+                           Foreground="{StaticResource DialogInfoTextBrush}" FontWeight="SemiBold"/>
+            </Border>
+        </Grid>
+
+        <Border Grid.Row="1" BorderBrush="{StaticResource DialogBorderBrush}" BorderThickness="1"
+                Background="{StaticResource DialogSubtleSurfaceBrush}" CornerRadius="8"
+                Padding="14" Margin="0,16,0,14">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock x:Name="StatusText" Text="배포 작업을 준비하고 있습니다."
+                                   Foreground="{StaticResource DialogTextBrush}" FontWeight="SemiBold"
+                                   TextWrapping="Wrap"/>
+                        <TextBlock x:Name="ResourceText" Style="{StaticResource DialogHintStyle}"
+                                   Margin="0,4,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <TextBlock x:Name="PercentText" Grid.Column="1" Text="0%"
+                               Foreground="{StaticResource DialogPrimaryBrush}" FontWeight="Bold"
+                               FontSize="16" Margin="16,0,0,0" VerticalAlignment="Center"/>
+                </Grid>
+                <ProgressBar x:Name="DeploymentProgressBar" Grid.Row="1" Height="10" Margin="0,12,0,0"
+                             Minimum="0" Maximum="100" Value="0"
+                             Foreground="{StaticResource DialogPrimaryBrush}"/>
+                <TextBlock x:Name="DetailText" Grid.Row="2" Style="{StaticResource DialogHintStyle}"
+                           Margin="0,8,0,0" TextWrapping="Wrap" MaxHeight="42"/>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="300"/>
+                <ColumnDefinition Width="14"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <Border BorderBrush="{StaticResource DialogBorderBrush}" BorderThickness="1"
+                    Background="{StaticResource DialogSurfaceBrush}" CornerRadius="8" Padding="10">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="배포 단계" Foreground="{StaticResource DialogTextBrush}"
+                               FontWeight="Bold" Margin="4,2,4,8"/>
+                    <ListView Grid.Row="1" ItemsSource="{Binding StageRows}"
+                              BorderThickness="0" Background="Transparent"
+                              HorizontalContentAlignment="Stretch">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="3,5">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="26"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="{Binding StateGlyph}" FontSize="15" FontWeight="Bold"
+                                               Foreground="{StaticResource DialogPrimaryBrush}"
+                                               VerticalAlignment="Top" HorizontalAlignment="Center"/>
+                                    <StackPanel Grid.Column="1">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold"
+                                                       Foreground="{StaticResource DialogTextBrush}"/>
+                                            <TextBlock Grid.Column="1" Text="{Binding StateText}"
+                                                       Style="{StaticResource DialogHintStyle}" Margin="8,0,0,0"/>
+                                        </Grid>
+                                        <TextBlock Text="{Binding LastMessage}" Style="{StaticResource DialogHintStyle}"
+                                                   Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </Grid>
+            </Border>
+
+            <TabControl x:Name="DetailTabs" Grid.Column="2">
+                <TabItem Header="상세 로그">
+                    <Border BorderBrush="{StaticResource DialogBorderBrush}" BorderThickness="1,0,1,1"
+                            Background="{StaticResource DialogSubtleSurfaceBrush}" Padding="1">
+                        <TextBox x:Name="DeploymentLogBox" IsReadOnly="True" AcceptsReturn="True"
+                                 TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto"
+                                 HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"
+                                 Padding="10" BorderThickness="0" Background="Transparent"
+                                 Foreground="{StaticResource DialogTextBrush}"/>
+                    </Border>
+                </TabItem>
+                <TabItem x:Name="RollbackTab" Header="롤백 결과">
+                    <Grid Margin="0,8,0,0">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <Border Style="{StaticResource DialogInfoPanelStyle}" Padding="10" Margin="0,0,0,8">
+                            <TextBlock x:Name="CleanupSummaryText"
+                                       Text="롤백이 실행되면 리소스별 정리 결과가 여기에 표시됩니다."
+                                       Foreground="{StaticResource DialogInfoTextBrush}"
+                                       FontWeight="SemiBold" TextWrapping="Wrap"/>
+                        </Border>
+                        <DataGrid x:Name="CleanupGrid" Grid.Row="1" ItemsSource="{Binding CleanupRows}"
+                                  AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
+                                  CanUserReorderColumns="False" IsReadOnly="True" SelectionMode="Single"
+                                  HeadersVisibility="Column" GridLinesVisibility="Horizontal">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="순서" Binding="{Binding CleanupOrder}" Width="54"/>
+                                <DataGridTextColumn Header="종류" Binding="{Binding ResourceKindText}" Width="82"/>
+                                <DataGridTextColumn Header="리소스" Binding="{Binding Identifier}" Width="150"/>
+                                <DataGridTextColumn Header="결과" Binding="{Binding OutcomeText}" Width="132"/>
+                                <DataGridTemplateColumn Header="상세" Width="*">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Message}" TextWrapping="Wrap" Margin="4,3"/>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </Grid>
+                </TabItem>
+            </TabControl>
+        </Grid>
+
+        <Grid Grid.Row="3" Margin="0,15,0,0">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Button Content="로그 복사" Click="CopyLogButton_Click"
+                        Style="{StaticResource DialogSecondaryButtonStyle}" MinWidth="90"/>
+                <TextBlock x:Name="CancelStatusText" Style="{StaticResource DialogHintStyle}"
+                           Margin="12,0,0,0" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="CancelButton" Content="배포 취소" Click="CancelButton_Click"
+                        Width="96" Style="{StaticResource DialogDangerButtonStyle}"/>
+                <Button x:Name="CloseButton" Content="닫기" Click="CloseButton_Click"
+                        Width="88" Margin="8,0,0,0" Visibility="Collapsed"
+                        Style="{StaticResource DialogSecondaryButtonStyle}"/>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

@@ -9,55 +9,61 @@ namespace DockerDiagram.Tests;
 public sealed class NodeLifetimeTests
 {
     [Fact]
-    public void RemovingSelectedContainerDetachesAndStopsMonitoring()
+    public void NodeAndSheetRemovalDetachSelectionsAndStopMonitoring()
     {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+        using IDockerService dockerService =
+            DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
+        IDialogService dialogService =
+            DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
         using var factory = new DockerServiceFactory(_ => dockerService);
         using var main = new MainViewModel(dockerService, dialogService, factory);
-        SheetViewModel sheet = main.ActiveSheet!;
-        var node = new NodeViewModel(dockerService, dockerService, dialogService)
-        {
-            Type = NodeType.Container,
-            ContainerId = "container-1",
-            Name = "web"
-        };
 
-        sheet.Nodes.Add(node);
-        node.IsSelected = true;
+        SheetViewModel firstSheet = main.ActiveSheet!;
+        var directlyRemoved = CreateContainer(
+            dockerService,
+            dialogService,
+            "container-1",
+            "web");
+        firstSheet.Nodes.Add(directlyRemoved);
+        directlyRemoved.IsSelected = true;
+        directlyRemoved.IsPrimarySelection = true;
+        Assert.True(directlyRemoved.IsMonitoring);
 
-        Assert.True(node.IsMonitoring);
+        firstSheet.Nodes.Remove(directlyRemoved);
 
-        sheet.Nodes.Remove(node);
+        Assert.Null(directlyRemoved.ParentSheet);
+        Assert.False(directlyRemoved.IsSelected);
+        Assert.False(directlyRemoved.IsMonitoring);
 
-        Assert.Null(node.ParentSheet);
-        Assert.False(node.IsSelected);
-        Assert.False(node.IsMonitoring);
-    }
-
-    [Fact]
-    public void DeletingSheetDetachesItsNodesAndStopsMonitoring()
-    {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var factory = new DockerServiceFactory(_ => dockerService);
-        using var main = new MainViewModel(dockerService, dialogService, factory);
         main.SheetManager.AddSheet();
-        SheetViewModel sheet = main.ActiveSheet!;
-        var node = new NodeViewModel(dockerService, dockerService, dialogService)
+        SheetViewModel deletedSheet = main.ActiveSheet!;
+        var removedWithSheet = CreateContainer(
+            dockerService,
+            dialogService,
+            "container-2",
+            "worker");
+        deletedSheet.Nodes.Add(removedWithSheet);
+        removedWithSheet.IsSelected = true;
+        removedWithSheet.IsPrimarySelection = true;
+        Assert.True(removedWithSheet.IsMonitoring);
+
+        main.SheetManager.DeleteSheet(deletedSheet);
+
+        Assert.DoesNotContain(deletedSheet, main.AllSheets);
+        Assert.Null(removedWithSheet.ParentSheet);
+        Assert.False(removedWithSheet.IsSelected);
+        Assert.False(removedWithSheet.IsMonitoring);
+    }
+
+    private static NodeViewModel CreateContainer(
+        IDockerService dockerService,
+        IDialogService dialogService,
+        string id,
+        string name) =>
+        new(dockerService, dockerService, dialogService)
         {
             Type = NodeType.Container,
-            ContainerId = "container-2",
-            Name = "worker"
+            ContainerId = id,
+            Name = name
         };
-        sheet.Nodes.Add(node);
-        node.IsSelected = true;
-
-        main.SheetManager.DeleteSheet(sheet);
-
-        Assert.DoesNotContain(sheet, main.AllSheets);
-        Assert.Null(node.ParentSheet);
-        Assert.False(node.IsSelected);
-        Assert.False(node.IsMonitoring);
-    }
 }

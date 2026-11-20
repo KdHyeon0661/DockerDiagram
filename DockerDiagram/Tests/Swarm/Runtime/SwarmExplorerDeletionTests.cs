@@ -20,7 +20,7 @@ public sealed class SwarmExplorerDeletionTests
         IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
         using var factory = new DockerServiceFactory(_ =>
             DispatchProxy.Create<IDockerService, SwarmDeletionDockerServiceProxy>());
-        using var main = new MainViewModel(dockerService, dialogService, factory);
+        using var main = new MainViewModel(dockerService, dialogService, factory, startRuntimeSync: false);
         main.ActiveSheet!.RuntimeKind = RuntimeKind.DockerSwarm;
         main.ActiveSheet.Profile.RuntimeKind = RuntimeKind.DockerSwarm;
 

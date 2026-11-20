@@ -1,4 +1,5 @@
 using DockerDiagram.Infrastructure;
+using DockerDiagram.Common;
 using DockerDiagram.Models;
 using Newtonsoft.Json.Linq;
 
@@ -7,11 +8,17 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiSwarmResourceQueryTests
 {
 
-    private static readonly string[] DataResourcesMapIdentityVersionLabelsAndSortByNameExpectedValues = new[] { "alpha", "zeta" };
-    private static readonly string[] NodesMapManagerFirstAndPreserveRuntimeFactsExpectedValues = new[] { "manager-1", "worker-1" };
+    private static readonly string[] ExpectedDataResourceNames = new[] { "alpha", "zeta" };
+    private static readonly string[] ExpectedNodeOrder = new[] { "manager-1", "worker-1" };
 
     [Fact]
-    public async Task ServicesMapModeReplicasPortsAndStackIdentity()
+    public async Task ServicesAndNodesMapSwarmRuntimeIdentityAndState()
+    {
+        await ServicesMapModeReplicasPortsAndStackIdentity();
+        await NodesMapManagerFirstAndPreserveRuntimeFacts();
+    }
+
+    private static async Task ServicesMapModeReplicasPortsAndStackIdentity()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("""
@@ -58,8 +65,7 @@ public sealed class DockerApiSwarmResourceQueryTests
         Assert.Equal(("GET", "/services"), RequestIdentity(Assert.Single(server.Requests)));
     }
 
-    [Fact]
-    public async Task NodesMapManagerFirstAndPreserveRuntimeFacts()
+    private static async Task NodesMapManagerFirstAndPreserveRuntimeFacts()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("""
@@ -83,11 +89,11 @@ public sealed class DockerApiSwarmResourceQueryTests
 
         List<DockerSwarmNode> nodes = await service.GetSwarmNodesAsync();
 
-        Assert.Equal(NodesMapManagerFirstAndPreserveRuntimeFactsExpectedValues, nodes.Select(node => node.Id));
+        Assert.Equal(ExpectedNodeOrder, nodes.Select(node => node.Id));
         Assert.Equal("leader", nodes[0].ManagerStatus);
-        Assert.Equal("#28a745", nodes[0].StateColor);
+        Assert.Equal(StatusColors.Running, nodes[0].StateColor);
         Assert.Equal("drain", nodes[1].Availability);
-        Assert.Equal("#dc3545", nodes[1].StateColor);
+        Assert.Equal(StatusColors.Failed, nodes[1].StateColor);
         Assert.Equal(("GET", "/nodes"), RequestIdentity(Assert.Single(server.Requests)));
     }
 
@@ -111,13 +117,16 @@ public sealed class DockerApiSwarmResourceQueryTests
         Assert.Contains("/services/service%2Fname", server.Requests[1].Target, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Theory]
-    [InlineData(SwarmDataResourceKind.Secret, "/secrets")]
-    [InlineData(SwarmDataResourceKind.Config, "/configs")]
-    public async Task DataResourcesMapIdentityVersionLabelsAndSortByName(
-        SwarmDataResourceKind kind,
-        string expectedTarget)
+    [Fact]
+    public async Task DataResourcesMapIdentityVersionLabelsAndSortByName()
     {
+        var cases = new[]
+        {
+            (SwarmDataResourceKind.Secret, "/secrets"),
+            (SwarmDataResourceKind.Config, "/configs")
+        };
+        foreach ((SwarmDataResourceKind kind, string expectedTarget) in cases)
+        {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("""
                 [
@@ -140,12 +149,13 @@ public sealed class DockerApiSwarmResourceQueryTests
         IReadOnlyList<SwarmDataResourceSnapshot> resources =
             await service.GetSwarmDataResourcesAsync(kind);
 
-        Assert.Equal(DataResourcesMapIdentityVersionLabelsAndSortByNameExpectedValues, resources.Select(resource => resource.Name));
+        Assert.Equal(ExpectedDataResourceNames, resources.Select(resource => resource.Name));
         Assert.Equal(kind, resources[0].Kind);
         Assert.Equal(8ul, resources[1].Version);
         Assert.Equal("diagram", resources[1].Labels["owner"]);
         Assert.NotNull(resources[1].UpdatedAt);
         Assert.Equal(("GET", expectedTarget), RequestIdentity(Assert.Single(server.Requests)));
+        }
     }
 
     private static DockerApiService CreateService(ScriptedDockerApiServer server) =>

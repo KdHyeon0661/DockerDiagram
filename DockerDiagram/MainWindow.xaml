@@ -33,6 +33,7 @@
         </Grid.ColumnDefinitions>
 
         <Border Grid.Column="0" Grid.Row="0" Background="#F4F6F8" BorderBrush="#D5D9DE" BorderThickness="0,0,1,0" Padding="10,10,0,10" Panel.ZIndex="10"
+                IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}"
                 Visibility="{Binding ActiveRuntimeUi.ShowStandaloneSidebar, Converter={StaticResource BooleanToVisibilityConverter}}">
             <ScrollViewer Style="{StaticResource SidebarScrollViewerStyle}"
                           VerticalScrollBarVisibility="Auto"
@@ -40,7 +41,7 @@
                           PanningMode="VerticalOnly"
                           BorderThickness="0">
                 <StackPanel Margin="0,0,10,0">
-                <StackPanel>
+                <StackPanel Visibility="{Binding Explorer.IsDockerRuntime, Converter={StaticResource BooleanToVisibilityConverter}}">
                     <TextBlock Text="생성" FontWeight="SemiBold" FontSize="13" Margin="2,0,0,10" Foreground="#343A43"/>
 
                     <Border Style="{StaticResource CreateToolCardStyle}" Tag="Container"
@@ -131,13 +132,32 @@
                     </Expander>
                 </StackPanel>
 
-                <Separator Margin="0,14,0,12" Background="#D5D9DE"/>
+                <Separator Margin="0,14,0,12" Background="#D5D9DE"
+                           Visibility="{Binding Explorer.IsDockerRuntime, Converter={StaticResource BooleanToVisibilityConverter}}"/>
 
                 <StackPanel>
-                        <StackPanel Margin="2,0,2,6">
-                            <TextBlock Text="{Binding Explorer.ResourceHeader}" FontWeight="SemiBold" FontSize="13" Foreground="#343A43"/>
-                            <TextBlock Text="{Binding Explorer.LastSyncTime}" FontSize="10" Foreground="#8A929D" Margin="0,2,0,0"/>
-                        </StackPanel>
+                        <Grid Margin="2,0,2,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel>
+                                <TextBlock Text="{Binding Explorer.ResourceHeader}" FontWeight="SemiBold" FontSize="13" Foreground="#343A43"/>
+                                <TextBlock Text="{Binding Explorer.LastSyncTime}" FontSize="10" Foreground="#8A929D" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <Button Grid.Column="1"
+                                    Width="28" Height="28"
+                                    Margin="6,0,0,0"
+                                    Padding="0"
+                                    VerticalAlignment="Center"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    FontSize="17"
+                                    Foreground="#5D6772"
+                                    Content="↻"
+                                    Command="{Binding Explorer.RefreshRuntimeResourcesCommand}"
+                                    ToolTip="Docker 리소스 목록 새로 고침"/>
+                        </Grid>
 
                         <Expander IsExpanded="True" Style="{StaticResource SidebarExpanderStyle}"
                                   Visibility="{Binding Explorer.IsDockerRuntime, Converter={StaticResource BooleanToVisibilityConverter}}">
@@ -586,7 +606,8 @@
                             </StackPanel>
                         </Expander>
 
-                        <Expander IsExpanded="False" Style="{StaticResource SidebarExpanderStyle}">
+                        <Expander IsExpanded="False" Style="{StaticResource SidebarExpanderStyle}"
+                                  Visibility="{Binding Explorer.IsDockerRuntime, Converter={StaticResource BooleanToVisibilityConverter}}">
                             <Expander.Header>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -625,7 +646,8 @@
                             </StackPanel>
                         </Expander>
 
-                        <Expander IsExpanded="False" Style="{StaticResource SidebarExpanderStyle}">
+                        <Expander IsExpanded="False" Style="{StaticResource SidebarExpanderStyle}"
+                                  Visibility="{Binding Explorer.IsDockerRuntime, Converter={StaticResource BooleanToVisibilityConverter}}">
                             <Expander.Header>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -689,6 +711,7 @@
         </Border>
 
         <Border Grid.Column="0" Grid.Row="0" Background="#F4F6F8" BorderBrush="#D5D9DE" BorderThickness="0,0,1,0" Padding="12" Panel.ZIndex="10"
+                IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}"
                 Visibility="{Binding ActiveRuntimeUi.ShowSwarmSidebar, Converter={StaticResource BooleanToVisibilityConverter}}">
             <ScrollViewer Style="{StaticResource SidebarScrollViewerStyle}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Margin="0,0,4,0">
@@ -781,7 +804,7 @@
                     </Border>
 
                     <TextBlock Margin="2,7,2,0" FontSize="11" Foreground="#6C7782" TextWrapping="Wrap"
-                               Text="Service, Overlay Network, Secret, Config는 클러스터에 생성됩니다. 볼륨 마운트와 공개 포트는 Service에서 다이어그램 적용을 실행할 때 반영되며, 시각적 그룹은 정리용입니다."/>
+                               Text="동기화 상태에서는 Service, Overlay Network, Secret, Config 변경이 Swarm과 다이어그램에 함께 반영됩니다."/>
 
                     <Separator Margin="0,14,0,12" Background="#D5D9DE"/>
                     <TextBlock Text="Swarm 리소스" FontWeight="SemiBold" FontSize="13" Foreground="#343A43" Margin="2,0,0,6"/>
@@ -1196,10 +1219,10 @@
                                                         <TextBlock Text="🖥️" Margin="0,0,5,0" VerticalAlignment="Center"/>
                                                         <TextBlock Grid.Column="1" Text="{Binding Name}" FontWeight="Bold" VerticalAlignment="Center"
                                                                    TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" IsHitTestVisible="False"/>
-                                                        <TextBlock Grid.Column="2" Text="{Binding RuntimeBadgeText}" Foreground="#7652A8" FontSize="8" Margin="4,0,0,0"
+                                                        <TextBlock Grid.Column="2" Text="{Binding RuntimeBadgeText}" Foreground="{Binding RuntimeBadgeForeground}" FontSize="8" Margin="4,0,0,0"
                                                                    MaxWidth="72" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                                                                    ToolTip="{Binding RuntimeBadgeText}" IsHitTestVisible="False"
-                                                                   Visibility="{Binding HasRuntimeMetadata, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                                                                   Visibility="{Binding ShowRuntimeBadge, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                                                         <TextBlock Grid.Column="3" Text="⚠" Foreground="#D97706" FontSize="11" Margin="5,0,0,0"
                                                                    VerticalAlignment="Center" ToolTip="{Binding ComposePlacementWarning}" IsHitTestVisible="False"
                                                                    Visibility="{Binding HasComposePlacementWarning, Converter={StaticResource BooleanToVisibilityConverter}}"/>
@@ -1706,7 +1729,11 @@
                 </Grid>
             </Canvas>
 
-            <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10">
+            <Border Panel.ZIndex="2000" Background="#01FFFFFF"
+                    Visibility="{Binding SheetManager.ActiveSheet.IsDiagramInteractionLocked, Converter={StaticResource BooleanToVisibilityConverter}}"
+                    PreviewMouseWheel="Diagram_PreviewMouseWheel"/>
+
+            <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Margin="10" Panel.ZIndex="2001">
                 <StackPanel.Resources>
                     <Style x:Key="CanvasMenuButtonStyle" TargetType="Button">
                         <Setter Property="Width" Value="40"/>
@@ -1763,6 +1790,7 @@
                 <Button x:Name="BtnImageDocker"
                         Click="ImageDockerButton_Click"
                         Style="{StaticResource CanvasMenuButtonStyle}"
+                        IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}"
                         ToolTip="{Binding ActiveRuntimeUi.ImageMenuToolTip}"
                         Visibility="{Binding ActiveRuntimeUi.ShowImageMenu, Converter={StaticResource BooleanToVisibilityConverter}}">
                     <Viewbox Width="22" Height="22">
@@ -1799,6 +1827,22 @@
                         <Path Data="{StaticResource GearIcon}" Fill="#354A56" Stretch="Uniform"/>
                     </Viewbox>
                 </Button>
+
+                <Border Width="40" MinHeight="38" Padding="3,3" Margin="0,0,0,6"
+                        CornerRadius="5" BorderThickness="1"
+                        Background="{Binding SheetManager.ActiveSheet.SyncDisplayBackground}"
+                        BorderBrush="{Binding SheetManager.ActiveSheet.SyncDisplayForeground}"
+                        ToolTip="{Binding SheetManager.ActiveSheet.SyncStatusToolTip}"
+                        Visibility="{Binding SheetManager.ActiveSheet.ShowSynchronizationBadge, Converter={StaticResource BooleanToVisibilityConverter}}">
+                    <StackPanel HorizontalAlignment="Center">
+                        <TextBlock Text="{Binding SheetManager.ActiveSheet.SyncStatusSymbol}"
+                                   Foreground="{Binding SheetManager.ActiveSheet.SyncDisplayForeground}"
+                                   FontSize="15" FontWeight="Bold" HorizontalAlignment="Center"/>
+                        <TextBlock Text="{Binding SheetManager.ActiveSheet.SyncStatusShortText}"
+                                   Foreground="{Binding SheetManager.ActiveSheet.SyncDisplayForeground}"
+                                   FontSize="8" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
                 <Popup x:Name="OptionPopup" StaysOpen="False" Placement="Right" PlacementTarget="{Binding ElementName=BtnOption}" VerticalOffset="0" HorizontalOffset="4">
                     <Border Style="{StaticResource PopupPanelStyle}">
                         <StackPanel Width="220" Background="White">
@@ -1825,15 +1869,26 @@
                                 </Button.ContentTemplate>
                             </Button>
                             <Separator Margin="0,2,0,2" Background="#DDDDDD"/>
+                            <TextBlock Text="기록" Margin="12,6,8,3" FontSize="11" FontWeight="SemiBold" Foreground="#6C7782"/>
+                            <Button Click="ShowLatestStackTemplateLog_Click" Style="{StaticResource MenuItemStyle}" ToolTip="가장 최근 Stack 템플릿 생성 로그를 엽니다.">
+                                <Button.ContentTemplate>
+                                    <DataTemplate>
+                                        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="≡" HorizontalAlignment="Center" Foreground="#287BAE" FontWeight="Bold"/><TextBlock Grid.Column="1" Text="최근 템플릿 로그..."/></Grid>
+                                    </DataTemplate>
+                                </Button.ContentTemplate>
+                            </Button>
+                            <Separator Margin="0,2,0,2" Background="#DDDDDD"/>
                             <TextBlock Text="시트" Margin="12,6,8,3" FontSize="11" FontWeight="SemiBold" Foreground="#6C7782"/>
-                            <Button Command="{Binding Toolbox.FlowClearCommand}" Style="{StaticResource MenuItemStyle}" ToolTip="현재 시트 초기화">
+                            <Button Command="{Binding Toolbox.FlowClearCommand}" Style="{StaticResource MenuItemStyle}" ToolTip="현재 시트 초기화"
+                                    IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}">
                                 <Button.ContentTemplate>
                                     <DataTemplate>
                                         <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Path Data="{StaticResource TrashIcon}" Fill="#687A8B" Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center"/><TextBlock Grid.Column="1" Text="현재 시트 비우기"/></Grid>
                                     </DataTemplate>
                                 </Button.ContentTemplate>
                             </Button>
-                            <Button Command="{Binding SheetManager.ResetProjectCommand}" Style="{StaticResource MenuItemStyle}" ToolTip="모든 워크스페이스와 시트를 비우고 초기 상태로 돌아가기">
+                            <Button Command="{Binding SheetManager.ResetProjectCommand}" Style="{StaticResource MenuItemStyle}" ToolTip="모든 워크스페이스와 시트를 비우고 초기 상태로 돌아가기"
+                                    IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}">
                                 <Button.ContentTemplate>
                                     <DataTemplate>
                                         <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Path Data="{StaticResource TrashIcon}" Fill="#C63D47" Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center"/><TextBlock Grid.Column="1" Text="모든 시트 비우기" Foreground="#C63D47" FontWeight="SemiBold"/></Grid>
@@ -1866,8 +1921,20 @@
                             <Button Click="LoadImageFromTar_Click" Style="{StaticResource MenuItemStyle}" ToolTip="docker save로 만든 tar 파일을 현재 Docker 엔진에 load합니다."><Button.ContentTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="⇪" HorizontalAlignment="Center" Foreground="#007ACC"/><TextBlock Grid.Column="1" Text="tar 이미지 불러오기(load)..."/></Grid></DataTemplate></Button.ContentTemplate></Button>
                             <Separator Margin="0,2,0,2" Background="#DDDDDD"/>
                             <TextBlock Text="Docker 시스템" Margin="12,7,8,3" FontSize="11" FontWeight="SemiBold" Foreground="#6C7782"/>
-                            <Button Click="MenuBuildImage_Click" Style="{StaticResource MenuItemStyle}" ToolTip="도커파일을 빌드하여 새 이미지를 만듭니다."><Button.ContentTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Path Data="{StaticResource GearIcon}" Fill="#52606D" Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center"/><TextBlock Grid.Column="1" Text="이미지만 빌드..."/></Grid></DataTemplate></Button.ContentTemplate></Button>
+                            <Button Click="MenuBuildImage_Click" Style="{StaticResource MenuItemStyle}" IsEnabled="{Binding SheetManager.ActiveSheet.IsRuntimeAvailable}" ToolTip="Docker Engine API로 Dockerfile 이미지를 빌드합니다."><Button.ContentTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Path Data="{StaticResource GearIcon}" Fill="#52606D" Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center"/><TextBlock Grid.Column="1" Text="기본 이미지 빌드..."/></Grid></DataTemplate></Button.ContentTemplate></Button>
+                            <Button Click="MenuAdvancedBuildImage_Click" Style="{StaticResource MenuItemStyle}" IsEnabled="{Binding SheetManager.ActiveSheet.IsRuntimeAvailable}" ToolTip="BuildKit/buildx builder, 플랫폼과 출력 방식을 지정해 이미지를 빌드합니다."><Button.ContentTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="BX" HorizontalAlignment="Center" FontSize="10" FontWeight="Bold" Foreground="#7C3AED"/><TextBlock Grid.Column="1" Text="Buildx 고급 빌드..."/></Grid></DataTemplate></Button.ContentTemplate></Button>
                             <Button Click="ShowDiskUsage_Click" Style="{StaticResource MenuItemStyle}" ToolTip="현재 Docker 엔진의 이미지, 컨테이너, 볼륨, 빌드 캐시 디스크 사용량을 봅니다."><Button.ContentTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="DU" HorizontalAlignment="Center" FontSize="11" FontWeight="SemiBold" Foreground="#007ACC"/><TextBlock Grid.Column="1" Text="디스크 사용량..."/></Grid></DataTemplate></Button.ContentTemplate></Button>
+                            <Button Click="ShowResidualCleanupCenter_Click" Style="{StaticResource MenuItemStyle}" ToolTip="자동 롤백에서 남은 Docker 리소스를 다시 정리합니다.">
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <TextBlock Text="↺" HorizontalAlignment="Center" FontWeight="Bold" Foreground="#B7791F"/>
+                                    <TextBlock Grid.Column="1" Text="잔여 리소스 정리..."/>
+                                    <Border Grid.Column="2" Background="#FFF0D5" CornerRadius="8" Padding="6,1" Margin="8,0,2,0"
+                                            Visibility="{Binding HasPendingResidualCleanup, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <TextBlock Text="{Binding PendingResidualCleanupCount}" FontSize="10" FontWeight="SemiBold" Foreground="#8A5A12"/>
+                                    </Border>
+                                </Grid>
+                            </Button>
                             <Button Command="{Binding Toolbox.SystemPruneCommand}" Style="{StaticResource MenuItemStyle}" ToolTip="사용 안 하는 컨테이너/이미지/볼륨/네트워크 일괄 삭제"
                                     Visibility="{Binding ActiveRuntimeUi.ShowDestructiveDockerMaintenance, Converter={StaticResource BooleanToVisibilityConverter}}"><Button.ContentTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Path Data="{StaticResource TrashIcon}" Fill="#C63D47" Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center"/><TextBlock Grid.Column="1" Text="사용하지 않는 리소스 정리" Foreground="#C63D47" FontWeight="SemiBold"/></Grid></DataTemplate></Button.ContentTemplate></Button>
                         </StackPanel>
@@ -1878,16 +1945,19 @@
                     <Border Style="{StaticResource PopupPanelStyle}">
                         <StackPanel Width="225" Background="White">
                             <TextBlock Text="시트 탐색" Margin="12,9,8,4" FontSize="11" FontWeight="SemiBold" Foreground="#6C7782"/>
-                            <Button Click="FitSheetItems_Click" Style="{StaticResource MenuItemStyle}" ToolTip="시트에 배치된 모든 항목이 화면에 들어오도록 맞춥니다.">
+                            <Button Click="FitSheetItems_Click" Style="{StaticResource MenuItemStyle}" ToolTip="시트에 배치된 모든 항목이 화면에 들어오도록 맞춥니다."
+                                    IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}">
                                 <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="⌗" HorizontalAlignment="Center" Foreground="#287BAE" FontWeight="Bold"/><TextBlock Grid.Column="1" Text="전체 항목 화면 맞춤"/></Grid>
                             </Button>
-                            <Button Click="FocusSheetSelection_Click" Style="{StaticResource MenuItemStyle}" ToolTip="현재 선택한 항목을 화면 중앙에 맞춥니다.">
+                            <Button Click="FocusSheetSelection_Click" Style="{StaticResource MenuItemStyle}" ToolTip="현재 선택한 항목을 화면 중앙에 맞춥니다."
+                                    IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}">
                                 <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="◎" HorizontalAlignment="Center" Foreground="#287BAE" FontWeight="Bold"/><TextBlock Grid.Column="1" Text="선택 항목으로 이동"/></Grid>
                             </Button>
                             <Button Click="ResetSheetZoom_Click" Style="{StaticResource MenuItemStyle}" ToolTip="현재 화면 중심을 유지하면서 배율을 100%로 되돌립니다.">
                                 <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="1:1" HorizontalAlignment="Center" Foreground="#52606D" FontSize="9" FontWeight="SemiBold"/><TextBlock Grid.Column="1" Text="배율 100%"/></Grid>
                             </Button>
-                            <Button Click="CenterSheet_Click" Style="{StaticResource MenuItemStyle}" ToolTip="현재 배율을 유지하면서 시트 중앙으로 이동합니다.">
+                            <Button Click="CenterSheet_Click" Style="{StaticResource MenuItemStyle}" ToolTip="현재 배율을 유지하면서 시트 중앙으로 이동합니다."
+                                    IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}">
                                 <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="25"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="＋" HorizontalAlignment="Center" Foreground="#52606D" FontWeight="Bold"/><TextBlock Grid.Column="1" Text="시트 중앙으로 이동"/></Grid>
                             </Button>
                         </StackPanel>
@@ -1895,7 +1965,8 @@
                 </Popup>
 
             </StackPanel>
-            <Border HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,10,0,0"
+            <Border HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,10,0,0" Panel.ZIndex="2001"
+                    IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}"
                     Background="#F8FFFFFF" BorderBrush="#CCCCCC" BorderThickness="1" CornerRadius="4" Padding="6,3">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Button Command="{Binding History.UndoCommand}" Width="30" Height="24" Margin="0,0,6,0"
@@ -1908,8 +1979,8 @@
                                    Visibility="{Binding ActiveRuntimeUi.ShowDockerHistoryOptions, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                         <TextBlock Text="{Binding History.DiagramStatusText}" FontSize="11" Foreground="#555"
                                    VerticalAlignment="Center" TextAlignment="Center" TextTrimming="CharacterEllipsis"
-                                   Visibility="{Binding ActiveRuntimeUi.ShowSwarmCommands, Converter={StaticResource BooleanToVisibilityConverter}}"
-                            ToolTip="Swarm 리소스 생성·삭제는 실행 취소하지 않으며 시트 배치와 연결만 실행 취소/다시 실행합니다."/>
+                                   Visibility="{Binding ActiveRuntimeUi.ShowDiagramHistoryStatus, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                   ToolTip="{Binding ActiveRuntimeUi.DiagramHistoryToolTip}"/>
                     </Grid>
                     <Button Command="{Binding History.RedoCommand}" Width="30" Height="24" Margin="6,0,0,0"
                             Background="Transparent" BorderBrush="#DDDDDD" ToolTip="다시 실행">
@@ -1922,7 +1993,7 @@
                     Background="#FFFFF4D6" BorderBrush="#E0B84E" BorderThickness="1" CornerRadius="4" Padding="12,7"
                     Visibility="{Binding SheetManager.ActiveSheet.IsRuntimeUnavailable, Converter={StaticResource BooleanToVisibilityConverter}}">
                 <StackPanel Orientation="Horizontal" MaxWidth="560">
-                    <TextBlock Text="오프라인 스냅샷" FontWeight="Bold" Foreground="#7A5300" Margin="0,0,10,0"/>
+                    <TextBlock Text="Docker 연결 끊김" FontWeight="Bold" Foreground="#7A5300" Margin="0,0,10,0"/>
                     <TextBlock Text="{Binding SheetManager.ActiveSheet.RuntimeStatusMessage}" Foreground="#6A5A2A" TextWrapping="Wrap"/>
                 </StackPanel>
             </Border>
@@ -1930,6 +2001,7 @@
 
         <Border Grid.Column="1" Grid.Row="0" Width="300"
                 HorizontalAlignment="Right" Panel.ZIndex="100" Background="#F8FAFC"
+                IsEnabled="{Binding SheetManager.ActiveSheet.IsDiagramEditingEnabled}"
                 BorderBrush="#D5D9DE" BorderThickness="1,0,0,0"
                 Visibility="{Binding Inspector.IsDetailPanelOpen, Converter={StaticResource BooleanToVisibilityConverter}}">
             <Border.Style>
@@ -1944,6 +2016,10 @@
 
                 <StackPanel Grid.Row="0"
                             Visibility="{Binding Inspector.IsSingleSelection, Converter={StaticResource BooleanToVisibilityConverter}}">
+                    <TextBlock Text="{Binding Inspector.SelectedComposeProjectCaption}"
+                               Foreground="#52606D" TextWrapping="Wrap" Margin="0,0,0,10"
+                               Visibility="{Binding Inspector.HasSelectedComposeProject, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+
                     <Border Background="#FFF1F0" BorderBrush="#D32F2F" BorderThickness="1" CornerRadius="4" Padding="10" Margin="0,0,0,10"
                             Visibility="{Binding Inspector.IsSelectedCreationFailed, Converter={StaticResource BooleanToVisibilityConverter}}">
                         <StackPanel>
@@ -1996,11 +2072,11 @@
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
-                            <TextBlock Text="오프라인 스냅샷" FontWeight="Bold" Foreground="#7A5300"/>
+                            <TextBlock Text="오프라인 설계" FontWeight="Bold" Foreground="#7A5300"/>
                             <StackPanel Grid.Row="1" Margin="0,4,0,0">
-                                <TextBlock Text="저장된 배치와 메타데이터를 표시합니다. 런타임이 다시 연결될 때까지 실시간 제어 기능은 비활성화됩니다."
+                                <TextBlock Text="Docker 연결이 끊긴 상태입니다. 다시 연결하거나 비동기화 모드로 전환할 수 있습니다."
                                            FontSize="11" Foreground="#6A5A2A" TextWrapping="Wrap"/>
-                                <Button Content="스냅샷 상세 보기"
+                                <Button Content="저장된 상세 보기"
                                         Command="{Binding Inspector.SelectedOfflineSnapshotDetailCommand}"
                                         Margin="0,8,0,0" Padding="8,5" HorizontalAlignment="Left"
                                         Background="#E0B84E" Foreground="#3D2B00" BorderThickness="0" Cursor="Hand"/>
@@ -2367,7 +2443,7 @@
 
                                     </StackPanel>
 
-                                    <TextBlock Text="변경 내용은 즉시 시트에 저장되지만 실제 런타임에는 자동 반영되지 않습니다. 컨테이너 또는 서비스 적용 화면에서 확인 후 적용하세요."
+                                    <TextBlock Text="동기화 상태에서 변경한 내용은 Docker와 다이어그램에 함께 반영됩니다."
                                                Margin="0,14,0,0" Foreground="#6B7280" FontSize="10" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </ScrollViewer>
@@ -2540,6 +2616,18 @@
                                                    TextWrapping="Wrap" Margin="2,0,2,8"
                                                    Visibility="{Binding HasNetworkDetailsStatus, Converter={StaticResource BooleanToVisibilityConverter}}"/>
 
+                                        <Button Content="네트워크 설계 편집..."
+                                                Click="EditDraftNetwork_Click"
+                                                MinHeight="38" Padding="10,7" Margin="0,0,0,10"
+                                                Style="{StaticResource DialogNetworkButtonStyle}"
+                                                Visibility="{Binding IsDraft, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+
+                                        <Button Content="Docker 관리 대상으로 가져오기"
+                                                Click="TakeOwnership_Click"
+                                                MinHeight="38" Padding="10,7" Margin="0,0,0,10"
+                                                Background="White" BorderBrush="#C8D0D8" BorderThickness="1"
+                                                Visibility="{Binding CanTakeOwnership, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+
                                         <DockPanel Margin="0,8,0,5">
                                             <TextBlock Text="연결된 컨테이너" FontWeight="Bold" FontSize="12" Foreground="#555"/>
                                             <Border Background="#E9EEF3" CornerRadius="9" Padding="7,1" HorizontalAlignment="Right">
@@ -2616,12 +2704,12 @@
                                 </ScrollViewer>
 
                                 <Border Panel.ZIndex="20" Background="White" Padding="2"
-                                        Visibility="{Binding IsDraft, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        Visibility="{Binding IsSwarmVisualGroupDraft, Converter={StaticResource BooleanToVisibilityConverter}}">
                                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                         <StackPanel Margin="0,0,4,0">
                                             <Border Background="#EEE8F7" BorderBrush="#D8CBE8" BorderThickness="1" CornerRadius="4" Padding="10" Margin="0,0,0,12">
                                                 <StackPanel>
-                                                    <TextBlock Text="시각적 그룹" FontSize="15" FontWeight="Bold" Foreground="#5D467B"/>
+                                                    <TextBlock Text="Swarm 시각적 그룹" FontSize="15" FontWeight="Bold" Foreground="#5D467B"/>
                                                     <TextBlock Text="서비스를 보기 좋게 묶는 시트 전용 그룹입니다. 실제 Swarm 리소스를 만들지 않습니다." FontSize="10" Foreground="#6E5A84" Margin="0,4,0,0" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                             </Border>
@@ -2660,6 +2748,9 @@
 
                                         <MenuItem Header="⚙ 옵션 편집 / 재생성" Command="{Binding RecreateVolumeCommand}"
                                                   Style="{StaticResource VolumeVisibilityMenuItemStyle}"/>
+                                        <MenuItem Header="Docker 관리 대상으로 가져오기"
+                                                  Click="TakeOwnership_Click"
+                                                  Visibility="{Binding CanTakeOwnership, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                                     </ContextMenu>
                                 </Grid.ContextMenu>
                                 <Grid.RowDefinitions>
@@ -2733,8 +2824,17 @@
                                     <Separator Margin="0,8,0,0" Background="#EEE"/>
                                 </StackPanel>
 
-                                <Border Grid.Row="1" BorderBrush="#DDD" BorderThickness="1" CornerRadius="3" Background="#FDFDFD" Padding="8" Margin="0,0,0,8"
-                                        Style="{StaticResource ContainerVisibilityBorderStyle}">
+                                <Border Grid.Row="1" BorderBrush="#DDD" BorderThickness="1" CornerRadius="3" Background="#FDFDFD" Padding="8" Margin="0,0,0,8">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Type}" Value="Container">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>
@@ -2766,10 +2866,20 @@
                                     </Grid>
                                 </Border>
 
-                                <StackPanel Grid.Row="3" Margin="0,0,0,10"
-                                            Style="{StaticResource ContainerVisibilityStackPanelStyle}">
+                                <StackPanel Grid.Row="3" Margin="0,0,0,10">
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Type}" Value="Container">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </StackPanel.Style>
 
-                                    <Border BorderBrush="#DDD" BorderThickness="1" CornerRadius="4" ClipToBounds="True" Margin="0,0,0,5">
+                                    <Border BorderBrush="#DDD" BorderThickness="1" CornerRadius="4" ClipToBounds="True" Margin="0,0,0,5"
+                                            Style="{StaticResource ContainerVisibilityBorderStyle}">
                                         <UniformGrid Rows="1" Columns="4">
                                     <Button Command="{Binding StartCommand}" Background="White" BorderThickness="0,0,1,0" BorderBrush="#EEE" Cursor="Hand" Height="30" ToolTip="시작">
                                                 <TextBlock Text="▶" Foreground="{StaticResource StatusRunningBrush}" FontSize="12"/>
@@ -2786,16 +2896,32 @@
                                         </UniformGrid>
                                     </Border>
 
-                                <Button Command="{Binding TerminalCommand}" MinHeight="38" Padding="8,6" Background="#333333" Foreground="White" BorderThickness="0" Cursor="Hand" ToolTip="터미널 열기">
+                                <Button Command="{Binding TerminalCommand}" MinHeight="38" Padding="8,6" Background="#333333" Foreground="White" BorderThickness="0" Cursor="Hand" ToolTip="터미널 열기"
+                                        Style="{StaticResource ContainerVisibilityButtonStyle}">
                                         <StackPanel Orientation="Horizontal">
                                             <TextBlock Text=">_" Foreground="#00FF00" Margin="0,0,8,0" FontWeight="Bold" FontFamily="Consolas" FontSize="14" VerticalAlignment="Center"/>
                                         <TextBlock Text="터미널" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Button>
+
+                                    <Button Content="컨테이너 설계 편집..."
+                                            Click="EditDockerDraftContainer_Click"
+                                            MinHeight="38" Padding="10,7" Margin="0,8,0,0"
+                                            Style="{StaticResource DialogPrimaryButtonStyle}"
+                                            Visibility="{Binding IsDockerContainerDraft, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                                 </StackPanel>
 
-                                <Border Grid.Row="4" Background="#F9F9F9" BorderBrush="#EEE" BorderThickness="1" CornerRadius="4" Padding="12,10" Margin="0,0,0,10"
-                                        Style="{StaticResource ContainerVisibilityBorderStyle}">
+                                <Border Grid.Row="4" Background="#F9F9F9" BorderBrush="#EEE" BorderThickness="1" CornerRadius="4" Padding="12,10" Margin="0,0,0,10">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Type}" Value="Container">
+                                                    <Setter Property="Visibility" Value="Visible"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
                                     <StackPanel>
                                         <Grid Margin="0,0,0,8">
                                             <Grid.ColumnDefinitions>
@@ -3084,6 +3210,11 @@
                                                     </TextBlock>
                                                 </StackPanel>
                                             </Border>
+                                            <Button Content="볼륨 설계 편집..."
+                                                    Command="{Binding RecreateVolumeCommand}"
+                                                    MinHeight="38" Padding="10,6" Margin="0,10,0,0"
+                                                    Style="{StaticResource DialogVolumeButtonStyle}"
+                                                    Visibility="{Binding IsDraft, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                                             <Button Content="상세 정보 보기"
                                                     Command="{Binding OpenVolumeDetailWindowCommand}"
                                                     MinHeight="38" Padding="10,6" Margin="0,10,0,0"
@@ -3161,7 +3292,7 @@
                                 </ScrollViewer>
 
                                 <Border Grid.RowSpan="7" Panel.ZIndex="20" Background="White" Padding="2"
-                                        Visibility="{Binding IsDraft, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        Visibility="{Binding IsSwarmDraft, Converter={StaticResource BooleanToVisibilityConverter}}">
                                     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                         <StackPanel Margin="0,0,4,0">
                                             <Border Background="#EEE8F7" BorderBrush="#D8CBE8" BorderThickness="1" CornerRadius="4" Padding="10" Margin="0,0,0,12">
@@ -3169,7 +3300,7 @@
                                                     <TextBlock FontSize="15" FontWeight="Bold" Foreground="#5D467B">
                                                         <TextBlock.Style>
                                                             <Style TargetType="TextBlock">
-                                                                <Setter Property="Text" Value="Swarm Draft Resource"/>
+                                                                <Setter Property="Text" Value="Swarm 설계 리소스"/>
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding ResourceKind}" Value="SwarmExternalTraffic">
                                                                         <Setter Property="Text" Value="External Traffic"/>
@@ -3181,7 +3312,7 @@
                                                     <TextBlock FontSize="10" Foreground="#6E5A84" Margin="0,4,0,0" TextWrapping="Wrap">
                                                         <TextBlock.Style>
                                                             <Style TargetType="TextBlock">
-                                                                <Setter Property="Text" Value="아직 실제 클러스터에는 생성되지 않은 설계 요소입니다."/>
+                                                                <Setter Property="Text" Value="아직 실제 Swarm 클러스터에는 생성되지 않은 설계 요소입니다."/>
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding ResourceKind}" Value="SwarmExternalTraffic">
                                                                         <Setter Property="Text" Value="독립된 Swarm 리소스가 아니라 Service의 Published Port를 설계하는 입력 요소입니다."/>
@@ -3209,7 +3340,7 @@
                                                 </Border.Style>
                                                 <StackPanel>
                                             <Grid Margin="0,0,0,6"><Grid.ColumnDefinitions><ColumnDefinition Width="70"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="종류" Foreground="#888"/><TextBlock Grid.Column="1" Text="{Binding ResourceKind}" FontWeight="SemiBold"/></Grid>
-                                            <Grid Margin="0,0,0,6"><Grid.ColumnDefinitions><ColumnDefinition Width="70"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="상태" Foreground="#888"/><TextBlock Grid.Column="1" Text="{Binding BindingState}" Foreground="#7652A8" FontWeight="SemiBold"/></Grid>
+                                            <Grid Margin="0,0,0,6"><Grid.ColumnDefinitions><ColumnDefinition Width="70"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="상태" Foreground="#888"/><TextBlock Grid.Column="1" Text="{Binding BindingStateDisplayText}" Foreground="#7652A8" FontWeight="SemiBold"/></Grid>
                                                 </StackPanel>
                                             </Border>
 
@@ -3434,12 +3565,30 @@
                             <Path Data="{StaticResource GlobeIcon}" Fill="#555" Width="12" Height="12" Stretch="Uniform"/>
                         </Button>
                         <Popup x:Name="SheetMenuPopup" StaysOpen="False" Placement="Top">
-                            <Border Style="{StaticResource PopupPanelStyle}" MaxHeight="300" MinWidth="150">
+                            <Border Style="{StaticResource PopupPanelStyle}" MaxHeight="300" MinWidth="240">
                                 <ListBox ItemsSource="{Binding SheetManager.Sheets}" SelectedItem="{Binding SheetManager.ActiveSheet}" 
-                                     BorderThickness="0" DisplayMemberPath="Title" 
+                                     BorderThickness="0"
                                      SelectionChanged="SheetMenuList_SelectionChanged"
                                      MaxHeight="300"
-                                     ScrollViewer.VerticalScrollBarVisibility="Auto"/>
+                                     ScrollViewer.VerticalScrollBarVisibility="Auto">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid MinWidth="215" Margin="3,2">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="2,0,12,0"/>
+                                                <Border Grid.Column="1" Background="{Binding SyncDisplayBackground}" CornerRadius="8" Padding="7,2"
+                                                        ToolTip="{Binding SyncStatusToolTip}"
+                                                        Visibility="{Binding ShowSynchronizationBadge, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                                    <TextBlock Text="{Binding SyncDisplayWithConnectionText}" FontSize="10" FontWeight="SemiBold"
+                                                               Foreground="{Binding SyncDisplayForeground}"/>
+                                                </Border>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
                             </Border>
                         </Popup>
                     </StackPanel>
@@ -3485,6 +3634,11 @@
                                                         <Border Background="#E7EEF4" CornerRadius="7" Padding="6,1" Margin="8,0,0,0">
                                                             <TextBlock Text="{Binding RuntimeLabel}" FontSize="9" FontWeight="SemiBold" Foreground="#59636F"/>
                                                         </Border>
+                                                        <Border Background="{Binding ConnectionStatusBackground}" CornerRadius="7" Padding="6,1" Margin="6,0,0,0"
+                                                                ToolTip="{Binding ConnectionToolTip}">
+                                                            <TextBlock Text="{Binding StatusText}" FontSize="9" FontWeight="SemiBold"
+                                                                       Foreground="{Binding ConnectionStatusForeground}"/>
+                                                        </Border>
                                                     </StackPanel>
                                                 </Border>
                                                 <ControlTemplate.Triggers>
@@ -3518,6 +3672,11 @@
                                     <Border Background="#E7EEF4" CornerRadius="7" Padding="6,1" Margin="8,0,0,0">
                                         <TextBlock Text="{Binding SheetManager.ActiveWorkspace.RuntimeLabel}" FontSize="9" FontWeight="SemiBold" Foreground="#59636F"/>
                                     </Border>
+                                    <Border Background="{Binding SheetManager.ActiveWorkspace.ConnectionStatusBackground}" CornerRadius="7" Padding="6,1" Margin="6,0,0,0"
+                                            ToolTip="{Binding SheetManager.ActiveWorkspace.ConnectionToolTip}">
+                                        <TextBlock Text="{Binding SheetManager.ActiveWorkspace.StatusText}" FontSize="9" FontWeight="SemiBold"
+                                                   Foreground="{Binding SheetManager.ActiveWorkspace.ConnectionStatusForeground}"/>
+                                    </Border>
                                 </StackPanel>
                             </Button>
 
@@ -3547,21 +3706,33 @@
                                             <Border x:Name="TabBorder" Background="Transparent" BorderBrush="#D5D9DE" BorderThickness="0,0,1,0" Padding="15,5" MinWidth="100" Cursor="Hand"
                                                     ContextMenuOpening="SheetTab_ContextMenuOpening">
                                                 <Border.ContextMenu>
-                                                    <ContextMenu>
+                                                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}"
+                                                                 IsEnabled="{Binding IsDiagramEditingEnabled}">
                                                         <MenuItem Header="이름 바꾸기" Click="RenameSheet_Click"/>
-
                                                         <MenuItem Header="시트 비우기" Click="ClearSheet_Click">
                                                             <MenuItem.Icon>
                                                                 <Path Data="{StaticResource TrashIcon}" Fill="#687A8B" Width="13" Height="13" Stretch="Uniform"/>
                                                             </MenuItem.Icon>
                                                         </MenuItem>
                                                         <Separator/>
-                                                        <MenuItem Header="삭제" Click="DeleteSheet_Click" Foreground="#dc3545"/>
+                                                        <MenuItem Header="{Binding LocalDeleteActionText}" Click="DeleteSheet_Click" Foreground="#dc3545"/>
                                                     </ContextMenu>
                                                 </Border.ContextMenu>
-                                                <Grid>
-                                                    <TextBlock Text="{Binding Title}" VerticalAlignment="Center" HorizontalAlignment="Center"/>
-                                                </Grid>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <TextBlock Text="{Binding Title}" VerticalAlignment="Center" Margin="0,0,9,0"/>
+                                                    <Ellipse Width="7" Height="7" Margin="0,0,5,0"
+                                                             Fill="{Binding DataContext.SheetManager.ActiveWorkspace.ConnectionIndicatorBrush, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                             ToolTip="{Binding RuntimeConnectionToolTip}"/>
+                                                    <Border Background="{Binding SyncDisplayBackground}" CornerRadius="8" Padding="7,2"
+                                                            ToolTip="{Binding SyncStatusToolTip}"
+                                                            Visibility="{Binding ShowSynchronizationBadge, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                                        <TextBlock Text="{Binding SyncDisplayWithConnectionText}" FontSize="9" FontWeight="SemiBold"
+                                                                   Foreground="{Binding SyncDisplayForeground}"/>
+                                                    </Border>
+                                                    <Border Width="7" Height="7" CornerRadius="4" Background="#D64545" Margin="5,0,0,0"
+                                                            ToolTip="동기화 충돌 또는 실패가 있습니다."
+                                                            Visibility="{Binding ShowRetrySynchronizationAction, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                                                </StackPanel>
                                             </Border>
                                             <ControlTemplate.Triggers>
                                                 <Trigger Property="IsSelected" Value="True">
@@ -3591,127 +3762,6 @@
                 </ScrollViewer>
             </Grid>
         </Border>
-
-        <Grid x:Name="DockerStartupOverlay" Visibility="Collapsed" Background="#B30F1720"
-              Grid.RowSpan="2" Grid.ColumnSpan="3" Panel.ZIndex="300">
-            <Border Width="540" MinHeight="330"
-                    Background="{StaticResource DialogSurfaceBrush}"
-                    BorderBrush="{StaticResource DialogBorderBrush}"
-                    BorderThickness="1" CornerRadius="16"
-                    HorizontalAlignment="Center" VerticalAlignment="Center">
-                <Border.Effect>
-                    <DropShadowEffect BlurRadius="28" ShadowDepth="8" Opacity="0.32" Color="#0F1720"/>
-                </Border.Effect>
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-
-                    <Border Background="{StaticResource DialogInfoSurfaceBrush}"
-                            BorderBrush="{StaticResource DialogInfoBorderBrush}"
-                            BorderThickness="0,0,0,1" CornerRadius="16,16,0,0"
-                            Padding="24,20">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <Border Width="48" Height="48" CornerRadius="12"
-                                    Background="{StaticResource DialogSurfaceBrush}"
-                                    BorderBrush="{StaticResource DialogInfoBorderBrush}" BorderThickness="1"
-                                    Margin="0,0,14,0">
-                                <Path Data="{StaticResource DialogDockerIcon}"
-                                      Fill="{StaticResource DialogDockerBrush}"
-                                      Width="23" Height="23" Stretch="Uniform"
-                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Border>
-                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                <TextBlock x:Name="DockerStartupTitleText"
-                                           Text="Docker Desktop 연결"
-                                           FontSize="20" FontWeight="SemiBold"
-                                           Foreground="{StaticResource DialogTextBrush}"/>
-                                <TextBlock Text="로컬 Docker 엔진 상태"
-                                           Margin="0,3,0,0" FontSize="11"
-                                           Foreground="{StaticResource DialogMutedTextBrush}"/>
-                            </StackPanel>
-                            <Border x:Name="DockerStartupStatusBadge" Grid.Column="2" CornerRadius="10" Padding="10,5"
-                                    Background="{StaticResource DialogWarningSurfaceBrush}"
-                                    BorderBrush="{StaticResource DialogWarningBorderBrush}" BorderThickness="1"
-                                    VerticalAlignment="Center">
-                                <TextBlock x:Name="DockerStartupStatusText" Text="연결 필요"
-                                           FontSize="10.5" FontWeight="SemiBold"
-                                           Foreground="{StaticResource DialogWarningTextBrush}"/>
-                            </Border>
-                        </Grid>
-                    </Border>
-
-                    <StackPanel Grid.Row="1" Margin="26,22,26,20">
-                        <TextBlock x:Name="DockerStartupPhaseText"
-                                   Text="Docker Desktop이 실행되고 있지 않습니다."
-                                   FontSize="15" FontWeight="SemiBold"
-                                   Foreground="{StaticResource DialogTextBrush}"/>
-                        <TextBlock x:Name="DockerStartupDetailText"
-                                   Text="Docker Desktop을 실행한 뒤 엔진 연결이 준비될 때까지 자동으로 확인할 수 있습니다."
-                                   Margin="0,7,0,0" FontSize="12"
-                                   Foreground="{StaticResource DialogMutedTextBrush}"
-                                   TextWrapping="Wrap"/>
-
-                        <Border x:Name="DockerStartupPromptPanel"
-                                Margin="0,20,0,0" Padding="13,11" CornerRadius="8"
-                                Background="{StaticResource DialogSubtleSurfaceBrush}"
-                                BorderBrush="{StaticResource DialogBorderBrush}" BorderThickness="1">
-                            <TextBlock Text="오프라인으로 계속하면 시트는 사용할 수 있지만 Docker 리소스 조회와 생성 기능은 사용할 수 없습니다."
-                                       FontSize="11" Foreground="{StaticResource DialogMutedTextBrush}"
-                                       TextWrapping="Wrap"/>
-                        </Border>
-
-                        <StackPanel x:Name="DockerStartupProgressPanel" Visibility="Collapsed">
-                            <ProgressBar Height="8" Margin="0,22,0,0" IsIndeterminate="True"
-                                         Foreground="{StaticResource DialogPrimaryBrush}"/>
-                            <Grid Margin="0,10,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Text="Docker Engine 응답을 확인하고 있습니다."
-                                           FontSize="10.5" Foreground="{StaticResource DialogMutedTextBrush}"/>
-                                <TextBlock x:Name="DockerStartupElapsedText" Grid.Column="1"
-                                           Text="경과 시간 0:00" FontFamily="Consolas" FontSize="10.5"
-                                           Foreground="{StaticResource DialogMutedTextBrush}"/>
-                            </Grid>
-                        </StackPanel>
-                    </StackPanel>
-
-                    <Border Grid.Row="2" Padding="22,14"
-                            Background="{StaticResource DialogSubtleSurfaceBrush}"
-                            BorderBrush="{StaticResource DialogBorderBrush}" BorderThickness="0,1,0,0"
-                            CornerRadius="0,0,16,16">
-                        <Grid>
-                            <StackPanel x:Name="DockerStartupPromptActions"
-                                        Orientation="Horizontal" HorizontalAlignment="Right">
-                                <Button Content="오프라인으로 계속" MinWidth="132" MinHeight="40"
-                                        Margin="0,0,10,0"
-                                        Style="{StaticResource DialogSecondaryButtonStyle}"
-                                        Click="DockerStartupOffline_Click"/>
-                                <Button x:Name="DockerStartupStartButton" Content="Docker Desktop 실행" MinWidth="150" MinHeight="40"
-                                        Style="{StaticResource DialogPrimaryButtonStyle}"
-                                        Click="DockerStartupStart_Click"/>
-                            </StackPanel>
-                            <StackPanel x:Name="DockerStartupProgressActions" Visibility="Collapsed"
-                                        Orientation="Horizontal" HorizontalAlignment="Right">
-                                <Button x:Name="DockerStartupCancelButton"
-                                        Content="대기 중지" MinWidth="110" MinHeight="40"
-                                        Style="{StaticResource DialogSecondaryButtonStyle}"
-                                        Click="DockerStartupCancel_Click"/>
-                            </StackPanel>
-                        </Grid>
-                    </Border>
-                </Grid>
-            </Border>
-        </Grid>
 
         <Grid x:Name="RenameOverlay" Visibility="Collapsed" Background="#80000000" Grid.RowSpan="2" Grid.ColumnSpan="2" Panel.ZIndex="200">
             <Border Background="White" Width="300" Height="150" CornerRadius="5" VerticalAlignment="Center" HorizontalAlignment="Center">

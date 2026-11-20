@@ -1,8 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Contracts;
 using DockerDiagram.Models;
 
@@ -13,6 +15,7 @@ namespace DockerDiagram.Views
     /// </summary>
     public class DialogService : IDialogService
     {
+        private static StackTemplateDeploymentProgressWindow? _latestStackTemplateLogWindow;
         private readonly Dictionary<object, DockerDiagram.ContainerDetailWindow> _containerDetailWindows =
             new(ReferenceEqualityComparer.Instance);
 
@@ -44,6 +47,70 @@ namespace DockerDiagram.Views
         public void ShowError(string message, string title)
         {
             MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+
+        public async Task<StackTemplateApplication> RunStackTemplateDeploymentAsync(
+            string templateName,
+            string projectName,
+            Func<
+                CancellationToken,
+                IProgress<StackTemplateDeploymentProgress>,
+                IProgress<StackTemplateDeploymentLogEntry>,
+                IProgress<StackTemplateCleanupItemResult>,
+                Task<StackTemplateApplication>> operation,
+            Action onCanceledByUser,
+            CancellationToken lifetimeToken)
+        {
+            ArgumentNullException.ThrowIfNull(operation);
+            if (_latestStackTemplateLogWindow?.IsOperationRunning == true)
+            {
+                throw new InvalidOperationException("이미 Stack 템플릿 생성 작업이 진행 중입니다.");
+            }
+
+            var window = new StackTemplateDeploymentProgressWindow(
+                templateName,
+                projectName,
+                lifetimeToken)
+            {
+                Owner = Application.Current?.MainWindow
+            };
+            _latestStackTemplateLogWindow?.ClosePermanently();
+            _latestStackTemplateLogWindow = window;
+
+            try
+            {
+                StackTemplateApplication application = await window.RunAsync(operation);
+                window.ShowResolvedProjectName(application.ProjectName);
+                return application;
+            }
+            finally
+            {
+                if (window.WasCanceledByUser)
+                    onCanceledByUser();
+            }
+        }
+
+        public static bool TryShowLatestStackTemplateLog(Window? owner = null)
+        {
+            StackTemplateDeploymentProgressWindow? window = _latestStackTemplateLogWindow;
+            if (window == null)
+                return false;
+
+            if (owner != null && window.Owner == null)
+                window.Owner = owner;
+            if (!window.IsVisible)
+                window.Show();
+            window.WindowState = WindowState.Normal;
+            window.ShowActivated = true;
+            window.Activate();
+            return true;
+        }
+
+        public static void CloseLatestStackTemplateLog()
+        {
+            StackTemplateDeploymentProgressWindow? window = _latestStackTemplateLogWindow;
+            _latestStackTemplateLogWindow = null;
+            window?.ClosePermanently();
         }
 
         public bool ShowHostKeyConfirm(string host, string fingerprintText)
@@ -114,6 +181,31 @@ namespace DockerDiagram.Views
             var dialog = new PruneResultDialog(result, operationName, failures)
             {
                 Owner = Application.Current?.MainWindow
+            };
+            dialog.ShowDialog();
+        }
+
+        public void ShowResidualCleanupDialog(
+            ResidualCleanupOperation operation,
+            ConnectionProfile connectionProfile,
+            IDockerService dockerService,
+            IResidualResourceCleanupService cleanupService)
+        {
+            ArgumentNullException.ThrowIfNull(operation);
+            ArgumentNullException.ThrowIfNull(connectionProfile);
+            ArgumentNullException.ThrowIfNull(dockerService);
+            ArgumentNullException.ThrowIfNull(cleanupService);
+
+            var dialog = new ResidualResourceCleanupDialog(
+                this,
+                operation,
+                connectionProfile,
+                dockerService,
+                cleanupService)
+            {
+                Owner = Application.Current?.Windows
+                    .OfType<Window>()
+                    .FirstOrDefault(window => window.IsActive) ?? Application.Current?.MainWindow
             };
             dialog.ShowDialog();
         }

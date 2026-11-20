@@ -89,15 +89,18 @@ namespace DockerDiagram.ViewModels
             {
                 var network = await _networkService.InspectNetworkAsync(inspectKey);
 
-                if (!string.IsNullOrWhiteSpace(network.ID))
-                    Id = network.ID;
-                if (!string.IsNullOrWhiteSpace(network.Driver))
+                bool preserveLocalDesign = ParentSheet != null &&
+                    ResourceOwnership == DiagramResourceOwnership.Managed;
+                if (!preserveLocalDesign && !string.IsNullOrWhiteSpace(network.Driver))
                     Driver = network.Driver;
 
                 NetworkScope = network.Scope;
-                Internal = network.Internal == true;
-                Attachable = network.Attachable == true;
-                EnableIPv6 = network.EnableIPv6 == true;
+                if (!preserveLocalDesign)
+                {
+                    Internal = network.Internal == true;
+                    Attachable = network.Attachable == true;
+                    EnableIPv6 = network.EnableIPv6 == true;
+                }
                 NetworkIngress = network.Ingress == true;
 
                 var ipamConfigs = network.IPAM?.Config?.ToList();
@@ -111,7 +114,7 @@ namespace DockerDiagram.ViewModels
                 OnPropertyChanged(nameof(IsBuiltInDockerNetwork));
 
                 NetworkConnectedContainers.Clear();
-                var runtimeDiagramNodes = new HashSet<NodeViewModel>(ReferenceEqualityComparer.Instance);
+                var runtimeDiagramNodes = new HashSet<NodeViewModel>();
                 if (network.Containers != null)
                 {
                     foreach (var endpoint in network.Containers
@@ -121,7 +124,7 @@ namespace DockerDiagram.ViewModels
                         string containerName = string.IsNullOrWhiteSpace(endpoint.Value?.Name)
                             ? ShortContainerId(containerId)
                             : endpoint.Value.Name;
-                        var diagramNode = FindContainerNode(containerId, containerName);
+                        var diagramNode = FindContainerNode(containerId);
                         if (diagramNode != null)
                             runtimeDiagramNodes.Add(diagramNode);
 
@@ -133,7 +136,10 @@ namespace DockerDiagram.ViewModels
                     }
                 }
 
-                SynchronizeRuntimeContainerMembership(runtimeDiagramNodes);
+                // 외부 참조 네트워크는 Docker가 원본입니다. 실제 endpoint ID와 일치하는
+                // 외부 참조 컨테이너만 반영하며, 이름만 같은 노드는 연결하지 않습니다.
+                if (ResourceOwnership == DiagramResourceOwnership.ExternalReference)
+                    SynchronizeExternalRuntimeMembership(runtimeDiagramNodes);
 
                 OnPropertyChanged(nameof(HasNetworkConnectedContainers));
                 OnPropertyChanged(nameof(NetworkConnectedContainerCount));
@@ -152,43 +158,33 @@ namespace DockerDiagram.ViewModels
             }
         }
 
-        private void SynchronizeRuntimeContainerMembership(
-            IReadOnlySet<NodeViewModel> runtimeDiagramNodes)
-        {
-            if (IsDraft ||
-                RuntimeKind == RuntimeKind.DockerSwarm ||
-                ResourceKind == RuntimeResourceKind.SwarmOverlayNetwork)
-                return;
-
-            foreach (NodeViewModel node in runtimeDiagramNodes)
-            {
-                if (!ContainedNodes.Contains(node))
-                    ContainedNodes.Add(node);
-            }
-
-            foreach (NodeViewModel node in ContainedNodes
-                         .Where(node =>
-                             node.Type == NodeType.Container &&
-                             !node.IsSwarmService &&
-                             !node.IsKubernetesResource &&
-                             !node.IsDraft &&
-                             !node.IsCreating &&
-                             !runtimeDiagramNodes.Contains(node))
-                         .ToList())
-            {
-                ContainedNodes.Remove(node);
-            }
-        }
-
-        private NodeViewModel? FindContainerNode(string containerId, string containerName)
+        private NodeViewModel? FindContainerNode(string containerId)
         {
             var candidates = ParentSheet?.Nodes
                 .Where(node => node.Type == NodeType.Container)
                 .ToList() ?? ContainedNodes.Where(node => node.Type == NodeType.Container).ToList();
 
-            return candidates.FirstOrDefault(node => SameDockerId(node.ContainerId, containerId))
-                   ?? candidates.FirstOrDefault(node =>
-                       string.Equals(node.Name, containerName, StringComparison.OrdinalIgnoreCase));
+            // 이름만 같은 컨테이너를 다이어그램 노드에 자동 연결하지 않습니다.
+            return candidates.FirstOrDefault(node => SameDockerId(node.ContainerId, containerId));
+        }
+
+        private void SynchronizeExternalRuntimeMembership(HashSet<NodeViewModel> runtimeNodes)
+        {
+            NodeViewModel[] staleExternalNodes = ContainedNodes
+                .Where(node =>
+                    node.Type == NodeType.Container &&
+                    node.ResourceOwnership == DiagramResourceOwnership.ExternalReference &&
+                    !runtimeNodes.Contains(node))
+                .ToArray();
+            foreach (NodeViewModel node in staleExternalNodes)
+                ContainedNodes.Remove(node);
+
+            foreach (NodeViewModel node in runtimeNodes.Where(node =>
+                         node.ResourceOwnership == DiagramResourceOwnership.ExternalReference))
+            {
+                if (!ContainedNodes.Contains(node))
+                    ContainedNodes.Add(node);
+            }
         }
 
         private static bool SameDockerId(string first, string second)

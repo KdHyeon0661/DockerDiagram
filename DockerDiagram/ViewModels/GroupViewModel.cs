@@ -71,8 +71,6 @@ namespace DockerDiagram.ViewModels
         public bool EnableIPv6 { get; set; }
         public bool External { get; set; }
         public string ComposeNetworkName { get; set; } = "";
-        public string ComposeProjectIdentity { get; set; } = "";
-        public string ComposeLayoutInstanceId { get; set; } = "";
         public string ComposeRawNetworkYaml { get; set; } = "";
         public Dictionary<string, string> Labels { get; set; } = [];
         public Dictionary<string, string> DriverOptions { get; set; } = [];
@@ -119,6 +117,41 @@ namespace DockerDiagram.ViewModels
                 AuxAddresses = new Dictionary<string, string>(AuxAddresses)
             };
         }
+
+        public void ApplyNetworkDesignOptions(NetworkCreateOptions options)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            string previousNetworkName = DockerNetworkName;
+            Title = options.Name;
+            Driver = string.IsNullOrWhiteSpace(options.Driver) ? "bridge" : options.Driver;
+            Subnet = options.Subnet;
+            Gateway = options.Gateway;
+            IpRange = options.IpRange;
+            Internal = options.Internal;
+            Attachable = options.Attachable;
+            EnableIPv6 = options.EnableIPv6;
+            External = options.External;
+            ComposeNetworkName = options.ComposeNetworkName;
+            ComposeRawNetworkYaml = options.ComposeRawNetworkYaml;
+            Labels = new Dictionary<string, string>(options.Labels);
+            DriverOptions = new Dictionary<string, string>(options.DriverOptions);
+            AuxAddresses = new Dictionary<string, string>(options.AuxAddresses);
+            foreach (NodeViewModel node in ContainedNodes.Where(node =>
+                         string.Equals(
+                             node.ContainerNetworkMode,
+                             previousNetworkName,
+                             StringComparison.OrdinalIgnoreCase)))
+            {
+                node.ContainerNetworkMode = DockerNetworkName;
+            }
+            OnPropertyChanged(nameof(DockerNetworkName));
+            OnPropertyChanged(nameof(NetworkSubnetSummary));
+            OnPropertyChanged(nameof(NetworkGatewaySummary));
+            OnPropertyChanged(nameof(NetworkIPv6Text));
+            OnPropertyChanged(nameof(NetworkInternalText));
+            OnPropertyChanged(nameof(NetworkAttachableText));
+            RaiseModified();
+        }
         #endregion
 
         #region Layout Properties
@@ -133,7 +166,9 @@ namespace DockerDiagram.ViewModels
 
         protected override void OnBoundsChanged(string propertyName)
         {
-            if (propertyName == nameof(Width) || propertyName == nameof(Height))
+            if (propertyName == nameof(X) ||
+                propertyName == nameof(Width) ||
+                propertyName == nameof(Height))
                 ParentSheet?.UpdateGroupLayering();
         }
         #endregion
@@ -222,10 +257,21 @@ namespace DockerDiagram.ViewModels
 
             try
             {
+                if (string.IsNullOrWhiteSpace(Id) || Guid.TryParse(Id, out _))
+                {
+                    _dialogService.ShowInfo(
+                        "저장된 Docker 네트워크 ID가 없어 자동으로 연결할 수 없습니다. Docker의 네트워크 상태를 확인한 뒤 시트에 다시 추가해 주세요.",
+                        "Reconnect");
+                    IsDockerConnected = false;
+                    return false;
+                }
+
                 var networks = await _networkService.GetNetworksAsync();
-                var match = networks.FirstOrDefault(n => !string.IsNullOrWhiteSpace(Id) && n.Id == Id)
-                            ?? networks.FirstOrDefault(n => string.Equals(n.Name, DockerNetworkName, StringComparison.OrdinalIgnoreCase))
-                            ?? networks.FirstOrDefault(n => string.Equals(n.Name, Title, StringComparison.OrdinalIgnoreCase));
+                var match = networks.FirstOrDefault(n =>
+                    !string.IsNullOrWhiteSpace(n.Id) &&
+                    (n.Id.Equals(Id, StringComparison.OrdinalIgnoreCase) ||
+                     n.Id.StartsWith(Id, StringComparison.OrdinalIgnoreCase) ||
+                     Id.StartsWith(n.Id, StringComparison.OrdinalIgnoreCase)));
 
                 if (match == null)
                 {
@@ -255,13 +301,22 @@ namespace DockerDiagram.ViewModels
         #region Node Management Methods
         /// <summary>
         /// 이 그룹 안에 특정 노드(컨테이너 등)를 포함시킵니다. 
-        /// 만약 이 그룹이 **'네트워크' 타입**이라면, 도커 엔진과 통신하여 실제 컨테이너를 해당 네트워크 망에 즉시 연결(Connect)합니다.
+        /// 일반 온라인 시트의 네트워크 그룹은 Docker에 즉시 연결합니다.
+        /// 동기화 대상 또는 오프라인 시트에서는 로컬 소속만 바꾸고 이후 계획 적용까지 기다립니다.
         /// </summary>
         public async Task AddNodeAsync(NodeViewModel node, bool isRestoring = false)
         {
             if (!ContainedNodes.Contains(node))
             {
-                if (!isRestoring && !IsDraft && Type == GroupType.Network &&
+                // 관리 중인 설계는 계획 적용까지 기다립니다. 이미 Docker에 있는 외부 참조끼리의
+                // 명시적 연결은 사용자가 누른 동작대로 Docker에 즉시 반영합니다.
+                bool deferRuntimeMutation = ParentSheet != null &&
+                    (ParentSheet.IsRuntimeUnavailable ||
+                     IsDraft ||
+                     node.IsDraft ||
+                     ResourceOwnership == DiagramResourceOwnership.LocalOnly ||
+                     node.ResourceOwnership == DiagramResourceOwnership.LocalOnly);
+                if (!deferRuntimeMutation && !isRestoring && !IsDraft && Type == GroupType.Network &&
                     ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
                     !string.IsNullOrEmpty(node.ContainerId))
                 {
@@ -271,7 +326,7 @@ namespace DockerDiagram.ViewModels
                     }
                 }
 
-                if (!isRestoring && !IsDraft && Type == GroupType.Network &&
+                if (!deferRuntimeMutation && !isRestoring && !IsDraft && Type == GroupType.Network &&
                     ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
                     !string.IsNullOrEmpty(node.ContainerId))
                 {
@@ -303,13 +358,22 @@ namespace DockerDiagram.ViewModels
 
         /// <summary>
         /// 이 그룹에서 특정 노드를 빼냅니다.
-        /// 만약 이 그룹이 **'네트워크' 타입**이라면, 도커 엔진과 통신하여 실제 컨테이너를 해당 네트워크 망에서 즉시 분리(Disconnect)합니다.
+        /// 일반 온라인 시트의 네트워크 그룹은 Docker에서 즉시 분리합니다.
+        /// 동기화 대상 또는 오프라인 시트에서는 로컬 소속만 바꾸고 이후 계획 적용까지 기다립니다.
         /// </summary>
         public async Task RemoveNodeAsync(NodeViewModel node, bool isRestoring = false)
         {
             if (ContainedNodes.Contains(node))
             {
-                if (!isRestoring && !IsDraft && Type == GroupType.Network &&
+                // 관리 중인 설계는 계획 적용까지 기다립니다. 이미 Docker에 있는 외부 참조끼리의
+                // 명시적 해제는 사용자가 누른 동작대로 Docker에 즉시 반영합니다.
+                bool deferRuntimeMutation = ParentSheet != null &&
+                    (ParentSheet.IsRuntimeUnavailable ||
+                     IsDraft ||
+                     node.IsDraft ||
+                     ResourceOwnership == DiagramResourceOwnership.LocalOnly ||
+                     node.ResourceOwnership == DiagramResourceOwnership.LocalOnly);
+                if (!deferRuntimeMutation && !isRestoring && !IsDraft && Type == GroupType.Network &&
                     ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
                     !string.IsNullOrEmpty(node.ContainerId))
                 {

@@ -538,6 +538,14 @@ namespace DockerDiagram
                             // B) 도커 네트워크 생성
                             else if (_isNetworkDrawingMode)
                             {
+                                if (vm.ActiveSheet?.RuntimeKind != RuntimeKind.DockerEngine)
+                                {
+                                    _dialogService.ShowInfo(
+                                        "Docker 네트워크 설계는 Standalone Docker 시트에서만 사용할 수 있습니다.",
+                                        "런타임 확인");
+                                    return;
+                                }
+
                                 if (_pendingExistingNetwork != null)
                                 {
                                     await vm.CreateExistingNetworkGroupAsync(

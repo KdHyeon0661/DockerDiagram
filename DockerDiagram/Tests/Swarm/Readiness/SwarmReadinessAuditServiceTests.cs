@@ -8,7 +8,13 @@ namespace DockerDiagram.Tests;
 public sealed class SwarmReadinessAuditServiceTests
 {
     [Fact]
-    public async Task AuditManagerQueriesEngineClusterNodesAndServices()
+    public async Task AuditQueriesManagerResourcesAndStopsWhenEngineIsUnreachable()
+    {
+        await AuditManagerQueriesEngineClusterNodesAndServices();
+        await AuditUnreachableEngineStopsBeforeSwarmQueries();
+    }
+
+    private static async Task AuditManagerQueriesEngineClusterNodesAndServices()
     {
         await using var server = new ScriptedDockerApiServer(
             new ScriptedDockerApiServer.Response(200, "OK", "text/plain"),
@@ -48,8 +54,7 @@ public sealed class SwarmReadinessAuditServiceTests
             server.Requests.Select(RequestIdentity));
     }
 
-    [Fact]
-    public async Task AuditUnreachableEngineStopsBeforeSwarmQueries()
+    private static async Task AuditUnreachableEngineStopsBeforeSwarmQueries()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("""{"message":"engine unavailable"}""", 500));

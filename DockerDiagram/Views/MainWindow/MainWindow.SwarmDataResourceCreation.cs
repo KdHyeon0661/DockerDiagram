@@ -12,11 +12,20 @@ namespace DockerDiagram
             double x,
             double y)
         {
-            if (viewModel.ActiveSheet?.RuntimeKind != RuntimeKind.DockerSwarm ||
-                viewModel.ActiveSheet.IsRuntimeUnavailable ||
+            if (viewModel.ActiveSheet?.RuntimeKind != RuntimeKind.DockerSwarm)
+            {
+                _dialogService.ShowError("Secret/Config는 Docker Swarm 시트에서만 설계할 수 있습니다.", "Docker Swarm");
+                return;
+            }
+
+            if (viewModel.ActiveSheet.IsRuntimeUnavailable ||
                 viewModel.ActiveSheet.DockerService is not ISwarmDataResourceMutationService)
             {
-                _dialogService.ShowError("Secret/Config를 생성할 수 있는 활성 Swarm Manager 연결이 없습니다.", "Docker Swarm");
+                await viewModel.CreateSwarmDraftNodeAsync(resourceKind, x, y);
+                _dialogService.ShowInfo(
+                    "오프라인에서는 Secret/Config 원문을 저장하지 않습니다. 자리 표시자를 추가했으며, " +
+                    "온라인 전환 후 실제 리소스를 생성하거나 기존 리소스로 연결할 수 있습니다.",
+                    "Swarm Data Resource Draft");
                 return;
             }
 

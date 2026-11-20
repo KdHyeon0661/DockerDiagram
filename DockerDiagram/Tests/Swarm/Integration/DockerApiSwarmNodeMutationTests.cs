@@ -7,7 +7,13 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiSwarmNodeMutationTests
 {
     [Fact]
-    public async Task InspectNodeMapsVersionLabelsLeaderAndLocalIdentity()
+    public async Task InspectAndUpdateNodePreserveVersionIdentityAndEditableSpec()
+    {
+        await InspectNodeMapsVersionLabelsLeaderAndLocalIdentity();
+        await UpdateNodeUsesVersionQueryAndReplacesEditableSpec();
+    }
+
+    private static async Task InspectNodeMapsVersionLabelsLeaderAndLocalIdentity()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
@@ -27,8 +33,7 @@ public sealed class DockerApiSwarmNodeMutationTests
             server.Requests.Select(RequestIdentity));
     }
 
-    [Fact]
-    public async Task UpdateNodeUsesVersionQueryAndReplacesEditableSpec()
+    private static async Task UpdateNodeUsesVersionQueryAndReplacesEditableSpec()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),

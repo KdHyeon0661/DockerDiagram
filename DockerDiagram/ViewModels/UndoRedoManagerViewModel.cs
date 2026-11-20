@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Input;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 
@@ -173,6 +174,14 @@ namespace DockerDiagram.ViewModels
                 _undoStack.RemoveAt(_undoStack.Count - 1);
                 _redoStack.Add(command);
             }
+            catch (ResidualCleanupRequiredException ex) when (ex.UserNotified)
+            {
+                StatusText = "실행 취소 실패 - 남은 리소스 정리 필요";
+            }
+            catch (OperationCanceledException)
+            {
+                StatusText = "실행 취소가 취소되었습니다.";
+            }
             catch (Exception ex)
             {
                 _dialogService.ShowError($"실행 취소 실패: {ex.Message}", "실행 취소");
@@ -200,6 +209,14 @@ namespace DockerDiagram.ViewModels
                 _undoStack.Add(command);
                 TrimStack(_undoStack);
             }
+            catch (ResidualCleanupRequiredException ex) when (ex.UserNotified)
+            {
+                StatusText = "다시 실행 실패 - 남은 리소스 정리 필요";
+            }
+            catch (OperationCanceledException)
+            {
+                StatusText = "다시 실행이 취소되었습니다.";
+            }
             catch (Exception ex)
             {
                 _dialogService.ShowError($"다시 실행 실패: {ex.Message}", "다시 실행");
@@ -223,7 +240,9 @@ namespace DockerDiagram.ViewModels
         private void RefreshStatus()
         {
             int dockerCount = _undoStack.Count(c => c.AffectsDocker) + _redoStack.Count(c => c.AffectsDocker);
-            string dockerMode = IncludeDockerResourceHistory ? $"Docker 기록 켜짐 ({dockerCount})" : "Docker 기록 꺼짐";
+            string dockerMode = IncludeDockerResourceHistory
+                ? $"Docker 작업 실행 취소: 포함 ({dockerCount})"
+                : "Docker 작업 실행 취소: 제외";
             if (IncludeVolumeBackupForUndo) dockerMode += " + 볼륨 백업";
             StatusText = $"{dockerMode} | 실행 취소 {_undoStack.Count} / 다시 실행 {_redoStack.Count}";
             OnPropertyChanged(nameof(DiagramStatusText));

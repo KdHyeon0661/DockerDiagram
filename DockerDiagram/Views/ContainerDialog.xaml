@@ -58,7 +58,8 @@
                     BorderBrush="{StaticResource DialogBorderBrush}"
                     HorizontalContentAlignment="Stretch"
                     VerticalContentAlignment="Stretch"
-                    ItemContainerStyle="{StaticResource ContainerModeTabItemStyle}">
+                    ItemContainerStyle="{StaticResource ContainerModeTabItemStyle}"
+                    SelectionChanged="MainTabControl_SelectionChanged">
 
             <TabItem Header="직접 설정 (UI)">
                 <Grid Margin="12">
@@ -297,7 +298,7 @@
                         <TabItem Header="네트워크">
                             <StackPanel Margin="15">
                             <TextBlock Text="초기 네트워크" FontWeight="Bold" Margin="0,0,0,5" Foreground="{StaticResource DialogTextBrush}"/>
-                                <TextBlock Text="기존 네트워크를 선택하거나 이 화면에서 새 네트워크를 만든 뒤 선택할 수 있습니다."
+                                <TextBlock Text="기존 네트워크를 선택하거나 새 네트워크를 시트 설계에 함께 추가할 수 있습니다."
                                            FontSize="11" Foreground="{StaticResource DialogMutedTextBrush}" Margin="0,0,0,10" TextWrapping="Wrap"/>
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -317,14 +318,14 @@
                                     </Button>
                                     <Button x:Name="btnCreateNetwork"
                                             Grid.Column="2"
-                                            Content="새 네트워크 만들기..."
+                                            Content="새 네트워크 설계..."
                                             Margin="7,0,0,0"
                                             Padding="12,6"
                                             Style="{StaticResource DialogNetworkButtonStyle}"
                                             Click="CreateNetwork_Click"/>
                                 </Grid>
                                 <TextBlock x:Name="txtNetworkStatus"
-                                           Text="Docker 네트워크 목록을 불러오는 중입니다."
+                                           Text="Docker 네트워크 목록을 확인하는 중입니다."
                                            Margin="1,8,0,0"
                                            FontSize="10"
                                            Foreground="{StaticResource DialogMutedTextBrush}"
@@ -451,13 +452,13 @@
                 </Grid>
             </TabItem>
 
-            <TabItem Header="명령어로 생성 (CLI)">
+            <TabItem x:Name="CliTab" Header="명령어로 생성 (CLI)">
                 <Grid Margin="15">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <TextBlock Text="인터넷에서 찾은 docker run ... 명령어를 아래에 붙여넣으세요.&#x0a;프로그램이 자동으로 분석하여 다이어그램에 생성합니다." 
+                    <TextBlock Text="docker run ... 명령어를 아래에 입력하세요.&#x0a;확인 후 현재 Docker에서 즉시 실행하고 결과를 다이어그램에 추가합니다."
                                Foreground="{StaticResource DialogTextBrush}" Margin="0,0,0,15" TextWrapping="Wrap" LineHeight="18" FontWeight="SemiBold"/>
 
                     <TextBox x:Name="txtCliCommand" Grid.Row="1" Style="{StaticResource DialogCodeTextBoxStyle}" TextWrapping="Wrap"
@@ -466,7 +467,7 @@
                 </Grid>
             </TabItem>
 
-            <TabItem Header="도커파일 (Build)">
+            <TabItem x:Name="DockerfileTab" Header="도커파일 (Build)">
                 <Grid Margin="15">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
@@ -495,12 +496,19 @@
 
         </TabControl>
 
-        <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right">
-                <Button x:Name="btnOk" Content="생성 / 실행" IsDefault="True" Click="BtnOk_Click"
-                    Width="120" Style="{StaticResource DialogPrimaryButtonStyle}" Margin="0,0,10,0"/>
-
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock x:Name="ModeDescriptionText" VerticalAlignment="Center" Margin="2,0,18,0"
+                       Foreground="{StaticResource DialogMutedTextBrush}" FontSize="10.5" TextWrapping="Wrap"/>
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button x:Name="btnOk" Content="시트에 추가" IsDefault="True" Click="BtnOk_Click"
+                        MinWidth="120" Style="{StaticResource DialogPrimaryButtonStyle}" Margin="0,0,10,0"/>
                 <Button x:Name="btnCancel" Content="취소" IsCancel="True"
-                    Width="100" Style="{StaticResource DialogSecondaryButtonStyle}"/>
-        </StackPanel>
+                        Width="100" Style="{StaticResource DialogSecondaryButtonStyle}"/>
+            </StackPanel>
+        </Grid>
     </Grid>
 </Window>

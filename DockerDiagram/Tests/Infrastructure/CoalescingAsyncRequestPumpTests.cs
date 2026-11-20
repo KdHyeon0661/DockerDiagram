@@ -5,38 +5,22 @@ namespace DockerDiagram.Tests;
 public sealed class CoalescingAsyncRequestPumpTests
 {
     [Fact]
-    public async Task RequestPumpAllowsSequentialRequestsAfterSynchronousCompletion()
+    public async Task RequestPumpRunsSequentialRequestsAndRecoversAfterFailure()
     {
         int runs = 0;
         using var pump = new CoalescingAsyncRequestPump(() =>
         {
             runs++;
-            return Task.CompletedTask;
-        });
-
-        await pump.RequestAsync();
-        await pump.RequestAsync();
-        await pump.RequestAsync();
-
-        Assert.Equal(3, runs);
-    }
-
-    [Fact]
-    public async Task RequestPumpRecoversAfterOperationFailure()
-    {
-        int runs = 0;
-        using var pump = new CoalescingAsyncRequestPump(() =>
-        {
-            runs++;
-            return runs == 1
-                ? Task.FromException(new InvalidOperationException("first run failed"))
+            return runs == 2
+                ? Task.FromException(new InvalidOperationException("planned failure"))
                 : Task.CompletedTask;
         });
 
+        await pump.RequestAsync();
         await Assert.ThrowsAsync<InvalidOperationException>(() => pump.RequestAsync());
         await pump.RequestAsync();
 
-        Assert.Equal(2, runs);
+        Assert.Equal(3, runs);
     }
 
     [Fact]
@@ -69,7 +53,6 @@ public sealed class CoalescingAsyncRequestPumpTests
         releaseFirst.TrySetResult();
         await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await first.WaitAsync(TimeSpan.FromSeconds(5));
-
         Assert.False(second.IsCompleted);
 
         releaseSecond.TrySetResult();

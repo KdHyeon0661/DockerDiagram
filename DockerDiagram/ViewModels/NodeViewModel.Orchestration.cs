@@ -20,18 +20,23 @@ namespace DockerDiagram.ViewModels
 
             if (IsRuntimeUnavailable)
             {
-                _dialogService.ShowInfo("현재 시트는 오프라인 스냅샷입니다. 런타임을 사용할 수 있을 때 다시 동기화해 주세요.", "Offline Snapshot");
+                _dialogService.ShowInfo("Docker 연결을 복구한 뒤 다시 시도해 주세요.", "Docker 연결 필요");
                 return;
             }
 
             try
             {
+                if (string.IsNullOrWhiteSpace(ContainerId))
+                {
+                    _dialogService.ShowInfo(
+                        "아직 Docker ID가 없는 service입니다. 생성 실패 상태를 확인한 뒤 다시 시도해 주세요.",
+                        "Swarm Service");
+                    return;
+                }
+
                 var services = await swarmService.GetSwarmServicesAsync();
                 var match = services.FirstOrDefault(service =>
-                                !string.IsNullOrWhiteSpace(ContainerId) &&
-                                service.Id.Equals(ContainerId, StringComparison.OrdinalIgnoreCase))
-                            ?? services.FirstOrDefault(service =>
-                                service.Name.Equals(Name, StringComparison.OrdinalIgnoreCase));
+                    service.Id.Equals(ContainerId, StringComparison.OrdinalIgnoreCase));
 
                 if (match == null)
                 {
@@ -48,19 +53,25 @@ namespace DockerDiagram.ViewModels
                     return;
                 }
 
-                ContainerId = match.Id;
-                Name = match.Name;
-                ImageName = match.Image;
-                PortInfo = match.Ports;
-                SwarmMode = match.SwarmMode;
-                SwarmDesiredReplicas = match.SwarmDesiredReplicas;
+                bool preserveLocalDesign = ParentSheet != null &&
+                    ResourceOwnership == DiagramResourceOwnership.Managed;
+                if (!preserveLocalDesign)
+                {
+                    Name = match.Name;
+                    ImageName = match.Image;
+                    PortInfo = match.Ports;
+                    SwarmMode = match.SwarmMode;
+                    SwarmDesiredReplicas = match.SwarmDesiredReplicas;
+                    TargetSwarmReplicas = SwarmDesiredReplicas;
+                }
                 SwarmRunningReplicas = match.SwarmRunningReplicas;
-                TargetSwarmReplicas = SwarmDesiredReplicas;
-                DetailStatus = PortInfo;
+                DetailStatus = preserveLocalDesign && ResourceSyncState != DiagramResourceSyncState.Synchronized
+                    ? "Local changes pending"
+                    : match.Ports;
                 ApplyRuntimeState(
                     RuntimeConnectionState.Connected,
                     RuntimeLifecycleState.Running,
-                    PortInfo);
+                    DetailStatus);
                 StatusColor = match.StateColor;
 
                 Task<object> inspectTask = swarmService.InspectSwarmServiceRawAsync(ContainerId);
@@ -92,13 +103,27 @@ namespace DockerDiagram.ViewModels
 
         private async Task ExecuteScaleSwarmServiceAsync()
         {
-            if (!IsSwarmService || _containerService is not ISwarmService swarmService) return;
+            if (!IsSwarmService) return;
             if (!CanScaleSwarmService)
             {
                 _dialogService.ShowInfo("global mode service는 replica 수를 직접 조절할 수 없습니다.", "Swarm Scale");
                 return;
             }
 
+            if (UsesStagedSwarmDesign)
+            {
+                SwarmDesiredReplicas = TargetSwarmReplicas;
+                PortInfo = $"replicated {TargetSwarmReplicas}";
+                DetailStatus = IsDraft ? "Draft" : "Local changes pending";
+                NotifyModified();
+                RaiseSwarmCommandStates();
+                _dialogService.ShowInfo(
+                    $"'{Name}' service의 replica 수를 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
+                    "Swarm Design Updated");
+                return;
+            }
+
+            if (_containerService is not ISwarmService swarmService) return;
             try
             {
                 await swarmService.ScaleSwarmServiceAsync(ContainerId, TargetSwarmReplicas);
@@ -114,7 +139,25 @@ namespace DockerDiagram.ViewModels
 
         private async Task ExecuteRemoveSwarmServiceAsync()
         {
-            if (!IsSwarmService || _containerService is not ISwarmService swarmService) return;
+            if (!IsSwarmService) return;
+            if (ParentSheet is SheetViewModel ownerSheet)
+            {
+                string dockerNotice = HasEverApplied
+                    ? "\nDocker의 service는 즉시 삭제하지 않으며, 시트 변경 목록에서 삭제 예정으로 남습니다."
+                    : "\n아직 Docker에 생성되지 않은 로컬 설계만 제거합니다.";
+                if (!_dialogService.ShowConfirm(
+                        $"Swarm service '{Name}' 노드를 시트에서 제거하시겠습니까?{dockerNotice}",
+                        "Remove Swarm Service Design"))
+                {
+                    return;
+                }
+
+                await ownerSheet.RemoveNodeAsync(this);
+                NotifyModified();
+                return;
+            }
+
+            if (_containerService is not ISwarmService swarmService) return;
             if (!_dialogService.ShowConfirm(
                     $"Swarm service '{Name}'을 Docker에서 삭제하시겠습니까?\n시트의 노드도 함께 제거됩니다.",
                     "Remove Swarm Service"))
@@ -124,14 +167,7 @@ namespace DockerDiagram.ViewModels
 
             try
             {
-                SheetViewModel? ownerSheet = ParentSheet;
                 await swarmService.RemoveSwarmServiceAsync(ContainerId);
-
-                if (ownerSheet != null)
-                {
-                    await ownerSheet.RemoveNodeAsync(this);
-                    await ownerSheet.NotifyRuntimeResourcesChangedAsync();
-                }
 
                 NotifyModified();
             }
@@ -146,7 +182,9 @@ namespace DockerDiagram.ViewModels
             OnPropertyChanged(nameof(IsRuntimeUnavailable));
             OnPropertyChanged(nameof(IsOfflineSnapshot));
             OnPropertyChanged(nameof(CanControlSwarmService));
+            OnPropertyChanged(nameof(CanEditSwarmService));
             OnPropertyChanged(nameof(CanScaleSwarmService));
+            OnPropertyChanged(nameof(CanRemoveSwarmService));
             OnPropertyChanged(nameof(SwarmReplicaSummary));
 
             if (RefreshSwarmServiceCommand is AsyncRelayCommand refresh)
@@ -164,7 +202,7 @@ namespace DockerDiagram.ViewModels
 
             if (IsRuntimeUnavailable)
             {
-                var message = "현재 시트는 오프라인 스냅샷입니다. 런타임을 사용할 수 있을 때 다시 동기화해 주세요.";
+                var message = "Docker 연결을 복구한 뒤 다시 시도해 주세요.";
                 KubernetesPodDescribeText = message;
                 KubernetesPodYamlText = message;
                 KubernetesPodJsonText = message;
@@ -248,7 +286,7 @@ namespace DockerDiagram.ViewModels
 
             if (IsRuntimeUnavailable)
             {
-                var message = "현재 시트는 오프라인 스냅샷입니다. 런타임을 사용할 수 있을 때 다시 동기화해 주세요.";
+                var message = "Docker 연결을 복구한 뒤 다시 시도해 주세요.";
                 KubernetesPodDescribeText = message;
                 KubernetesPodYamlText = message;
                 KubernetesPodJsonText = message;

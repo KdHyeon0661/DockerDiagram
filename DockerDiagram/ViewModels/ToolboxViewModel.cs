@@ -34,7 +34,7 @@ namespace DockerDiagram.ViewModels
             _dialogService = dialogService;
             _composeService = composeService;
 
-            FlowClearCommand = new RelayCommand(ExecuteFlowClear);
+            FlowClearCommand = new AsyncRelayCommand(ExecuteFlowClearAsync);
             SystemPruneCommand = new AsyncRelayCommand(ExecuteSystemPruneAsync);
 
             ExportComposeCommand = new RelayCommand(_ =>
@@ -78,9 +78,10 @@ namespace DockerDiagram.ViewModels
         /// <summary>
         /// 현재 활성화된 시트(도화지)의 모든 요소(노드, 선, 그룹)를 깨끗하게 지웁니다.
         /// </summary>
-        private void ExecuteFlowClear(object? obj)
+        private async Task ExecuteFlowClearAsync(object? obj)
         {
-            _mainVm.SheetManager.ClearSheetContents(_mainVm.ActiveSheet);
+            if (_mainVm.ActiveSheet != null)
+                await _mainVm.ClearSheetContentsWithSynchronizationAsync(_mainVm.ActiveSheet);
         }
 
         /// <summary>

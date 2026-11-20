@@ -7,7 +7,13 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiSwarmQueryTests
 {
     [Fact]
-    public async Task ScaleServiceSendsVersionAsQueryAndReplicasInSpec()
+    public async Task ServiceQueriesScaleWithVersionAndResolveTaskNodes()
+    {
+        await ScaleServiceSendsVersionAsQueryAndReplicasInSpec();
+        await ServiceTasksSendFilterAsQueryAndResolveNodeName();
+    }
+
+    private static async Task ScaleServiceSendsVersionAsQueryAndReplicasInSpec()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("""
@@ -32,8 +38,7 @@ public sealed class DockerApiSwarmQueryTests
         Assert.Equal(5ul, spec["Mode"]!["Replicated"]!.Value<ulong>("Replicas"));
     }
 
-    [Fact]
-    public async Task ServiceTasksSendFilterAsQueryAndResolveNodeName()
+    private static async Task ServiceTasksSendFilterAsQueryAndResolveNodeName()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("""

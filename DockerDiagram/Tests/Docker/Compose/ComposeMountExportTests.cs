@@ -9,13 +9,13 @@ namespace DockerDiagram.Tests;
 public sealed class ComposeMountExportTests
 {
     [Fact]
-    public void ExportReplacesImportedVolumeAndTmpfsKeysWithCurrentMountState()
+    public void ExportReplacesImportedMountKeysWithCurrentStructuredMountState()
     {
         using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
         IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
         using var sheet = new SheetViewModel("Compose", new ConnectionProfile(), dockerService, dialogService)
         {
-            ComposeRawYaml = "name: preserved-project\nservices: {}\n"
+            ComposeRawYaml = "name: preserved-project\nservices: {}\nvolumes:\n  old-data: {}\nnetworks:\n  old-net: {}\nx-root: keep-root\n"
         };
         var container = new NodeViewModel(dockerService, dockerService, dialogService)
         {
@@ -27,67 +27,7 @@ public sealed class ComposeMountExportTests
             ParentSheet = sheet
         };
         sheet.Nodes.Add(container);
-        sheet.SynchronizeContainerMounts(
-            container,
-            [
-                new ContainerMountSpec { Kind = MountKind.Volume, Source = "current-data", Target = "/data" },
-                new ContainerMountSpec { Kind = MountKind.Tmpfs, Target = "/cache", TmpfsSizeBytes = 4096 }
-            ]);
-
-        Dictionary<object, object> service = ExportService(sheet, "app");
-        List<VolumeMountInfo> mounts = ComposeYamlHelper.ToVolumeMounts(ComposeYamlHelper.GetValue(service, "volumes"));
-
-        Assert.Null(ComposeYamlHelper.GetValue(service, "tmpfs"));
-        Assert.Equal("keep-me", ComposeYamlHelper.GetValue(service, "x-preserved")?.ToString());
-        Assert.Collection(
-            mounts.OrderBy(mount => mount.Target, StringComparer.Ordinal),
-            tmpfs =>
-            {
-                Assert.Equal(MountKind.Tmpfs, tmpfs.Kind);
-                Assert.Equal("/cache", tmpfs.Target);
-            },
-            volume =>
-            {
-                Assert.Equal(MountKind.Volume, volume.Kind);
-                Assert.Equal("current-data", volume.Source);
-                Assert.Equal("/data", volume.Target);
-            });
-        Assert.DoesNotContain(mounts, mount => mount.Target is "/old" or "/old-cache");
-    }
-
-    [Fact]
-    public void ExportRemovesImportedMountKeysWhenCurrentContainerHasNoMounts()
-    {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var sheet = new SheetViewModel("Compose", new ConnectionProfile(), dockerService, dialogService);
-        var container = new NodeViewModel(dockerService, dockerService, dialogService)
-        {
-            Type = NodeType.Container,
-            Name = "app",
-            ImageName = "alpine:latest",
-            ComposeServiceName = "app",
-            ComposeRawServiceYaml = "volumes:\n  - old-data:/old\ntmpfs:\n  - /old-cache\n",
-            ParentSheet = sheet
-        };
-        sheet.Nodes.Add(container);
-
-        Dictionary<object, object> service = ExportService(sheet, "app");
-
-        Assert.Null(ComposeYamlHelper.GetValue(service, "volumes"));
-        Assert.Null(ComposeYamlHelper.GetValue(service, "tmpfs"));
-    }
-
-    [Fact]
-    public void ExportAddsNewNetworkDefinitionWhenRawComposeHasNoNetworksMap()
-    {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var sheet = new SheetViewModel("Compose", new ConnectionProfile(), dockerService, dialogService)
-        {
-            ComposeRawYaml = "services: {}\n"
-        };
-        var network = new GroupViewModel(
+        sheet.AddGroup(new GroupViewModel(
             100,
             100,
             300,
@@ -98,37 +38,39 @@ public sealed class ComposeMountExportTests
             GroupType.Network)
         {
             Driver = "bridge"
-        };
-        sheet.AddGroup(network);
+        });
+        sheet.SynchronizeContainerMounts(
+            container,
+            [
+                new ContainerMountSpec { Kind = MountKind.Volume, Source = "current-data", Target = "/data" },
+                new ContainerMountSpec { Kind = MountKind.Tmpfs, Target = "/cache", TmpfsSizeBytes = 4096 }
+            ]);
 
-        string yaml = GenerateYaml(sheet);
-        Dictionary<object, object> root = ComposeYamlHelper.ParseMapping(yaml)!;
+        Dictionary<object, object> service = ExportService(sheet, "app");
+        List<VolumeMountInfo> mounts = ComposeYamlHelper.ToVolumeMounts(
+            ComposeYamlHelper.GetValue(service, "volumes"));
 
+        Assert.Null(ComposeYamlHelper.GetValue(service, "tmpfs"));
+        Assert.Equal("keep-me", ComposeYamlHelper.GetValue(service, "x-preserved")?.ToString());
+        Assert.Contains(mounts, mount =>
+            mount.Kind == MountKind.Volume &&
+            mount.Source == "current-data" &&
+            mount.Target == "/data");
+        Assert.Contains(mounts, mount =>
+            mount.Kind == MountKind.Tmpfs &&
+            mount.Target == "/cache");
+        Assert.DoesNotContain(mounts, mount => mount.Target is "/old" or "/old-cache");
+        Dictionary<object, object> root =
+            ComposeYamlHelper.ParseMapping(GenerateYaml(sheet))!;
         Assert.NotNull(ComposeYamlHelper.GetNetworkMap(root, "frontend"));
-    }
+        Assert.Null(ComposeYamlHelper.GetNetworkMap(root, "old-net"));
+        Assert.Equal("keep-root", ComposeYamlHelper.GetValue(root, "x-root")?.ToString());
 
-    [Fact]
-    public void ExportRemovesTopLevelDefinitionsThatWereDeletedFromDiagram()
-    {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var sheet = new SheetViewModel("Compose", new ConnectionProfile(), dockerService, dialogService)
-        {
-            ComposeRawYaml = "services: {}\nvolumes:\n  old-data: {}\nnetworks:\n  old-net: {}\nx-preserved: keep-me\n"
-        };
-
-        string yaml = GenerateYaml(sheet);
-        Dictionary<object, object> root = ComposeYamlHelper.ParseMapping(yaml)!;
-
-        Assert.Null(ComposeYamlHelper.GetValue(root, "volumes"));
-        Assert.Null(ComposeYamlHelper.GetValue(root, "networks"));
-        Assert.Equal("keep-me", ComposeYamlHelper.GetValue(root, "x-preserved")?.ToString());
     }
 
     private static Dictionary<object, object> ExportService(SheetViewModel sheet, string serviceName)
     {
-        string yaml = GenerateYaml(sheet);
-        Dictionary<object, object> root = ComposeYamlHelper.ParseMapping(yaml)!;
+        Dictionary<object, object> root = ComposeYamlHelper.ParseMapping(GenerateYaml(sheet))!;
         return ComposeYamlHelper.GetServiceMap(root, serviceName)!;
     }
 

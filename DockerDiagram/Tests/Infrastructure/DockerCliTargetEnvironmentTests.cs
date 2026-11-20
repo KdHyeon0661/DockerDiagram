@@ -8,56 +8,49 @@ namespace DockerDiagram.Tests;
 public sealed class DockerCliTargetEnvironmentTests
 {
     [Fact]
-    public void LocalProfileReplacesInheritedTarget()
+    public void ApplyReplacesInheritedTargetsForLocalAndRemoteProfiles()
     {
-        var startInfo = new ProcessStartInfo();
-        startInfo.Environment["DOCKER_CONTEXT"] = "production";
-        startInfo.Environment["DOCKER_HOST"] = "tcp://wrong-cluster:2375";
-
+        var local = new ProcessStartInfo();
+        local.Environment["DOCKER_CONTEXT"] = "production";
+        local.Environment["DOCKER_HOST"] = "tcp://wrong-cluster:2375";
         DockerCliTargetEnvironment.Apply(
-            startInfo,
+            local,
             new ConnectionProfile { Type = EndpointType.Local });
 
-        Assert.False(startInfo.Environment.ContainsKey("DOCKER_CONTEXT"));
+        Assert.False(local.Environment.ContainsKey("DOCKER_CONTEXT"));
         Assert.Equal(
             RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                 ? "npipe:////./pipe/docker_engine"
                 : "unix:///var/run/docker.sock",
-            startInfo.Environment["DOCKER_HOST"]);
-    }
+            local.Environment["DOCKER_HOST"]);
 
-    [Fact]
-    public void RemoteProfilesReplaceInheritedContext()
-    {
-        var tunnelStartInfo = new ProcessStartInfo();
-        tunnelStartInfo.Environment["DOCKER_CONTEXT"] = "production";
+        var tunnel = new ProcessStartInfo();
+        tunnel.Environment["DOCKER_CONTEXT"] = "production";
         DockerCliTargetEnvironment.Apply(
-            tunnelStartInfo,
+            tunnel,
             new ConnectionProfile
             {
                 Type = EndpointType.SshRemote,
                 LocalTunnelPort = 42376
             });
+        Assert.False(tunnel.Environment.ContainsKey("DOCKER_CONTEXT"));
+        Assert.Equal("tcp://127.0.0.1:42376", tunnel.Environment["DOCKER_HOST"]);
 
-        Assert.False(tunnelStartInfo.Environment.ContainsKey("DOCKER_CONTEXT"));
-        Assert.Equal("tcp://127.0.0.1:42376", tunnelStartInfo.Environment["DOCKER_HOST"]);
-
-        var contextStartInfo = new ProcessStartInfo();
-        contextStartInfo.Environment["DOCKER_CONTEXT"] = "stale";
+        var endpoint = new ProcessStartInfo();
+        endpoint.Environment["DOCKER_CONTEXT"] = "stale";
         DockerCliTargetEnvironment.Apply(
-            contextStartInfo,
+            endpoint,
             new ConnectionProfile
             {
                 Type = EndpointType.DockerContext,
                 DockerEndpoint = "tcp://manager.example:2376"
             });
-
-        Assert.False(contextStartInfo.Environment.ContainsKey("DOCKER_CONTEXT"));
-        Assert.Equal("tcp://manager.example:2376", contextStartInfo.Environment["DOCKER_HOST"]);
+        Assert.False(endpoint.Environment.ContainsKey("DOCKER_CONTEXT"));
+        Assert.Equal("tcp://manager.example:2376", endpoint.Environment["DOCKER_HOST"]);
     }
 
     [Fact]
-    public void NamedDockerContextUsesContextSoCliKeepsItsTlsConfiguration()
+    public void NamedDockerContextUsesContextAndClearsInheritedHostTlsOverrides()
     {
         var startInfo = new ProcessStartInfo();
         startInfo.Environment["DOCKER_HOST"] = "tcp://wrong-cluster:2375";

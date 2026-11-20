@@ -8,17 +8,26 @@ namespace DockerDiagram.Tests;
 public sealed class DockerApiSwarmDataMutationTests
 {
 
-    private static readonly string[] PlacementLoadAndUpdateMapAndReplaceConstraintsExpectedValues1 = new[] { " node.labels.storage==ssd " };
-    private static readonly string[] PlacementLoadAndUpdateMapAndReplaceConstraintsExpectedValues2 = new[] { "node.role==worker", "node.labels.zone==seoul" };
-    private static readonly string[] PlacementLoadAndUpdateMapAndReplaceConstraintsExpectedValues3 = new[] { "node.labels.storage==ssd" };
+    private static readonly string[] PlacementConstraintInput = new[] { " node.labels.storage==ssd " };
+    private static readonly string[] ExpectedLoadedConstraints = new[] { "node.role==worker", "node.labels.zone==seoul" };
+    private static readonly string[] ExpectedUpdatedConstraints = new[] { "node.labels.storage==ssd" };
 
-    [Theory]
-    [InlineData(SwarmDataResourceKind.Secret, "/secrets/create")]
-    [InlineData(SwarmDataResourceKind.Config, "/configs/create")]
-    public async Task CreateDataResourceEncodesPayloadAndReturnsEngineIdentity(
-        SwarmDataResourceKind kind,
-        string expectedTarget)
+    [Fact]
+    public async Task DataResourceLifecycleUsesKindSpecificEndpointsAndEncodedPayloads()
     {
+        await CreateDataResourceEncodesPayloadAndReturnsEngineIdentity();
+        await RemoveDataResourceUsesKindAndEscapedIdentity();
+    }
+
+    private static async Task CreateDataResourceEncodesPayloadAndReturnsEngineIdentity()
+    {
+        var cases = new[]
+        {
+            (SwarmDataResourceKind.Secret, "/secrets/create"),
+            (SwarmDataResourceKind.Config, "/configs/create")
+        };
+        foreach ((SwarmDataResourceKind kind, string expectedTarget) in cases)
+        {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Json("""{"ID":"resource-1"}""", 201));
@@ -41,15 +50,18 @@ public sealed class DockerApiSwarmDataMutationTests
         Assert.Equal("app-settings", body.Value<string>("Name"));
         Assert.Equal("diagram", body["Labels"]!.Value<string>("owner"));
         Assert.Equal("한글=value", Encoding.UTF8.GetString(Convert.FromBase64String(body.Value<string>("Data")!)));
+        }
     }
 
-    [Theory]
-    [InlineData(SwarmDataResourceKind.Secret, "/secrets/secret%2Fone")]
-    [InlineData(SwarmDataResourceKind.Config, "/configs/secret%2Fone")]
-    public async Task RemoveDataResourceUsesKindAndEscapedIdentity(
-        SwarmDataResourceKind kind,
-        string expectedTarget)
+    private static async Task RemoveDataResourceUsesKindAndEscapedIdentity()
     {
+        var cases = new[]
+        {
+            (SwarmDataResourceKind.Secret, "/secrets/secret%2Fone"),
+            (SwarmDataResourceKind.Config, "/configs/secret%2Fone")
+        };
+        foreach ((SwarmDataResourceKind kind, string expectedTarget) in cases)
+        {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Empty(204));
@@ -58,6 +70,7 @@ public sealed class DockerApiSwarmDataMutationTests
         await service.RemoveSwarmDataResourceAsync(kind, "secret/one");
 
         Assert.Equal(("DELETE", expectedTarget), RequestIdentity(server.Requests[1]));
+        }
     }
 
     [Fact]
@@ -127,15 +140,15 @@ public sealed class DockerApiSwarmDataMutationTests
             {
                 ServiceId = "service-1",
                 Version = 11,
-                Constraints = PlacementLoadAndUpdateMapAndReplaceConstraintsExpectedValues1
+                Constraints = PlacementConstraintInput
             });
 
-        Assert.Equal(PlacementLoadAndUpdateMapAndReplaceConstraintsExpectedValues2, loaded.Constraints);
+        Assert.Equal(ExpectedLoadedConstraints, loaded.Constraints);
         Assert.Equal(12ul, updated.Version);
         Assert.Equal("/services/service-1/update?version=11", server.Requests[4].Target);
         JObject body = JObject.Parse(server.Requests[4].Body);
         Assert.Equal(
-            PlacementLoadAndUpdateMapAndReplaceConstraintsExpectedValues3,
+            ExpectedUpdatedConstraints,
             body["TaskTemplate"]!["Placement"]!["Constraints"]!.Values<string>());
         Assert.Equal("example/api:2", body["TaskTemplate"]!["ContainerSpec"]!.Value<string>("Image"));
     }

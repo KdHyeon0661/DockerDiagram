@@ -23,7 +23,7 @@ namespace DockerDiagram.Infrastructure
     /// 화면(ViewModel)을 대신하여 실제 도커 엔진(백엔드)과 직접 통신을 수행하는 핵심 서비스 클래스입니다.
     /// 로컬(Named Pipe/Socket) 접속뿐만 아니라 SSH 터널링을 통한 원격 서버 접속까지 모두 처리합니다.
     /// </summary>
-    public partial class DockerApiService : IDockerService
+    public partial class DockerApiService : IDockerService, IResidualCleanupSource
     {
         private static readonly TimeSpan DockerRequestTimeout = DockerConnectionTiming.RequestTimeout;
         private static readonly TimeSpan NamedPipeConnectTimeout = DockerConnectionTiming.NamedPipeConnectTimeout;
@@ -49,6 +49,45 @@ namespace DockerDiagram.Infrastructure
         private bool _disposedValue; // 중복 해제 방지 플래그
 
         public ConnectionProfile CurrentProfile { get; private set; }
+        public event Action<ResidualCleanupOperation>? ResidualCleanupReported;
+
+        private void ReportResidualContainerCleanup(
+            string containerId,
+            string containerName,
+            string description,
+            Exception exception)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            ResidualCleanupReported?.Invoke(new ResidualCleanupOperation
+            {
+                Origin = ResidualCleanupOrigin.TemporaryDockerOperation,
+                Description = description,
+                InitialFailureMessage = exception.GetBaseException().Message,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+                ConnectionProfileId = CurrentProfile.ProfileId,
+                ConnectionIdentity = ResidualCleanupConnectionIdentity.Create(CurrentProfile),
+                ConnectionName = CurrentProfile.Name,
+                ConnectionType = CurrentProfile.Type,
+                RuntimeKind = CurrentProfile.RuntimeKind,
+                Targets =
+                [
+                    new ResidualCleanupTarget
+                    {
+                        ResourceKind = ResidualCleanupResourceKind.Container,
+                        ResourceId = containerId,
+                        ResourceName = containerName,
+                        CreatedByOperation = true,
+                        State = DockerErrorClassifier.IsConflict(exception)
+                            ? ResidualCleanupState.Blocked
+                            : ResidualCleanupState.Failed,
+                        AttemptCount = 1,
+                        LastError = exception.GetBaseException().Message,
+                        LastAttemptedAtUtc = now
+                    }
+                ]
+            });
+        }
 
         private static readonly char[] separator = new[] { '\r', '\n' };
 
@@ -245,39 +284,51 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 특정 컨테이너의 상세 설정(네트워크, 볼륨 마운트, 환경변수 등)을 깊이 있게 조회합니다.
         /// </summary>
-        public async Task<ContainerInspectResponse> InspectContainerAsync(string containerId)
+        public async Task<ContainerInspectResponse> InspectContainerAsync(
+            string containerId,
+            CancellationToken cancellationToken = default)
         {
-            return await _client.Containers.InspectContainerAsync(containerId);
+            return await _client.Containers.InspectContainerAsync(containerId, cancellationToken);
         }
 
         /// <summary>
         /// 특정 볼륨의 상세 정보를 조회합니다.
         /// </summary>
-        public async Task<VolumeResponse> InspectVolumeAsync(string name)
+        public async Task<VolumeResponse> InspectVolumeAsync(
+            string name,
+            CancellationToken cancellationToken = default)
         {
-            return await _client.Volumes.InspectAsync(name);
+            return await _client.Volumes.InspectAsync(name, cancellationToken);
         }
 
         /// <summary>
         /// 특정 네트워크의 상세 정보를 조회합니다.
         /// </summary>
-        public async Task<NetworkResponse> InspectNetworkAsync(string networkId)
+        public async Task<NetworkResponse> InspectNetworkAsync(
+            string networkId,
+            CancellationToken cancellationToken = default)
         {
-            return await _client.Networks.InspectNetworkAsync(networkId);
+            return await _client.Networks.InspectNetworkAsync(networkId, cancellationToken);
         }
 
         /// <summary>
         /// 특정 볼륨을 마운트하여 사용하고 있는 컨테이너들의 이름 목록을 찾아 반환합니다.
         /// </summary>
-        public async Task<List<string>> GetContainersUsingVolumeAsync(string volumeName)
+        public async Task<List<string>> GetContainersUsingVolumeAsync(
+            string volumeName,
+            CancellationToken cancellationToken = default)
         {
-            var usage = await GetVolumeUsageDetailsAsync(volumeName);
+            var usage = await GetVolumeUsageDetailsAsync(volumeName, cancellationToken);
             return usage.Select(u => u.ContainerName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
 
-        public async Task<List<VolumeUsageInfo>> GetVolumeUsageDetailsAsync(string volumeName)
+        public async Task<List<VolumeUsageInfo>> GetVolumeUsageDetailsAsync(
+            string volumeName,
+            CancellationToken cancellationToken = default)
         {
-            var containers = await _client.Containers.ListContainersAsync(new ContainersListParameters { All = true });
+            var containers = await _client.Containers.ListContainersAsync(
+                new ContainersListParameters { All = true },
+                cancellationToken);
 
             var result = new List<VolumeUsageInfo>();
 
@@ -370,9 +421,14 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 지정된 컨테이너를 영구적으로 강제 삭제(Remove)합니다. 연결된 볼륨은 보호됩니다.
         /// </summary>
-        public async Task RemoveContainerAsync(string id)
+        public async Task RemoveContainerAsync(
+            string id,
+            CancellationToken cancellationToken = default)
         {
-            await _client.Containers.RemoveContainerAsync(id, new ContainerRemoveParameters { Force = true, RemoveVolumes = false });
+            await _client.Containers.RemoveContainerAsync(
+                id,
+                new ContainerRemoveParameters { Force = true, RemoveVolumes = false },
+                cancellationToken);
         }
 
         /// <summary>
@@ -452,7 +508,8 @@ namespace DockerDiagram.Infrastructure
             string name, string image, string tag, List<string> ports, List<string> envs, List<string> volumes,
             string restartPolicy, long memoryMb, double cpuCount,
             string command = "", bool tty = false, string networkName = "", Dictionary<string, string>? labels = null,
-            IProgress<ContainerCreationProgress>? progress = null) =>
+            IProgress<ContainerCreationProgress>? progress = null,
+            CancellationToken cancellationToken = default) =>
             CreateAndStartContainerAsync(
                 name,
                 image,
@@ -467,14 +524,38 @@ namespace DockerDiagram.Infrastructure
                 tty,
                 networkName,
                 labels,
-                progress);
+                progress,
+                cancellationToken);
 
-        public async Task<string> CreateAndStartContainerAsync(
+        public Task<string> CreateAndStartContainerAsync(
             string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts,
             string restartPolicy, long memoryMb, double cpuCount,
             string command = "", bool tty = false, string networkName = "", Dictionary<string, string>? labels = null,
-            IProgress<ContainerCreationProgress>? progress = null)
+            IProgress<ContainerCreationProgress>? progress = null,
+            CancellationToken cancellationToken = default) =>
+            CreateContainerCoreAsync(
+                name, image, tag, ports, envs, mounts, restartPolicy, memoryMb, cpuCount,
+                command, tty, networkName, labels, progress, startContainer: true, cancellationToken: cancellationToken);
+
+        public Task<string> CreateContainerAsync(
+            string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts,
+            string restartPolicy, long memoryMb, double cpuCount,
+            string command = "", bool tty = false, string networkName = "", Dictionary<string, string>? labels = null,
+            IProgress<ContainerCreationProgress>? progress = null,
+            CancellationToken cancellationToken = default) =>
+            CreateContainerCoreAsync(
+                name, image, tag, ports, envs, mounts, restartPolicy, memoryMb, cpuCount,
+                command, tty, networkName, labels, progress, startContainer: false, cancellationToken: cancellationToken);
+
+        private async Task<string> CreateContainerCoreAsync(
+            string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts,
+            string restartPolicy, long memoryMb, double cpuCount,
+            string command, bool tty, string networkName, Dictionary<string, string>? labels,
+            IProgress<ContainerCreationProgress>? progress,
+            bool startContainer,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             progress?.Report(new ContainerCreationProgress(
                 ContainerCreationPhase.Preparing,
                 "컨테이너 설정 준비 중",
@@ -494,25 +575,20 @@ namespace DockerDiagram.Infrastructure
                 {
                     if (string.IsNullOrWhiteSpace(p)) continue;
 
-                    var parts = p.Split(':');
-                    string hostPort = "0";
-                    string rawContainerPort = "";
-
-                    if (parts.Length >= 2)
-                    {
-                        hostPort = parts[0];
-                        rawContainerPort = parts[1];
-                    }
-                    else if (parts.Length == 1)
-                    {
-                        hostPort = "0";
-                        rawContainerPort = parts[0];
-                    }
-                    else continue;
+                    ParsePortBinding(p, out string hostIp, out string hostPort, out string rawContainerPort);
 
                     string containerPort = rawContainerPort.Contains('/') ? rawContainerPort : rawContainerPort + "/tcp";
                     exposedPorts[containerPort] = new EmptyStruct();
-                    portBindings[containerPort] = [new PortBinding { HostPort = hostPort }];
+                    if (!portBindings.TryGetValue(containerPort, out IList<PortBinding>? bindings))
+                    {
+                        bindings = [];
+                        portBindings[containerPort] = bindings;
+                    }
+                    bindings.Add(new PortBinding
+                    {
+                        HostIP = hostIp,
+                        HostPort = hostPort
+                    });
                 }
             }
 
@@ -561,14 +637,20 @@ namespace DockerDiagram.Infrastructure
                 ContainerCreationPhase.Creating,
                 "컨테이너 생성 중",
                 $"Docker 엔진이 '{safeContainerName}' 컨테이너를 생성하고 있습니다."));
-            var response = await _client.Containers.CreateContainerAsync(parameters);
+            var response = await _client.Containers.CreateContainerAsync(parameters, cancellationToken);
+            if (!startContainer)
+                return response.ID;
+
             try
             {
                 progress?.Report(new ContainerCreationProgress(
                     ContainerCreationPhase.Starting,
                     "컨테이너 시작 중",
                     $"컨테이너 {response.ID[..Math.Min(12, response.ID.Length)]}을(를) 시작하고 있습니다."));
-                await _client.Containers.StartContainerAsync(response.ID, new ContainerStartParameters());
+                await _client.Containers.StartContainerAsync(
+                    response.ID,
+                    new ContainerStartParameters(),
+                    cancellationToken);
                 progress?.Report(new ContainerCreationProgress(
                     ContainerCreationPhase.Started,
                     "컨테이너 시작 완료",
@@ -581,12 +663,18 @@ namespace DockerDiagram.Infrastructure
                 {
                     await _client.Containers.RemoveContainerAsync(
                         response.ID,
-                        new ContainerRemoveParameters { Force = true, RemoveVolumes = false });
+                        new ContainerRemoveParameters { Force = true, RemoveVolumes = false },
+                        CancellationToken.None);
                 }
                 catch (Exception cleanupException)
                 {
                     AppLog.Warning(
                         $"시작 실패 컨테이너 '{response.ID}' 정리 실패",
+                        cleanupException);
+                    ReportResidualContainerCleanup(
+                        response.ID,
+                        safeContainerName,
+                        "시작 실패 컨테이너 정리",
                         cleanupException);
                 }
                 throw;
@@ -638,7 +726,54 @@ namespace DockerDiagram.Infrastructure
             return result;
         }
 
-        private static List<string> ParseCommandArguments(string command)
+        private static void ParsePortBinding(
+            string value,
+            out string hostIp,
+            out string hostPort,
+            out string containerPort)
+        {
+            string input = value.Trim();
+            hostIp = string.Empty;
+            hostPort = "0";
+            containerPort = string.Empty;
+
+            if (input.StartsWith('['))
+            {
+                int closingBracket = input.IndexOf(']');
+                if (closingBracket <= 1 || closingBracket + 1 >= input.Length ||
+                    input[closingBracket + 1] != ':')
+                {
+                    throw new FormatException($"포트 바인딩의 IPv6 형식이 올바르지 않습니다: {value}");
+                }
+
+                hostIp = input[1..closingBracket];
+                input = input[(closingBracket + 2)..];
+            }
+
+            string[] parts = input.Split(':');
+            if (parts.Length == 1)
+            {
+                containerPort = parts[0];
+            }
+            else if (parts.Length == 2)
+            {
+                hostPort = string.IsNullOrWhiteSpace(parts[0]) ? "0" : parts[0].Trim();
+                containerPort = parts[1];
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(hostIp))
+                    hostIp = string.Join(":", parts[..^2]).Trim();
+                hostPort = string.IsNullOrWhiteSpace(parts[^2]) ? "0" : parts[^2].Trim();
+                containerPort = parts[^1];
+            }
+
+            containerPort = containerPort.Trim();
+            if (string.IsNullOrWhiteSpace(containerPort))
+                throw new FormatException($"컨테이너 포트가 비어 있습니다: {value}");
+        }
+
+        internal static List<string> ParseCommandArguments(string command)
         {
             var arguments = new List<string>();
             var current = new System.Text.StringBuilder();
@@ -778,12 +913,17 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 지정된 이름과 드라이버(기본값 local)를 사용하여 도커 엔진에 새로운 물리적 볼륨을 생성합니다.
         /// </summary>
-        public async Task CreateVolumeAsync(string name, string driver)
+        public async Task CreateVolumeAsync(
+            string name,
+            string driver,
+            CancellationToken cancellationToken = default)
         {
-            await CreateVolumeAsync(VolumeCreateOptions.Basic(name, driver));
+            await CreateVolumeAsync(VolumeCreateOptions.Basic(name, driver), cancellationToken);
         }
 
-        public async Task CreateVolumeAsync(VolumeCreateOptions options)
+        public async Task CreateVolumeAsync(
+            VolumeCreateOptions options,
+            CancellationToken cancellationToken = default)
         {
             await _client.Volumes.CreateAsync(new VolumesCreateParameters
             {
@@ -791,18 +931,25 @@ namespace DockerDiagram.Infrastructure
                 Driver = string.IsNullOrWhiteSpace(options.Driver) ? "local" : options.Driver,
                 Labels = options.Labels.Count > 0 ? options.Labels : null,
                 DriverOpts = options.DriverOptions.Count > 0 ? options.DriverOptions : null
-            });
+            }, cancellationToken);
         }
 
         /// <summary>
         /// 지정된 이름과 드라이버(기본값 bridge)를 사용하여 도커 엔진에 새로운 가상 네트워크 망을 생성하고 고유 ID를 반환합니다.
         /// </summary>
-        public async Task<string> CreateNetworkAsync(string name, string driver)
+        public async Task<string> CreateNetworkAsync(
+            string name,
+            string driver,
+            CancellationToken cancellationToken = default)
         {
-            return await CreateNetworkAsync(NetworkCreateOptions.Basic(name, driver));
+            return await CreateNetworkAsync(
+                NetworkCreateOptions.Basic(name, driver),
+                cancellationToken);
         }
 
-        public async Task<string> CreateNetworkAsync(NetworkCreateOptions options)
+        public async Task<string> CreateNetworkAsync(
+            NetworkCreateOptions options,
+            CancellationToken cancellationToken = default)
         {
             var response = await _client.Networks.CreateNetworkAsync(new NetworksCreateParameters
             {
@@ -830,7 +977,7 @@ namespace DockerDiagram.Infrastructure
                 ]
             }
                     : null
-            });
+            }, cancellationToken);
             return response.ID;
         }
 
@@ -1038,7 +1185,10 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 지정된 이름의 도커 볼륨을 영구적으로 삭제합니다.
         /// </summary>
-        public async Task RemoveVolumeAsync(string name, bool force = false)
+        public async Task RemoveVolumeAsync(
+            string name,
+            bool force = false,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(name))
                 throw new ArgumentException("Volume name is required.", nameof(name));
@@ -1047,7 +1197,8 @@ namespace DockerDiagram.Infrastructure
             {
                 await MakeRawDockerRequestAsync(
                     HttpMethod.Delete,
-                    $"volumes/{Uri.EscapeDataString(name.Trim())}?force={force.ToString().ToLowerInvariant()}");
+                    $"volumes/{Uri.EscapeDataString(name.Trim())}?force={force.ToString().ToLowerInvariant()}",
+                    cancellationToken: cancellationToken);
             }
             finally
             {
@@ -1058,20 +1209,22 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 지정된 ID의 가상 네트워크 망을 도커 엔진에서 영구적으로 삭제합니다.
         /// </summary>
-        public async Task RemoveNetworkAsync(string id)
+        public async Task RemoveNetworkAsync(
+            string id,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(id))
                 throw new ArgumentException("Network ID or name is required.", nameof(id));
 
             string networkId = id.Trim();
-            var network = await _client.Networks.InspectNetworkAsync(networkId);
+            var network = await _client.Networks.InspectNetworkAsync(networkId, cancellationToken);
             if (DockerNetworkSafety.IsProtected(network.Name, network.Ingress == true))
             {
                 throw new InvalidOperationException(
                     $"Network '{network.Name}' is managed by Docker and cannot be deleted here.");
             }
 
-            await _client.Networks.DeleteNetworkAsync(networkId);
+            await _client.Networks.DeleteNetworkAsync(networkId, cancellationToken);
         }
 
         /// <summary>
@@ -1202,7 +1355,11 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 특정 컨테이너를 지정된 가상 네트워크 망에 연결(편입)시킵니다. 필요시 정적 IP를 할당할 수 있습니다.
         /// </summary>
-        public async Task ConnectNetworkAsync(string networkId, string containerId, ContainerNetworkOptions? options = null)
+        public async Task ConnectNetworkAsync(
+            string networkId,
+            string containerId,
+            ContainerNetworkOptions? options = null,
+            CancellationToken cancellationToken = default)
         {
             try
             {
@@ -1225,7 +1382,7 @@ namespace DockerDiagram.Infrastructure
                     };
                 }
 
-                await _client.Networks.ConnectNetworkAsync(networkId, config);
+                await _client.Networks.ConnectNetworkAsync(networkId, config, cancellationToken);
 
             }
             catch (DockerApiException ex)
@@ -1243,13 +1400,16 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 특정 컨테이너를 지정된 가상 네트워크 망에서 강제로 연결 해제시킵니다.
         /// </summary>
-        public async Task DisconnectNetworkAsync(string networkId, string containerId)
+        public async Task DisconnectNetworkAsync(
+            string networkId,
+            string containerId,
+            CancellationToken cancellationToken = default)
         {
             await _client.Networks.DisconnectNetworkAsync(networkId, new NetworkDisconnectParameters
             {
                 Container = containerId,
                 Force = true
-            });
+            }, cancellationToken);
         }
 
         private class SyncProgress<T> : IProgress<T>
@@ -1458,6 +1618,11 @@ namespace DockerDiagram.Infrastructure
                 {
                     // 시작 실패의 원래 예외를 유지하되, 남은 컨테이너는 진단 가능하게 기록합니다.
                     AppLog.Warning($"시작에 실패한 교체 컨테이너 정리 실패: {response.ID}", cleanupException);
+                    ReportResidualContainerCleanup(
+                        response.ID,
+                        safeContainerName,
+                        "시작 실패 교체 컨테이너 정리",
+                        cleanupException);
                 }
 
                 throw;
@@ -1823,10 +1988,10 @@ namespace DockerDiagram.Infrastructure
                 memoryMb: 0,
                 cpuCount: 0,
                 command: "sleep 300", // 복사하는 동안 컨테이너가 죽지 않도록 300초 대기
-                tty: false
+                tty: false,
+                cancellationToken: cancellationToken
             );
 
-            bool backupSucceeded = false;
             try
             {
                 // 3. 컨테이너 내부의 /backup_data 폴더 자체를 TAR 스트림으로 가져와서 로컬 파일로 저장
@@ -1840,7 +2005,6 @@ namespace DockerDiagram.Infrastructure
                 {
                     await archiveStream.CopyToAsync(fileStream, cancellationToken);
                 }
-                backupSucceeded = true;
             }
             finally
             {
@@ -1853,9 +2017,14 @@ namespace DockerDiagram.Infrastructure
                         new ContainerRemoveParameters { Force = true },
                         cleanupTimeout.Token);
                 }
-                catch (Exception cleanupException) when (!backupSucceeded)
+                catch (Exception cleanupException)
                 {
                     AppLog.Warning($"볼륨 백업 임시 컨테이너 정리 실패: {containerId}", cleanupException);
+                    ReportResidualContainerCleanup(
+                        containerId,
+                        tempContainerName,
+                        "볼륨 백업 임시 컨테이너 정리",
+                        cleanupException);
                 }
             }
         }
@@ -1889,10 +2058,10 @@ namespace DockerDiagram.Infrastructure
                 memoryMb: 0,
                 cpuCount: 0,
                 command: "sleep 300",
-                tty: false
+                tty: false,
+                cancellationToken: cancellationToken
             );
 
-            bool restoreSucceeded = false;
             try
             {
                 // 로컬의 .tar 파일을 읽어서 컨테이너 내부의 볼륨 마운트 경로(/backup_data)에 압축 해제하며 덮어쓰기
@@ -1904,7 +2073,6 @@ namespace DockerDiagram.Infrastructure
                         AllowOverwriteDirWithFile = true
                     }, fs, cancellationToken);
                 }
-                restoreSucceeded = true;
             }
             finally
             {
@@ -1917,9 +2085,14 @@ namespace DockerDiagram.Infrastructure
                         new ContainerRemoveParameters { Force = true },
                         cleanupTimeout.Token);
                 }
-                catch (Exception cleanupException) when (!restoreSucceeded)
+                catch (Exception cleanupException)
                 {
                     AppLog.Warning($"볼륨 복원 임시 컨테이너 정리 실패: {containerId}", cleanupException);
+                    ReportResidualContainerCleanup(
+                        containerId,
+                        tempContainerName,
+                        "볼륨 복원 임시 컨테이너 정리",
+                        cleanupException);
                 }
             }
         }

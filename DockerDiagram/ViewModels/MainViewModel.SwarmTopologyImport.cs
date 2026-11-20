@@ -32,6 +32,10 @@ namespace DockerDiagram.ViewModels
             serviceNode.SwarmDiagramManagesPublishedPorts = topology.PublishedPorts.Count > 0;
             serviceNode.SwarmDiagramManagesMounts = topology.Mounts.Any(mount => mount.Kind == SwarmMountKind.Volume);
             serviceNode.SwarmDiagramManagesNetworks = topology.Networks.Count > 0;
+            serviceNode.SwarmDiagramManagesSecrets = topology.DataReferences.Any(reference =>
+                reference.Kind == SwarmDataResourceKind.Secret);
+            serviceNode.SwarmDiagramManagesConfigs = topology.DataReferences.Any(reference =>
+                reference.Kind == SwarmDataResourceKind.Config);
             serviceNode.IsSwarmDiagramDirty = false;
 
             if (warnings.Count > 0)
