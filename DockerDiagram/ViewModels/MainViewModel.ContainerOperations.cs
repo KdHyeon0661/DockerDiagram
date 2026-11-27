@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Docker.DotNet.Models;
 using DockerDiagram.ApplicationServices;
+using System.Windows;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Diagram;
@@ -22,7 +23,7 @@ namespace DockerDiagram.ViewModels
         private const double GroupNodeTopInset = 40;
         private const double GroupNodeVerticalGap = 20;
 
-        public async Task CreateNewContainerNodeAsync(string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts, string restartPolicy, long memoryMb, double cpuCount, double x, double y, string networkName = DockerNetworkSafety.Bridge, string command = "", bool tty = false, string? regUser = null, string? regPass = null, string? regServer = null, SheetViewModel? targetSheet = null, bool forceImmediateDockerMutation = false)
+        public async Task CreateNewContainerNodeAsync(string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts, string restartPolicy, long memoryMb, double cpuCount, double x, double y, string networkName = DockerNetworkSafety.Bridge, string command = "", bool tty = false, string? regUser = null, string? regPass = null, string? regServer = null, SheetViewModel? targetSheet = null, bool forceImmediateDockerMutation = false, DockerNetworkGroup? selectedRuntimeNetwork = null)
         {
             SheetViewModel? creationSheet = targetSheet ?? ActiveSheet;
             if (creationSheet == null) return;
@@ -48,6 +49,7 @@ namespace DockerDiagram.ViewModels
 
             bool deferDockerMutation = !forceImmediateDockerMutation &&
                                        ShouldDeferDiagramResourceMutation(creationSheet);
+            using IDisposable? runtimeMutation = deferDockerMutation ? null : creationSheet.BeginRuntimeMutation();
             string? resolvedName = await _resourceNames.ResolveContainerNameAsync(
                 creationSheet,
                 containerService,
@@ -92,7 +94,8 @@ namespace DockerDiagram.ViewModels
                     x,
                     y,
                     networkName,
-                    historyBefore);
+                    historyBefore,
+                    selectedRuntimeNetwork);
                 return;
             }
 
@@ -106,24 +109,37 @@ namespace DockerDiagram.ViewModels
             ExistingVolumeSnapshot existingVolumes = await GetExistingVolumeNamesAsync(volumeService);
 
             GroupViewModel? targetGroup = null;
+            string networkMode = networkName;
 
             if (DockerNetworkSafety.ShouldCreateDiagramGroup(networkName))
             {
-                targetGroup = creationSheet.Groups.FirstOrDefault(g => g.Type == GroupType.Network && g.Title == networkName);
+                DockerNetworkGroup? existingNetwork;
+                try
+                {
+                    var networks = await networkService.GetNetworksAsync();
+                    existingNetwork = selectedRuntimeNetwork == null
+                        ? DockerNetworkSafety.ResolveSelection(networks, networkName)
+                        : networks.FirstOrDefault(network =>
+                            string.Equals(network.Id, selectedRuntimeNetwork.Id, StringComparison.OrdinalIgnoreCase));
+                }
+                catch (Exception ex)
+                {
+                    _dialogService.ShowError(ex.GetBaseException().Message, "네트워크 조회 실패");
+                    return;
+                }
+                if (existingNetwork != null)
+                    targetGroup = creationSheet.Groups.FirstOrDefault(group =>
+                        string.Equals(group.DockerNetworkId, existingNetwork.Id, StringComparison.OrdinalIgnoreCase));
+                if (selectedRuntimeNetwork != null && existingNetwork == null)
+                {
+                    _dialogService.ShowError("선택한 Docker 네트워크 ID를 다시 찾을 수 없습니다.", "네트워크 조회 실패");
+                    return;
+                }
 
                 if (targetGroup == null)
                 {
-                    DockerNetworkGroup? existingNetwork = null;
-                    try
-                    {
-                        existingNetwork = (await networkService.GetNetworksAsync())
-                            .FirstOrDefault(network => string.Equals(network.Name, networkName, StringComparison.OrdinalIgnoreCase));
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLog.Warning("기존 네트워크 소유권 조회 실패", ex);
-                    }
-                    targetGroup = new GroupViewModel(x, y, 220, 150, networkService, _dialogService, networkName, GroupType.Network)
+                    targetGroup = new GroupViewModel(x, y, 220, 150, networkService, _dialogService,
+                        existingNetwork?.Name ?? networkName, GroupType.Network)
                     {
                         Id = existingNetwork?.Id ?? string.Empty,
                         Driver = string.IsNullOrWhiteSpace(existingNetwork?.Driver) ? DockerNetworkSafety.Bridge : existingNetwork.Driver,
@@ -160,9 +176,10 @@ namespace DockerDiagram.ViewModels
                             if (!DockerErrorClassifier.IsConflict(ex))
                                 throw;
 
-                            DockerNetworkGroup? racedNetwork = (await networkService.GetNetworksAsync())
-                                .FirstOrDefault(network => string.Equals(network.Name, networkName, StringComparison.OrdinalIgnoreCase));
-                            targetGroup.Id = racedNetwork?.Id ?? string.Empty;
+                            DockerNetworkGroup racedNetwork = DockerNetworkSafety.ResolveSelection(
+                                await networkService.GetNetworksAsync(), networkName)
+                                ?? throw new InvalidOperationException("생성 충돌이 발생한 네트워크의 Docker ID를 확인할 수 없습니다.", ex);
+                            targetGroup.Id = racedNetwork.Id;
                             targetGroup.RuntimeResourceId = targetGroup.Id;
                             targetGroup.ResourceOwnership = DiagramResourceOwnership.ExternalReference;
                             targetGroup.ResourceSyncState = DiagramResourceSyncState.Synchronized;
@@ -174,6 +191,9 @@ namespace DockerDiagram.ViewModels
                     }
                 }
 
+                networkMode = targetGroup.DockerNetworkId;
+                if (string.IsNullOrWhiteSpace(networkMode))
+                    throw new InvalidOperationException("컨테이너에 연결할 네트워크의 Docker ID가 없습니다.");
                 (x, y) = GetNextNodePositionInGroup(targetGroup);
             }
 
@@ -214,7 +234,8 @@ namespace DockerDiagram.ViewModels
                     regPass,
                     regServer,
                     creationSheet,
-                    forceImmediateDockerMutation);
+                    forceImmediateDockerMutation,
+                    selectedRuntimeNetwork);
             };
 
             try
@@ -295,7 +316,7 @@ namespace DockerDiagram.ViewModels
                 });
                 string containerId = await containerService.CreateAndStartContainerAsync(
                     name, image, tag, safePorts, safeEnvs, safeMounts, restartPolicy, memoryMb, cpuCount,
-                    command, tty, networkName,
+                    command, tty, networkMode,
                     labels: new Dictionary<string, string>
                     {
                         ["com.dockerdiagram.managed"] = "true",
@@ -323,7 +344,7 @@ namespace DockerDiagram.ViewModels
                 node.ContainerTty = tty;
                 node.ContainerMemoryMb = memoryMb;
                 node.ContainerCpuCount = cpuCount;
-                node.ContainerNetworkMode = networkName;
+                node.ContainerNetworkMode = networkMode;
                 node.ClearCreationFailure();
                 node.SetDockerConnection(true);
                 node.StatusColor = StatusColors.Progress;
@@ -354,7 +375,7 @@ namespace DockerDiagram.ViewModels
                     if (string.IsNullOrWhiteSpace(mount.Source)) continue;
 
                     bool alreadyIncluded = namedVolumesToDraw.Any(candidate =>
-                        string.Equals(candidate.VolumeName, mount.Source, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(candidate.VolumeName, mount.Source, StringComparison.Ordinal) &&
                         string.Equals(candidate.MountPath, mount.Target, StringComparison.Ordinal));
                     if (!alreadyIncluded)
                         namedVolumesToDraw.Add((mount.Source, mount.Target));
@@ -368,7 +389,7 @@ namespace DockerDiagram.ViewModels
                     var existingVolNode = creationSheet.Nodes.FirstOrDefault(n =>
                         n.Type == NodeType.Volume &&
                         (string.Equals(n.Name, volName, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(n.EffectiveVolumeName, volName, StringComparison.OrdinalIgnoreCase)));
+                         string.Equals(n.DockerVolumeIdentity, volName, StringComparison.Ordinal)));
                     NodeViewModel targetVolNode;
 
                     if (existingVolNode != null) targetVolNode = existingVolNode;
@@ -452,8 +473,19 @@ namespace DockerDiagram.ViewModels
             double x,
             double y,
             string networkName,
-            DiagramHistoryService.DiagramState historyBefore)
+            DiagramHistoryService.DiagramState historyBefore,
+            DockerNetworkGroup? selectedRuntimeNetwork = null)
         {
+            GroupViewModel? targetGroup;
+            try
+            {
+                targetGroup = FindContainerDesignNetwork(sheet, networkName);
+            }
+            catch (InvalidOperationException ex)
+            {
+                _dialogService.ShowError(ex.Message, "네트워크 선택");
+                return;
+            }
             var node = DiagramNodeFactory.CreateContainer(
                 sheet.DockerService,
                 sheet.DockerService,
@@ -488,8 +520,7 @@ namespace DockerDiagram.ViewModels
             {
                 bool exists = sheet.Nodes.Any(existing =>
                     existing.Type == NodeType.Volume &&
-                    (string.Equals(existing.Name, mount.Source, StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(existing.EffectiveVolumeName, mount.Source, StringComparison.OrdinalIgnoreCase)));
+                    string.Equals(existing.MountVolumeName, mount.Source, StringComparison.Ordinal));
                 if (exists)
                     continue;
 
@@ -519,9 +550,9 @@ namespace DockerDiagram.ViewModels
 
             if (DockerNetworkSafety.ShouldCreateDiagramGroup(networkName))
             {
-                GroupViewModel? group = sheet.Groups.FirstOrDefault(candidate =>
-                    candidate.Type == GroupType.Network &&
-                    string.Equals(candidate.DockerNetworkName, networkName, StringComparison.OrdinalIgnoreCase));
+                GroupViewModel? group = targetGroup;
+                if (group == null && selectedRuntimeNetwork != null)
+                    group = sheet.PlaceObservedDockerNetwork(selectedRuntimeNetwork, new Rect(x, y, 300, 200));
                 if (group == null)
                 {
                     group = new GroupViewModel(
@@ -556,6 +587,24 @@ namespace DockerDiagram.ViewModels
                 affectsDocker: false);
         }
 
+        internal static GroupViewModel? FindContainerDesignNetwork(SheetViewModel sheet, string selection)
+        {
+            if (string.IsNullOrWhiteSpace(selection))
+                return null;
+            var groups = sheet.Groups.Where(group => group.Type == GroupType.Network).ToArray();
+            GroupViewModel? selected = groups.FirstOrDefault(group =>
+                string.Equals(group.DockerNetworkId, selection, StringComparison.OrdinalIgnoreCase))
+                ?? groups.FirstOrDefault(group => string.Equals(group.NetworkOptionsKey, selection, StringComparison.Ordinal));
+            if (selected != null || !DockerNetworkSafety.ShouldCreateDiagramGroup(selection))
+                return selected;
+
+            var drafts = groups.Where(group => group.IsDraft &&
+                string.Equals(group.DockerNetworkName, selection, StringComparison.Ordinal)).Take(2).ToArray();
+            if (drafts.Length > 1)
+                throw new InvalidOperationException($"'{selection}' 이름의 네트워크 설계가 여러 개 있습니다.");
+            return drafts.SingleOrDefault();
+        }
+
         private readonly record struct ExistingVolumeSnapshot(HashSet<string> Names, bool IsReliable);
 
         private static void ApplyNewVolumeOwnership(
@@ -567,12 +616,11 @@ namespace DockerDiagram.ViewModels
             foreach (string volumeName in mounts
                          .Where(mount => mount.Kind == MountKind.Volume && !string.IsNullOrWhiteSpace(mount.Source))
                          .Select(mount => mount.Source)
-                         .Distinct(StringComparer.OrdinalIgnoreCase))
+                         .Distinct(StringComparer.Ordinal))
             {
                 NodeViewModel? volumeNode = sheet.Nodes.FirstOrDefault(candidate =>
                     candidate.Type == NodeType.Volume &&
-                    (string.Equals(candidate.Name, volumeName, StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(candidate.EffectiveVolumeName, volumeName, StringComparison.OrdinalIgnoreCase)));
+                    string.Equals(candidate.DockerVolumeIdentity, volumeName, StringComparison.Ordinal));
                 if (volumeNode == null || volumeNodesBeforeCreation.Contains(volumeNode))
                     continue;
 
@@ -599,14 +647,14 @@ namespace DockerDiagram.ViewModels
                 HashSet<string> names = (await volumeService.GetVolumesAsync())
                     .Select(volume => volume.Name)
                     .Where(name => !string.IsNullOrWhiteSpace(name))
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    .ToHashSet(StringComparer.Ordinal);
                 return new ExistingVolumeSnapshot(names, IsReliable: true);
             }
             catch (Exception ex)
             {
                 AppLog.Warning("기존 볼륨 소유권 조회 실패", ex);
                 return new ExistingVolumeSnapshot(
-                    new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                    new HashSet<string>(StringComparer.Ordinal),
                     IsReliable: false);
             }
         }
@@ -757,14 +805,18 @@ namespace DockerDiagram.ViewModels
                 progress?.Report(line);
         }
 
-        private static string ExtractDockerContainerId(string standardOutput)
-        {
-            var matches = DockerContainerIdRegex().Matches(standardOutput ?? string.Empty);
+        private const string CliCreationLabel = "com.dockerdiagram.cli-creation";
 
-            return matches.Count == 0
-                ? string.Empty
-                : matches[^1].Value.Trim();
+        internal static DockerContainer? MatchCliCreatedContainer(IEnumerable<DockerContainer> containers, string creationId)
+        {
+            var matches = containers.Where(container =>
+                    !string.IsNullOrWhiteSpace(container.Id) &&
+                    container.Labels.TryGetValue(CliCreationLabel, out string? label) &&
+                    string.Equals(label, creationId, StringComparison.Ordinal))
+                .Take(2).ToArray();
+            return matches.Length == 1 ? matches[0] : null;
         }
+
         public async Task ProcessCliCommandAsync(string cliCommand, double x, double y, SheetViewModel? targetSheet = null)
         {
             SheetViewModel? creationSheet = targetSheet ?? ActiveSheet;
@@ -852,8 +904,7 @@ namespace DockerDiagram.ViewModels
             if (DockerNetworkSafety.ShouldCreateDiagramGroup(networkName))
             {
                 var existingNetworks = await networkService.GetNetworksAsync();
-                cliNetwork = existingNetworks.FirstOrDefault(network =>
-                    string.Equals(network.Name, networkName, StringComparison.OrdinalIgnoreCase));
+                cliNetwork = DockerNetworkSafety.ResolveSelection(existingNetworks, networkName);
                 if (cliNetwork == null)
                 {
                     _dialogService.ShowError($"명령어 실행 실패!\n\n도커 엔진에 '{networkName}' 네트워크가 존재하지 않습니다.\n먼저 해당 네트워크를 생성한 후 다시 시도해 주세요.", "네트워크 없음");
@@ -873,7 +924,7 @@ namespace DockerDiagram.ViewModels
                       string.Equals(group.Id, cliNetwork!.Id, StringComparison.OrdinalIgnoreCase))));
                 if (targetGroup == null)
                 {
-                    targetGroup = new GroupViewModel(x, y, 220, 150, networkService, _dialogService, networkName, GroupType.Network)
+                    targetGroup = new GroupViewModel(x, y, 220, 150, networkService, _dialogService, cliNetwork!.Name, GroupType.Network)
                     {
                         Id = cliNetwork!.Id,
                         Driver = string.IsNullOrWhiteSpace(cliNetwork.Driver) ? DockerNetworkSafety.Bridge : cliNetwork.Driver,
@@ -922,6 +973,8 @@ namespace DockerDiagram.ViewModels
 
             try
             {
+                string creationId = Guid.NewGuid().ToString("N");
+                tokens.InsertRange(2, ["--label", $"{CliCreationLabel}={creationId}"]);
                 var cliTracker = new DockerCliPullProgressTracker();
                 var cliProgress = new Progress<string>(line =>
                 {
@@ -971,17 +1024,11 @@ namespace DockerDiagram.ViewModels
                     NodeOperationPhase.Synchronizing,
                     "컨테이너 정보 확인 중",
                     detail: "Docker 명령이 완료되었습니다. 생성된 컨테이너 ID와 실제 실행 상태를 확인합니다.");
-                string outputContainerId = ExtractDockerContainerId(execution.StandardOutput);
                 DockerContainer? realContainer = null;
                 for (int attempt = 0; attempt < 5 && realContainer == null; attempt++)
                 {
                     var allContainers = await containerService.GetContainersAsync();
-                    realContainer = allContainers.FirstOrDefault(container =>
-                        (!string.IsNullOrWhiteSpace(outputContainerId) &&
-                         (container.Id.Equals(outputContainerId, StringComparison.OrdinalIgnoreCase) ||
-                          container.Id.StartsWith(outputContainerId, StringComparison.OrdinalIgnoreCase) ||
-                          outputContainerId.StartsWith(container.Id, StringComparison.OrdinalIgnoreCase))) ||
-                        container.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                    realContainer = MatchCliCreatedContainer(allContainers, creationId);
 
                     if (realContainer == null)
                         await Task.Delay(ContainerCreationTiming.PullProgressPollInterval, LifetimeToken);
@@ -1371,9 +1418,6 @@ namespace DockerDiagram.ViewModels
 
         [System.Text.RegularExpressions.GeneratedRegex("\"[^\"]*\"|'[^']*'|\\S+")]
         private static partial System.Text.RegularExpressions.Regex DockerCliTokenRegex();
-
-        [System.Text.RegularExpressions.GeneratedRegex(@"(?im)^[0-9a-f]{12,64}\s*$")]
-        private static partial System.Text.RegularExpressions.Regex DockerContainerIdRegex();
 
         [System.Text.RegularExpressions.GeneratedRegex(@"[^a-zA-Z0-9_.-]")]
         private static partial System.Text.RegularExpressions.Regex InvalidDockerObjectNameCharacterRegex();

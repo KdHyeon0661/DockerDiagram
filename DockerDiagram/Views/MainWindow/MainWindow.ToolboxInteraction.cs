@@ -240,7 +240,8 @@ namespace DockerDiagram
                                             dlg.Ports, dlg.EnvVars,
                                             dlg.Mounts, dlg.RestartPolicy, dlg.MemoryMb, dlg.CpuCount, defaultX, defaultY,
                                             selectedNetwork, dlg.Command, dlg.IsInteractive,
-                                            dlg.RegUser, dlg.RegPass, dlg.RegServer);
+                                            dlg.RegUser, dlg.RegPass, dlg.RegServer,
+                                            selectedRuntimeNetwork: dlg.SelectedDockerNetwork);
                                     }
                                     else if (dlg.SelectedCreationMode == 1) // 2. [💻 명령어로 생성 (CLI)] 탭
                                     {
@@ -369,7 +370,8 @@ namespace DockerDiagram
                                     await vm.CreateNewContainerNodeAsync(dlg.ContainerName, imageReference.Repository, imageReference.Tag,
                                         dlg.Ports, dlg.EnvVars, dlg.Mounts, dlg.RestartPolicy, dlg.MemoryMb, dlg.CpuCount, snapX, snapY,
                                         selectedNetwork, dlg.Command, dlg.IsInteractive,
-                                        dlg.RegUser, dlg.RegPass, dlg.RegServer);
+                                        dlg.RegUser, dlg.RegPass, dlg.RegServer,
+                                        selectedRuntimeNetwork: dlg.SelectedDockerNetwork);
                                 }
                                 else if (dlg.SelectedCreationMode == 1) // 2. [💻 명령어로 생성 (CLI)] 탭
                                 {
@@ -492,18 +494,30 @@ namespace DockerDiagram
                 dialog,
                 node.X,
                 node.Y);
-            if (DockerNetworkSafety.ShouldCreateDiagramGroup(selectedNetwork) &&
-                !sheet.Groups.Any(group =>
-                    group.Type == GroupType.Network &&
-                    string.Equals(group.DockerNetworkName, selectedNetwork, StringComparison.OrdinalIgnoreCase)))
+            GroupViewModel? targetGroup;
+            try
             {
-                await ViewModel.CreateNewNetworkGroupAsync(
-                    NetworkCreateOptions.Basic(selectedNetwork, DockerNetworkSafety.Bridge),
-                    Math.Max(0, node.X - 60),
-                    Math.Max(0, node.Y - 70),
-                    360,
-                    240,
-                    sheet);
+                targetGroup = MainViewModel.FindContainerDesignNetwork(sheet, selectedNetwork);
+                if (targetGroup == null && DockerNetworkSafety.ShouldCreateDiagramGroup(selectedNetwork))
+                {
+                    var bounds = new Rect(Math.Max(0, node.X - 60), Math.Max(0, node.Y - 70), 360, 240);
+                    if (dialog.SelectedDockerNetwork is { } runtimeNetwork)
+                    {
+                        targetGroup = sheet.PlaceObservedDockerNetwork(runtimeNetwork, bounds);
+                    }
+                    else
+                    {
+                        await ViewModel.CreateNewNetworkGroupAsync(
+                            NetworkCreateOptions.Basic(selectedNetwork, DockerNetworkSafety.Bridge),
+                            bounds.X, bounds.Y, bounds.Width, bounds.Height, sheet);
+                        targetGroup = MainViewModel.FindContainerDesignNetwork(sheet, selectedNetwork);
+                    }
+                }
+            }
+            catch (InvalidOperationException ex)
+            {
+                _dialogService.ShowError(ex.Message, "네트워크 선택");
+                return;
             }
 
             node.Name = dialog.ContainerName;
@@ -524,13 +538,10 @@ namespace DockerDiagram
                          .Where(group => group.Type == GroupType.Network && group.ContainedNodes.Contains(node))
                          .ToArray())
             {
-                if (!string.Equals(group.DockerNetworkName, selectedNetwork, StringComparison.OrdinalIgnoreCase))
+                if (!ReferenceEquals(group, targetGroup))
                     await group.RemoveNodeAsync(node, isRestoring: true);
             }
 
-            GroupViewModel? targetGroup = sheet.Groups.FirstOrDefault(group =>
-                group.Type == GroupType.Network &&
-                string.Equals(group.DockerNetworkName, selectedNetwork, StringComparison.OrdinalIgnoreCase));
             if (targetGroup != null)
                 await targetGroup.AddNodeAsync(node, isRestoring: true);
 

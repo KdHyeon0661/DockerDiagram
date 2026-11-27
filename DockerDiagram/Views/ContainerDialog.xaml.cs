@@ -42,6 +42,7 @@ namespace DockerDiagram.Views
         private readonly HashSet<string> _autoAppliedVolumes = new(StringComparer.OrdinalIgnoreCase);
         private string _autoAppliedCommand = string.Empty;
         private IReadOnlyList<string>? _validatedEnvironmentVariables;
+        private readonly bool _allowImmediateOperations;
         private bool _isDraftEditMode;
 
         // =====================================
@@ -63,7 +64,10 @@ namespace DockerDiagram.Views
             set => txtImage.Text = value;
         }
 
-        public string SelectedNetwork => cmbNetwork.Text.Trim();
+        public string SelectedNetwork => SelectedDockerNetwork?.Id ?? cmbNetwork.Text.Trim();
+        internal DockerNetworkGroup? SelectedDockerNetwork =>
+            cmbNetwork.SelectedItem is ComboBoxItem { Tag: DockerNetworkGroup network, Content: string caption } &&
+            string.Equals(cmbNetwork.Text, caption, StringComparison.Ordinal) ? network : null;
         public bool IsInteractive => chkInteractive.IsChecked == true;
         public string Command => txtCommand.Text.Trim();
 
@@ -110,6 +114,7 @@ namespace DockerDiagram.Views
             ConnectionProfile? connectionProfile = null,
             bool allowImmediateOperations = true)
         {
+            _allowImmediateOperations = allowImmediateOperations;
             InitializeComponent();
             _dialogService = dialogService;
             _imageService = dockerService;
@@ -118,7 +123,7 @@ namespace DockerDiagram.Views
             if (!allowImmediateOperations)
             {
                 CliTab.IsEnabled = false;
-                CliTab.ToolTip = "Docker가 오프라인이거나 시트가 동기화 관리 중일 때는 즉시 실행을 사용할 수 없습니다.";
+                CliTab.ToolTip = "Docker가 연결된 동기화 시트에서 사용할 수 있습니다.";
                 DockerfileTab.IsEnabled = false;
                 DockerfileTab.ToolTip = CliTab.ToolTip;
             }
@@ -185,6 +190,7 @@ namespace DockerDiagram.Views
 
         private void UpdateCreationModePresentation()
         {
+            btnOk.IsEnabled = _isDraftEditMode || _allowImmediateOperations;
             if (_isDraftEditMode)
             {
                 btnOk.Content = "설정 적용";
@@ -203,8 +209,10 @@ namespace DockerDiagram.Views
                     ModeDescriptionText.Text = "Dockerfile을 즉시 빌드하고 Docker에 컨테이너를 생성합니다. 실행 전 확인 창이 표시됩니다.";
                     break;
                 default:
-                    btnOk.Content = "시트에 추가";
-                    ModeDescriptionText.Text = "로컬 설계로 추가하며 Docker는 즉시 변경하지 않습니다.";
+                    btnOk.Content = "생성 및 시작";
+                    ModeDescriptionText.Text = _allowImmediateOperations
+                        ? "입력한 설정으로 Docker에 컨테이너를 생성하고 시작합니다."
+                        : "Docker가 연결된 동기화 시트에서 컨테이너를 생성할 수 있습니다.";
                     break;
             }
         }
@@ -361,7 +369,7 @@ namespace DockerDiagram.Views
         private async Task RefreshNetworkChoicesAsync(string? networkToSelect = null)
         {
             string requestedNetwork = string.IsNullOrWhiteSpace(networkToSelect)
-                ? cmbNetwork.Text.Trim()
+                ? SelectedNetwork
                 : networkToSelect.Trim();
 
             if (_networkService == null)
@@ -384,27 +392,27 @@ namespace DockerDiagram.Views
             try
             {
                 var networks = await _networkService.GetNetworksAsync();
-                var names = networks
-                    .Select(network => string.IsNullOrWhiteSpace(network.Name) ? network.Id : network.Name)
-                    .Where(DockerNetworkSafety.IsUserSelectable)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(name => string.Equals(name, DockerNetworkSafety.Bridge, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
-                    .ThenBy(name => name, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-
-                if (!names.Contains(DockerNetworkSafety.Bridge, StringComparer.OrdinalIgnoreCase))
-                    names.Insert(0, DockerNetworkSafety.Bridge);
-                names.Add(DockerNetworkSafety.Host);
-                names.Add(DockerNetworkSafety.None);
-
                 cmbNetwork.Items.Clear();
-                foreach (string name in names)
-                    cmbNetwork.Items.Add(name);
-
-                cmbNetwork.Text = string.IsNullOrWhiteSpace(requestedNetwork)
-                    ? DockerNetworkSafety.Bridge
-                    : requestedNetwork;
-                int selectableNetworkCount = names.Count(DockerNetworkSafety.IsUserSelectable);
+                cmbNetwork.Items.Add(DockerNetworkSafety.Bridge);
+                ComboBoxItem? selected = null;
+                foreach (DockerNetworkGroup network in networks.Where(network =>
+                             !string.IsNullOrWhiteSpace(network.Id) && DockerNetworkSafety.ShouldCreateDiagramGroup(network.Name))
+                         .OrderBy(network => network.Name, StringComparer.OrdinalIgnoreCase))
+                {
+                    string caption = new ContainerNetworkChoice(network.Id, network.Name).DisplayName;
+                    var item = new ComboBoxItem { Content = caption, Tag = network };
+                    TextSearch.SetText(item, caption);
+                    cmbNetwork.Items.Add(item);
+                    if (string.Equals(network.Id, requestedNetwork, StringComparison.OrdinalIgnoreCase))
+                        selected = item;
+                }
+                cmbNetwork.Items.Add(DockerNetworkSafety.Host);
+                cmbNetwork.Items.Add(DockerNetworkSafety.None);
+                if (selected != null)
+                    cmbNetwork.SelectedItem = selected;
+                else
+                    cmbNetwork.Text = string.IsNullOrWhiteSpace(requestedNetwork) ? DockerNetworkSafety.Bridge : requestedNetwork;
+                int selectableNetworkCount = cmbNetwork.Items.Count - 2;
                 txtNetworkStatus.Text = $"연결 가능한 Docker 네트워크 {selectableNetworkCount}개를 불러왔습니다.";
             }
             catch (Exception ex)

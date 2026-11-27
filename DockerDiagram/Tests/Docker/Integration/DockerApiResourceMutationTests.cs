@@ -15,7 +15,7 @@ public sealed class DockerApiResourceMutationTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("{\"Name\":\"physical-data\",\"Driver\":\"local\"}", 201),
             ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
 
         await service.CreateVolumeAsync(new VolumeCreateOptions
         {
@@ -27,7 +27,7 @@ public sealed class DockerApiResourceMutationTests
         });
         await service.RemoveVolumeAsync("physical-data", force: true);
 
-        Assert.Equal(("POST", "/volumes/create"), RequestIdentity(server.Requests[0]));
+        Assert.Equal(("POST", "/volumes/create"), server.Requests[0].MethodAndTarget);
         JObject create = JObject.Parse(server.Requests[0].Body);
         Assert.Equal("physical-data", create.Value<string>("Name"));
         Assert.Equal("local", create.Value<string>("Driver"));
@@ -47,7 +47,7 @@ public sealed class DockerApiResourceMutationTests
             ScriptedDockerApiServer.Empty(),
             ScriptedDockerApiServer.Json("{\"Id\":\"network-1\",\"Name\":\"backend\",\"Ingress\":false}"),
             ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
 
         string networkId = await service.CreateNetworkAsync(new NetworkCreateOptions
         {
@@ -92,7 +92,7 @@ public sealed class DockerApiResourceMutationTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Empty(201),
             ScriptedDockerApiServer.Json("[]"));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
 
         await service.TagImageAsync("sha256:source", "example/api", "2", force: true);
         await service.DeleteImageAsync("sha256:source", force: true);
@@ -105,15 +105,4 @@ public sealed class DockerApiResourceMutationTests
         Assert.StartsWith("/images/sha256:source", server.Requests[1].Target, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("force=1", server.Requests[1].Target, StringComparison.OrdinalIgnoreCase);
     }
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerEngine,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

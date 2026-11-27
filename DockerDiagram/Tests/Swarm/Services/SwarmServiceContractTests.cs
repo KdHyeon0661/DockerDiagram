@@ -5,131 +5,112 @@ namespace DockerDiagram.Tests;
 
 public sealed class SwarmServiceContractTests
 {
-    [Theory]
-    [InlineData(RuntimeBindingState.Draft, false, false, true, false, SwarmServiceLifecycleState.Draft)]
-    [InlineData(RuntimeBindingState.Applying, true, false, true, false, SwarmServiceLifecycleState.Creating)]
-    [InlineData(RuntimeBindingState.Error, false, true, true, false, SwarmServiceLifecycleState.Failed)]
-    [InlineData(RuntimeBindingState.Bound, false, false, false, true, SwarmServiceLifecycleState.Offline)]
-    [InlineData(RuntimeBindingState.Missing, false, false, true, false, SwarmServiceLifecycleState.Offline)]
-    [InlineData(RuntimeBindingState.Bound, false, false, true, true, SwarmServiceLifecycleState.Bound)]
-    public void ResolveMapsExistingRuntimeState(
-        RuntimeBindingState bindingState,
-        bool isCreating,
-        bool isCreationFailed,
-        bool isRuntimeAvailable,
-        bool isBoundToEngine,
-        SwarmServiceLifecycleState expected)
+    [Fact]
+    public void ResolveMapsExistingRuntimeState()
     {
-        SwarmServiceLifecycleState actual = SwarmServiceLifecycle.Resolve(
-            bindingState,
-            isCreating,
-            isCreationFailed,
-            isRuntimeAvailable,
-            isBoundToEngine);
+        (RuntimeBindingState bindingState, bool isCreating, bool isCreationFailed, bool isRuntimeAvailable, bool isBoundToEngine, SwarmServiceLifecycleState expected)[] cases =
+        [
+            (RuntimeBindingState.Draft, false, false, true, false, SwarmServiceLifecycleState.Draft),
+            (RuntimeBindingState.Applying, true, false, true, false, SwarmServiceLifecycleState.Creating),
+            (RuntimeBindingState.Error, false, true, true, false, SwarmServiceLifecycleState.Failed),
+            (RuntimeBindingState.Bound, false, false, false, true, SwarmServiceLifecycleState.Offline),
+            (RuntimeBindingState.Missing, false, false, true, false, SwarmServiceLifecycleState.Offline),
+            (RuntimeBindingState.Bound, false, false, true, true, SwarmServiceLifecycleState.Bound)
+        ];
 
-        Assert.Equal(expected, actual);
-    }
+        Assert.All(cases, testCase =>
+        {
+            var (bindingState, isCreating, isCreationFailed, isRuntimeAvailable, isBoundToEngine, expected) = testCase;
+            SwarmServiceLifecycleState actual = SwarmServiceLifecycle.Resolve(
+                bindingState,
+                isCreating,
+                isCreationFailed,
+                isRuntimeAvailable,
+                isBoundToEngine);
 
-    [Theory]
-    [InlineData(SwarmServiceLifecycleState.Draft, SwarmServiceLifecycleState.Creating)]
-    [InlineData(SwarmServiceLifecycleState.Creating, SwarmServiceLifecycleState.Bound)]
-    [InlineData(SwarmServiceLifecycleState.Creating, SwarmServiceLifecycleState.Failed)]
-    [InlineData(SwarmServiceLifecycleState.Failed, SwarmServiceLifecycleState.Creating)]
-    [InlineData(SwarmServiceLifecycleState.Bound, SwarmServiceLifecycleState.Offline)]
-    [InlineData(SwarmServiceLifecycleState.Offline, SwarmServiceLifecycleState.Bound)]
-    public void CanTransitionAllowsSupportedTransitions(
-        SwarmServiceLifecycleState current,
-        SwarmServiceLifecycleState next)
-    {
-        Assert.True(SwarmServiceLifecycle.CanTransition(current, next));
+            Assert.Equal(expected, actual);
+        });
     }
 
     [Fact]
-    public void CanTransitionDoesNotSkipCreationFromDraftToBound()
+    public void LifecycleTransitionsFollowSupportedStateChanges()
     {
-        Assert.False(SwarmServiceLifecycle.CanTransition(
-            SwarmServiceLifecycleState.Draft,
-            SwarmServiceLifecycleState.Bound));
-    }
-
-    private static readonly string[] ParseCreateReadsIdAndNonEmptyWarningsExpectedValues = new[] { "first warning" };
-
-    [Fact]
-    public void ParseCreateReadsIdAndNonEmptyWarnings()
-    {
-        SwarmServiceCreateApiResponse result = SwarmServiceMutationResponseParser.ParseCreate(
-            """{ "ID": " service-123 ", "Warnings": [" first warning ", "", null] }""");
-
-        Assert.Equal("service-123", result.ServiceId);
-        Assert.Equal(ParseCreateReadsIdAndNonEmptyWarningsExpectedValues, result.Warnings);
+        (SwarmServiceLifecycleState Current, SwarmServiceLifecycleState Next, bool Allowed)[] transitions =
+        [
+            (SwarmServiceLifecycleState.Draft, SwarmServiceLifecycleState.Creating, true),
+            (SwarmServiceLifecycleState.Creating, SwarmServiceLifecycleState.Bound, true),
+            (SwarmServiceLifecycleState.Creating, SwarmServiceLifecycleState.Failed, true),
+            (SwarmServiceLifecycleState.Failed, SwarmServiceLifecycleState.Creating, true),
+            (SwarmServiceLifecycleState.Bound, SwarmServiceLifecycleState.Offline, true),
+            (SwarmServiceLifecycleState.Offline, SwarmServiceLifecycleState.Bound, true),
+            (SwarmServiceLifecycleState.Draft, SwarmServiceLifecycleState.Bound, false),
+        ];
+        Assert.All(transitions, transition => Assert.Equal(
+            transition.Allowed, SwarmServiceLifecycle.CanTransition(transition.Current, transition.Next)));
     }
 
     [Fact]
-    public void ParseCreateRejectsMissingId()
+    public void MutationResponsesRequireCreationIdentityAndNormalizeWarnings()
     {
+        (string Response, string[] Warnings)[] cases =
+        [
+            ("""{ "ID": " service-123 ", "Warnings": [" first warning ", "", null] }""", ["first warning"]),
+            ("""{ "ID": "service-123", "Warnings": null }""", []),
+            ("""{ "ID": "service-123" }""", [])
+        ];
+        Assert.All(cases, testCase =>
+        {
+            SwarmServiceCreateApiResponse result = SwarmServiceMutationResponseParser.ParseCreate(testCase.Response);
+            Assert.Equal("service-123", result.ServiceId);
+            Assert.Equal(testCase.Warnings, result.Warnings);
+        });
+
         Assert.Throws<InvalidOperationException>(() =>
             SwarmServiceMutationResponseParser.ParseCreate("""{ "Warnings": [] }"""));
-    }
-
-    [Fact]
-    public void ParseUpdateWarningsAllowsEmptyResponse()
-    {
         Assert.Empty(SwarmServiceMutationResponseParser.ParseUpdateWarnings(string.Empty));
     }
 
-    [Theory]
-    [InlineData("""{ "ID": "service-123", "Warnings": null }""")]
-    [InlineData("""{ "ID": "service-123" }""")]
-    public void ParseCreateTreatsMissingOrNullWarningsAsEmpty(string response)
-    {
-        SwarmServiceCreateApiResponse result =
-            SwarmServiceMutationResponseParser.ParseCreate(response);
-
-        Assert.Equal("service-123", result.ServiceId);
-        Assert.Empty(result.Warnings);
-    }
-
     [Fact]
-    public void ServiceContractsAcceptValidSpecsAndNormalizeMutationResults()
+    public void ServiceContractsValidateSpecsAndNormalizeMutationIdentity()
     {
-        CreateValidSpec().Validate();
-
-        SwarmServiceMutationResult result = SwarmServiceMutationResult.Create(" service-id ");
-
-        Assert.Equal("service-id", result.ServiceId);
-        Assert.Empty(result.Warnings);
-    }
-
-    [Fact]
-    public void ServiceContractsRejectInvalidNamesModesPortsAndUpdateIdentity()
-    {
-        foreach (string name in new[] { string.Empty, "contains space", "-starts-with-dash" })
         {
-            Assert.Throws<ArgumentException>(() => CreateValidSpec(name).Validate());
+            CreateValidSpec().Validate();
+
+            SwarmServiceMutationResult result = SwarmServiceMutationResult.Create(" service-id ");
+
+            Assert.Equal("service-id", result.ServiceId);
+            Assert.Empty(result.Warnings);
         }
 
-        var globalWithReplicas = new SwarmServiceSpecOptions
         {
-            Name = "global-agent",
-            Image = "example/agent:latest",
-            Mode = SwarmServiceModeKind.Global,
-            Replicas = 1
-        };
-        var duplicatePort = new SwarmServiceSpecOptions
-        {
-            Name = "web-api",
-            Image = "example/web-api:1.0",
-            PublishedPorts = new[]
+            foreach (string name in new[] { string.Empty, "contains space", "-starts-with-dash" })
             {
-                new SwarmPublishedPortOptions(80, 8080),
-                new SwarmPublishedPortOptions(8080, 8080)
+                Assert.Throws<ArgumentException>(() => CreateValidSpec(name).Validate());
             }
-        };
 
-        Assert.Throws<ArgumentException>(globalWithReplicas.Validate);
-        Assert.Throws<ArgumentException>(duplicatePort.Validate);
-        Assert.Throws<ArgumentException>(
-            new SwarmServiceUpdateOptions { Spec = CreateValidSpec() }.Validate);
+            var globalWithReplicas = new SwarmServiceSpecOptions
+            {
+                Name = "global-agent",
+                Image = "example/agent:latest",
+                Mode = SwarmServiceModeKind.Global,
+                Replicas = 1
+            };
+            var duplicatePort = new SwarmServiceSpecOptions
+            {
+                Name = "web-api",
+                Image = "example/web-api:1.0",
+                PublishedPorts = new[]
+                {
+                    new SwarmPublishedPortOptions(80, 8080),
+                    new SwarmPublishedPortOptions(8080, 8080)
+                }
+            };
+
+            Assert.Throws<ArgumentException>(globalWithReplicas.Validate);
+            Assert.Throws<ArgumentException>(duplicatePort.Validate);
+            Assert.Throws<ArgumentException>(
+                new SwarmServiceUpdateOptions { Spec = CreateValidSpec() }.Validate);
+        }
     }
 
     private static SwarmServiceSpecOptions CreateValidSpec(string name = "web-api") => new()

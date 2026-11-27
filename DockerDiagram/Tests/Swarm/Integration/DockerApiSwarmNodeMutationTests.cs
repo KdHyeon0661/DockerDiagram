@@ -19,7 +19,7 @@ public sealed class DockerApiSwarmNodeMutationTests
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Json(Node("manager-1", 4, "manager", "active", "ready", leader: true)),
             ScriptedDockerApiServer.Json(ManagerInfo()));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmNodeEditSnapshot snapshot = await service.InspectSwarmNodeAsync("manager-1");
 
@@ -30,7 +30,7 @@ public sealed class DockerApiSwarmNodeMutationTests
         Assert.Equal("seoul", snapshot.Labels["zone"]);
         Assert.Equal(
             new[] { ("GET", "/info"), ("GET", "/nodes/manager-1"), ("GET", "/info") },
-            server.Requests.Select(RequestIdentity));
+            server.Requests.Select(request => request.MethodAndTarget));
     }
 
     private static async Task UpdateNodeUsesVersionQueryAndReplacesEditableSpec()
@@ -47,7 +47,7 @@ public sealed class DockerApiSwarmNodeMutationTests
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Empty(),
             ScriptedDockerApiServer.Json(Node("worker-1", 5, "worker", "drain", "ready")));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmNodeMutationResult result = await service.UpdateSwarmNodeAsync(new SwarmNodeUpdateOptions
         {
@@ -78,7 +78,7 @@ public sealed class DockerApiSwarmNodeMutationTests
             ScriptedDockerApiServer.Json(Node("worker-1", 4, "worker", "drain", "down")),
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         await service.RemoveSwarmNodeAsync("worker-1", force: false);
 
@@ -107,15 +107,4 @@ public sealed class DockerApiSwarmNodeMutationTests
     private static string ManagerInfo() => """
         {"Swarm":{"LocalNodeState":"active","ControlAvailable":true,"NodeID":"manager-1","NodeAddr":"10.0.0.1","Error":""}}
         """;
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

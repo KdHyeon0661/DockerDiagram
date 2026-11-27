@@ -352,23 +352,9 @@ namespace DockerDiagram.Infrastructure
             return result;
         }
 
-        private static bool IsVolumeMountForName(MountPoint mount, string volumeName)
-        {
-            if (!string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase)) return false;
-
-            if (!string.IsNullOrWhiteSpace(mount.Name))
-            {
-                return string.Equals(mount.Name, volumeName, StringComparison.OrdinalIgnoreCase);
-            }
-
-            if (string.IsNullOrWhiteSpace(mount.Source)) return false;
-
-            var normalizedSource = mount.Source.Replace('\\', '/').TrimEnd('/');
-            var lastSeparator = normalizedSource.LastIndexOf('/');
-            var lastSegment = lastSeparator >= 0 ? normalizedSource[(lastSeparator + 1)..] : normalizedSource;
-
-            return string.Equals(lastSegment, volumeName, StringComparison.OrdinalIgnoreCase);
-        }
+        private static bool IsVolumeMountForName(MountPoint mount, string volumeName) =>
+            string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(mount.Name, volumeName, StringComparison.Ordinal);
 
         /// <summary>
         /// 지정된 컨테이너를 시작(Start)합니다.
@@ -1559,6 +1545,7 @@ namespace DockerDiagram.Infrastructure
             parameters.HostConfig = JsonConvert.DeserializeObject<HostConfig>(
                                         JsonConvert.SerializeObject(source.HostConfig))
                                     ?? throw new InvalidOperationException("컨테이너 호스트 설정을 복제하지 못했습니다.");
+            parameters.HostConfig.NetworkMode = DockerNetworkSafety.ResolveRecreationMode(source);
             parameters.HostConfig.Binds = binds.ToList();
             if (mounts != null)
                 parameters.HostConfig.Mounts = mounts.ToList();
@@ -1576,7 +1563,7 @@ namespace DockerDiagram.Infrastructure
                 parameters.NetworkingConfig = new NetworkingConfig
                 {
                     EndpointsConfig = networks.ToDictionary(
-                        pair => pair.Key,
+                        pair => DockerNetworkSafety.RequireEndpointIdentity(pair.Key, pair.Value),
                         pair => new EndpointSettings
                         {
                             Aliases = pair.Value.Aliases?.ToList(),
@@ -1972,61 +1959,22 @@ namespace DockerDiagram.Infrastructure
 
             string tempContainerName = $"vdm-backup-{Guid.NewGuid().ToString("N")[..6]}";
 
-            // 1. 임시로 사용할 가벼운 alpine 이미지 다운로드 (이미 있으면 즉시 넘어감)
-            await PullImageAsync("alpine", "latest", cancellationToken: cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // 2. 임시 컨테이너 생성 및 시작 (백업할 볼륨을 컨테이너 내부의 /backup_data 에 마운트)
-            string containerId = await CreateAndStartContainerAsync(
-                name: tempContainerName,
-                image: "alpine",
-                tag: "latest",
-                ports: [],
-                envs: [],
-                volumes: [$"{volumeName}:/backup_data"],
-                restartPolicy: "no",
-                memoryMb: 0,
-                cpuCount: 0,
-                command: "sleep 300", // 복사하는 동안 컨테이너가 죽지 않도록 300초 대기
-                tty: false,
-                cancellationToken: cancellationToken
-            );
-
-            try
-            {
-                // 3. 컨테이너 내부의 /backup_data 폴더 자체를 TAR 스트림으로 가져와서 로컬 파일로 저장
-                var tarResponse = await _client.Containers.GetArchiveFromContainerAsync(containerId, new GetArchiveFromContainerParameters
+            await WithVolumeArchiveContainerAsync(
+                volumeName,
+                tempContainerName,
+                "볼륨 백업 임시 컨테이너 정리",
+                async containerId =>
                 {
-                    Path = "/backup_data"
-                }, false, cancellationToken);
-
-                await using Stream archiveStream = tarResponse.Stream;
-                using (var fileStream = File.Create(hostTarFilePath))
-                {
+                    var archive = await _client.Containers.GetArchiveFromContainerAsync(
+                        containerId,
+                        new GetArchiveFromContainerParameters { Path = "/backup_data" },
+                        false,
+                        cancellationToken);
+                    await using Stream archiveStream = archive.Stream;
+                    using var fileStream = File.Create(hostTarFilePath);
                     await archiveStream.CopyToAsync(fileStream, cancellationToken);
-                }
-            }
-            finally
-            {
-                // 4. 백업이 끝나면(성공하든 에러가 나든) 흔적 없이 임시 컨테이너 강제 삭제
-                try
-                {
-                    using var cleanupTimeout = new CancellationTokenSource(DockerConnectionTiming.CleanupTimeout);
-                    await _client.Containers.RemoveContainerAsync(
-                        containerId,
-                        new ContainerRemoveParameters { Force = true },
-                        cleanupTimeout.Token);
-                }
-                catch (Exception cleanupException)
-                {
-                    AppLog.Warning($"볼륨 백업 임시 컨테이너 정리 실패: {containerId}", cleanupException);
-                    ReportResidualContainerCleanup(
-                        containerId,
-                        tempContainerName,
-                        "볼륨 백업 임시 컨테이너 정리",
-                        cleanupException);
-                }
-            }
+                },
+                cancellationToken);
         }
 
         /// <summary>
@@ -2044,6 +1992,34 @@ namespace DockerDiagram.Infrastructure
 
             string tempContainerName = $"vdm-restore-{Guid.NewGuid().ToString("N")[..6]}";
 
+            await WithVolumeArchiveContainerAsync(
+                volumeName,
+                tempContainerName,
+                "볼륨 복원 임시 컨테이너 정리",
+                async containerId =>
+                {
+                    using var archiveStream = File.OpenRead(hostTarFilePath);
+                    await _client.Containers.ExtractArchiveToContainerAsync(
+                        containerId,
+                        new ContainerPathStatParameters
+                        {
+                            // TAR에 backup_data 디렉터리가 포함되어 있어 루트에서 풉니다.
+                            Path = "/",
+                            AllowOverwriteDirWithFile = true
+                        },
+                        archiveStream,
+                        cancellationToken);
+                },
+                cancellationToken);
+        }
+
+        private async Task WithVolumeArchiveContainerAsync(
+            string volumeName,
+            string tempContainerName,
+            string cleanupOperation,
+            Func<string, Task> transferArchiveAsync,
+            CancellationToken cancellationToken)
+        {
             await PullImageAsync("alpine", "latest", cancellationToken: cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -2059,24 +2035,14 @@ namespace DockerDiagram.Infrastructure
                 cpuCount: 0,
                 command: "sleep 300",
                 tty: false,
-                cancellationToken: cancellationToken
-            );
+                cancellationToken: cancellationToken);
 
             try
             {
-                // 로컬의 .tar 파일을 읽어서 컨테이너 내부의 볼륨 마운트 경로(/backup_data)에 압축 해제하며 덮어쓰기
-                using (var fs = File.OpenRead(hostTarFilePath))
-                {
-                    await _client.Containers.ExtractArchiveToContainerAsync(containerId, new ContainerPathStatParameters
-                    {
-                        Path = "/", // 압축 해제 기준 경로 (tar 내부에 backup_data 폴더가 포함되어 있으므로 최상단에 품)
-                        AllowOverwriteDirWithFile = true
-                    }, fs, cancellationToken);
-                }
+                await transferArchiveAsync(containerId);
             }
             finally
             {
-                // 복원 후 임시 컨테이너 삭제
                 try
                 {
                     using var cleanupTimeout = new CancellationTokenSource(DockerConnectionTiming.CleanupTimeout);
@@ -2087,11 +2053,11 @@ namespace DockerDiagram.Infrastructure
                 }
                 catch (Exception cleanupException)
                 {
-                    AppLog.Warning($"볼륨 복원 임시 컨테이너 정리 실패: {containerId}", cleanupException);
+                    AppLog.Warning($"{cleanupOperation} 실패: {containerId}", cleanupException);
                     ReportResidualContainerCleanup(
                         containerId,
                         tempContainerName,
-                        "볼륨 복원 임시 컨테이너 정리",
+                        cleanupOperation,
                         cleanupException);
                 }
             }

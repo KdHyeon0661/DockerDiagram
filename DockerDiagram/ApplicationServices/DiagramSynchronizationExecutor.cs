@@ -872,7 +872,7 @@ namespace DockerDiagram.ApplicationServices
                 DiagramResourceBinding? binding = sheet.ResourceBindings.FirstOrDefault(candidate =>
                     string.Equals(candidate.BindingId, planItem.BindingId, StringComparison.Ordinal));
                 string previousOwnershipMarker = binding?.OwnershipLabel ?? node.OwnershipLabel;
-                bool ownedBySheet = HasManagedIdentity(
+                bool ownedBySheet = DiagramSynchronizationOwnership.HasManagedIdentity(
                     inspect.Config?.Labels,
                     sheet.SheetId,
                     planItem.BindingId);
@@ -929,8 +929,9 @@ namespace DockerDiagram.ApplicationServices
                                     group.ContainedNodes.Contains(node))
                     .OrderBy(group => group.Title, StringComparer.CurrentCultureIgnoreCase)
                     .ToArray();
-                string primaryNetwork = networks.FirstOrDefault()?.DockerNetworkName
-                    ?? node.ContainerNetworkMode;
+                string primaryNetwork = networks.FirstOrDefault() is { } primary
+                    ? RequireDockerNetworkId(primary)
+                    : await ResolveStandaloneNetworkModeAsync(service, node.ContainerNetworkMode, cancellationToken);
 
                 if (wasRunning)
                 {
@@ -993,13 +994,10 @@ namespace DockerDiagram.ApplicationServices
                         totalCount,
                         node.Name,
                         $"교체 컨테이너 네트워크 연결: {network.DockerNetworkName}"));
-                    string target = string.IsNullOrWhiteSpace(network.Id)
-                        ? network.DockerNetworkName
-                        : network.Id;
                     await service.ConnectNetworkAsync(
-                        target,
+                        RequireDockerNetworkId(network),
                         replacementId,
-                        node.GetNetworkOptions(network.Title),
+                        node.GetNetworkOptions(network),
                         cancellationToken);
                 }
                 node.ContainerId = replacementId;
@@ -1337,8 +1335,9 @@ namespace DockerDiagram.ApplicationServices
                                 group.ContainedNodes.Contains(node))
                 .OrderBy(group => group.Title, StringComparer.CurrentCultureIgnoreCase)
                 .ToArray();
-            string primaryNetwork = networks.FirstOrDefault()?.DockerNetworkName
-                ?? node.ContainerNetworkMode;
+            string primaryNetwork = networks.FirstOrDefault() is { } primary
+                ? RequireDockerNetworkId(primary)
+                : await ResolveStandaloneNetworkModeAsync(service, node.ContainerNetworkMode, cancellationToken);
             var labels = ManagedLabels(sheet, planItem);
             progress?.Report(new DiagramSyncExecutionProgress(
                 completedCount,
@@ -1372,13 +1371,10 @@ namespace DockerDiagram.ApplicationServices
                         totalCount,
                         node.Name,
                         $"추가 네트워크 연결: {network.DockerNetworkName}"));
-                    string target = string.IsNullOrWhiteSpace(network.Id)
-                        ? network.DockerNetworkName
-                        : network.Id;
                     await service.ConnectNetworkAsync(
-                        target,
+                        RequireDockerNetworkId(network),
                         containerId,
-                        node.GetNetworkOptions(network.Title),
+                        node.GetNetworkOptions(network),
                         cancellationToken);
                 }
             }
@@ -1525,7 +1521,7 @@ namespace DockerDiagram.ApplicationServices
                                      node.SwarmDiagramManagesNetworks ||
                                      overlayGroups.Length > 0,
                 Networks = overlayGroups.Select(group => new SwarmNetworkAttachmentOptions(
-                    string.IsNullOrWhiteSpace(group.Id) ? group.DockerNetworkName : group.Id)).ToArray()
+                    RequireDockerNetworkId(group))).ToArray()
             };
             SwarmServiceSpecOptions compiled = SwarmDiagramTopologyCompiler.Apply(edited, topology);
             return baseline == null
@@ -1729,40 +1725,6 @@ namespace DockerDiagram.ApplicationServices
             labels["com.dockerdiagram.binding"] = planItem.BindingId;
         }
 
-        private static bool HasManagedIdentity(
-            IDictionary<string, string>? labels,
-            string sheetId,
-            string bindingId) =>
-            TryGetLabel(labels, "com.dockerdiagram.sheet", out string managedSheetId) &&
-            TryGetLabel(labels, "com.dockerdiagram.binding", out string managedBindingId) &&
-            string.Equals(managedSheetId, sheetId, StringComparison.Ordinal) &&
-            string.Equals(managedBindingId, bindingId, StringComparison.Ordinal);
-
-        private static bool TryGetLabel(
-            IDictionary<string, string>? labels,
-            string key,
-            out string value)
-        {
-            if (labels != null)
-            {
-                if (labels.TryGetValue(key, out string? direct))
-                {
-                    value = direct ?? string.Empty;
-                    return true;
-                }
-                foreach ((string candidateKey, string candidateValue) in labels)
-                {
-                    if (!string.Equals(candidateKey, key, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    value = candidateValue ?? string.Empty;
-                    return true;
-                }
-            }
-
-            value = string.Empty;
-            return false;
-        }
-
         private static string MakeSafeSnapshotTag(string resourceName)
         {
             string normalized = new string((resourceName ?? string.Empty)
@@ -1786,6 +1748,32 @@ namespace DockerDiagram.ApplicationServices
                 "on-failure" or "onfailure" => SwarmRestartCondition.OnFailure,
                 _ => SwarmRestartCondition.Any
             };
+
+        private static string RequireDockerNetworkId(GroupViewModel group) =>
+            !string.IsNullOrWhiteSpace(group.DockerNetworkId)
+                ? group.DockerNetworkId
+                : throw new InvalidOperationException($"'{group.Title}' 네트워크의 Docker ID가 없습니다.");
+
+        private static async Task<string> ResolveStandaloneNetworkModeAsync(
+            IDockerService service, string mode, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(mode) || mode == "default" || DockerNetworkSafety.IsBuiltInContainerNetwork(mode))
+                return mode;
+            const string containerPrefix = "container:";
+            if (mode.StartsWith(containerPrefix, StringComparison.Ordinal))
+            {
+                string id = mode[containerPrefix.Length..];
+                if ((await service.GetContainersAsync(cancellationToken)).Any(container =>
+                        string.Equals(container.Id, id, StringComparison.OrdinalIgnoreCase)))
+                    return mode;
+            }
+            else if ((await service.GetNetworksAsync(cancellationToken)).Any(network =>
+                         string.Equals(network.Id, mode, StringComparison.OrdinalIgnoreCase)))
+            {
+                return mode;
+            }
+            throw new InvalidOperationException($"'{mode}'에 해당하는 Docker ID를 확인할 수 없습니다.");
+        }
 
         private static T RequireItem<T>(
             ConnectableItemViewModel? item,

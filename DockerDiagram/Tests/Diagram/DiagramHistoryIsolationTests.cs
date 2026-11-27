@@ -79,80 +79,49 @@ public sealed class DiagramHistoryIsolationTests
     }
 
     [Fact]
-    public async Task ExplicitPermanentDeleteRemovesProtectedExistingVolume()
+    public async Task VolumeDeletionKeepsProtectedOrFailedResourcesAndAllowsExplicitRemoval()
     {
-        using IDockerService service = DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>();
-        var docker = (HistoryDockerServiceProxy)(object)service;
-        docker.Volumes.Add(new DockerVolume { Id = "existing-data", Name = "existing-data" });
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var factory = new DockerServiceFactory(_ =>
-            DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>());
-        using var main = new MainViewModel(service, dialogService, factory);
-        SheetViewModel sheet = main.ActiveSheet!;
-        var node = CreateExistingVolumeNode(service, dialogService, sheet, "existing-data");
-        sheet.Nodes.Add(node);
+        (string Name, bool DeleteExternalVolume, bool RemoveFails)[] cases =
+        [
+            ("existing-data", true, false),
+            ("shared-data", false, false),
+            ("stubborn-data", true, true)
+        ];
 
-        IHistoryCommand command = main.CreateNodeDeleteCommand(
-            sheet,
-            node,
-            deleteDocker: true,
-            deleteExternalVolume: true);
+        await Assert.AllAsync(cases, async testCase =>
+        {
+            using IDockerService service = DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>();
+            var docker = (HistoryDockerServiceProxy)(object)service;
+            docker.Volumes.Add(new DockerVolume { Id = testCase.Name, Name = testCase.Name });
+            docker.KeepVolumeAfterRemove = testCase.RemoveFails;
+            IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+            using var factory = new DockerServiceFactory(_ =>
+                DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>());
+            using var main = new MainViewModel(service, dialogService, factory);
+            SheetViewModel sheet = main.ActiveSheet!;
+            NodeViewModel node = CreateExistingVolumeNode(service, dialogService, sheet, testCase.Name);
+            sheet.Nodes.Add(node);
 
-        await command.RedoAsync();
+            IHistoryCommand command = main.CreateNodeDeleteCommand(
+                sheet, node, deleteDocker: true, deleteExternalVolume: testCase.DeleteExternalVolume);
 
-        Assert.Equal(1, docker.RemoveVolumeCount);
-        Assert.DoesNotContain(docker.Volumes, volume => volume.Name == "existing-data");
-        Assert.DoesNotContain(node, sheet.Nodes);
-    }
+            if (testCase.RemoveFails)
+            {
+                InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(command.RedoAsync);
+                Assert.Contains("삭제를 완료하지 않았습니다", exception.Message);
+                Assert.Contains(node, sheet.Nodes);
+            }
+            else
+            {
+                await command.RedoAsync();
+                Assert.DoesNotContain(node, sheet.Nodes);
+            }
 
-    [Fact]
-    public async Task AutomaticDeleteKeepsProtectedExistingVolume()
-    {
-        using IDockerService service = DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>();
-        var docker = (HistoryDockerServiceProxy)(object)service;
-        docker.Volumes.Add(new DockerVolume { Id = "shared-data", Name = "shared-data" });
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var factory = new DockerServiceFactory(_ =>
-            DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>());
-        using var main = new MainViewModel(service, dialogService, factory);
-        SheetViewModel sheet = main.ActiveSheet!;
-        var node = CreateExistingVolumeNode(service, dialogService, sheet, "shared-data");
-        sheet.Nodes.Add(node);
-
-        IHistoryCommand command = main.CreateNodeDeleteCommand(sheet, node, deleteDocker: true);
-
-        await command.RedoAsync();
-
-        Assert.Equal(0, docker.RemoveVolumeCount);
-        Assert.Contains(docker.Volumes, volume => volume.Name == "shared-data");
-        Assert.DoesNotContain(node, sheet.Nodes);
-    }
-
-    [Fact]
-    public async Task FailedVolumeRemovalKeepsDiagramNode()
-    {
-        using IDockerService service = DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>();
-        var docker = (HistoryDockerServiceProxy)(object)service;
-        docker.Volumes.Add(new DockerVolume { Id = "stubborn-data", Name = "stubborn-data" });
-        docker.KeepVolumeAfterRemove = true;
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var factory = new DockerServiceFactory(_ =>
-            DispatchProxy.Create<IDockerService, HistoryDockerServiceProxy>());
-        using var main = new MainViewModel(service, dialogService, factory);
-        SheetViewModel sheet = main.ActiveSheet!;
-        var node = CreateExistingVolumeNode(service, dialogService, sheet, "stubborn-data");
-        sheet.Nodes.Add(node);
-        IHistoryCommand command = main.CreateNodeDeleteCommand(
-            sheet,
-            node,
-            deleteDocker: true,
-            deleteExternalVolume: true);
-
-        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(command.RedoAsync);
-
-        Assert.Contains("삭제를 완료하지 않았습니다", exception.Message);
-        Assert.Equal(1, docker.RemoveVolumeCount);
-        Assert.Contains(node, sheet.Nodes);
+            Assert.Equal(testCase.DeleteExternalVolume ? 1 : 0, docker.RemoveVolumeCount);
+            Assert.Equal(
+                !testCase.DeleteExternalVolume || testCase.RemoveFails,
+                docker.Volumes.Any(volume => volume.Name == testCase.Name));
+        });
     }
 
     private static NodeViewModel CreateExistingVolumeNode(

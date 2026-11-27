@@ -2,11 +2,9 @@
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.ComponentModel;
-using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Input;
-using Docker.DotNet.Models;
 using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
@@ -215,6 +213,20 @@ namespace DockerDiagram.ViewModels
         }
 
         public void ClearSelection() => ApplySelection([], null);
+
+        internal void RemoveDetachedSelection(SheetViewModel sheet)
+        {
+            var remaining = _selectedCanvasItems.Where(item => item switch
+            {
+                NodeViewModel node => sheet.Nodes.Contains(node),
+                GroupViewModel group => sheet.Groups.Contains(group),
+                _ => true
+            }).ToArray();
+            if (remaining.Length != _selectedCanvasItems.Count)
+                ApplySelection(remaining, remaining.Length == 1 ? remaining[0] : null);
+            else if (_selectedElement is ConnectorViewModel connector && !sheet.Connectors.Contains(connector))
+                ClearSelection();
+        }
 
         private void FocusSelection(object? parameter)
         {
@@ -574,8 +586,14 @@ namespace DockerDiagram.ViewModels
 
                 if (deleteDocker && node.Type == NodeType.Volume)
                 {
+                    string volumeName = node.DockerVolumeIdentity;
+                    if (string.IsNullOrWhiteSpace(volumeName))
+                    {
+                        _dialogService.ShowError("삭제할 볼륨의 Docker 이름을 확인할 수 없습니다.", "Docker 리소스 삭제");
+                        return;
+                    }
                     if (node.VolumeExternal && !_dialogService.ShowConfirm(
-                            $"'{node.EffectiveVolumeName}'은(는) 기존 또는 외부 볼륨으로 표시되어 있습니다.\n" +
+                            $"'{volumeName}'은(는) 기존 또는 외부 볼륨으로 표시되어 있습니다.\n" +
                             "계속하면 다른 컨테이너나 Compose 프로젝트가 사용하는 데이터도 영구 삭제될 수 있습니다.\n\n" +
                             "Docker에서 이 볼륨을 정말 삭제하시겠습니까?",
                             "외부 볼륨 영구 삭제"))
@@ -583,7 +601,7 @@ namespace DockerDiagram.ViewModels
                         return;
                     }
 
-                    var decision = await _mainVm.ConfirmVolumeDockerDeleteAsync(volumeService, node.EffectiveVolumeName, allowForceAttempt: true);
+                    var decision = await _mainVm.ConfirmVolumeDockerDeleteAsync(volumeService, volumeName, allowForceAttempt: true);
                     if (!decision.ShouldDelete) return;
                     forceVolumeDelete = decision.Force;
                     deleteExternalVolume = node.VolumeExternal;
@@ -727,8 +745,9 @@ namespace DockerDiagram.ViewModels
 
             try
             {
-                await networkService.RemoveNetworkAsync(
-                    string.IsNullOrWhiteSpace(group.Id) ? group.DockerNetworkName : group.Id);
+                if (string.IsNullOrWhiteSpace(group.DockerNetworkId))
+                    throw new InvalidOperationException($"'{group.Title}' 네트워크의 Docker ID가 없습니다.");
+                await networkService.RemoveNetworkAsync(group.DockerNetworkId);
                 sheet.ForgetSynchronizationBinding(group);
                 RemoveGroupFromSheetOnly(sheet, group);
                 await sheet.NotifyRuntimeResourcesChangedAsync();
@@ -750,147 +769,21 @@ namespace DockerDiagram.ViewModels
             DiagramDeletionSupport.RemoveGroupFromDiagram(sheet, group, relatedConnectors);
         }
 
-        private async Task<bool> UnmountStorageFromContainerAsync(
+        private Task<bool> UnmountStorageFromContainerAsync(
             NodeViewModel containerNode,
             NodeViewModel storageNode,
             ConnectorViewModel connector,
             IContainerService containerService)
         {
-            string containerId = containerNode.ContainerId;
-            MountKind mountKind = storageNode.Type == NodeType.HostPath ? MountKind.Bind : MountKind.Volume;
-            string sourceToRemove = storageNode.Type == NodeType.HostPath
-                ? storageNode.HostPath
-                : storageNode.EffectiveVolumeName;
-            string targetToRemove = connector.MountPath ?? string.Empty;
-            bool keepBackup = false;
-            bool originalRemoved = false;
-            bool wasRunning = false;
-            string? replacementId = null;
-            ContainerInspectResponse? inspect = null;
-            string tempHostPath = Path.Combine(Path.GetTempPath(), "docker_backup_" + Guid.NewGuid());
-
-            _dialogService.SetBusyCursor(true);
-            try
+            bool isHostPath = storageNode.Type == NodeType.HostPath;
+            var mount = new ContainerMountSpec
             {
-                inspect = await containerService.InspectContainerAsync(containerId);
-                if (inspect.HostConfig?.AutoRemove == true)
-                    throw new InvalidOperationException(
-                        "--rm(AutoRemove) 컨테이너는 중지 시 즉시 삭제되므로 안전한 마운트 해제를 지원하지 않습니다.");
-                wasRunning = inspect.State?.Running == true;
-                MountPoint? targetMount = inspect.Mounts?.FirstOrDefault(mount =>
-                    ContainerMountMapper.ParseKind(mount.Type) == mountKind &&
-                    string.Equals(mount.Destination, targetToRemove, StringComparison.Ordinal));
-                if (targetMount == null)
-                {
-                    _dialogService.ShowError(
-                        $"컨테이너에서 '{sourceToRemove} → {targetToRemove}' 마운트를 찾을 수 없습니다.",
-                        "마운트 연결 해제");
-                    return false;
-                }
-
-                if (wasRunning && inspect.HostConfig?.AutoRemove != true)
-                    await containerService.StopContainerAsync(containerId);
-                if (!Directory.Exists(tempHostPath)) Directory.CreateDirectory(tempHostPath);
-
-                string mountPath = targetMount.Destination;
-
-                await containerService.CopyFromContainerAsync(
-                    containerId,
-                    mountPath,
-                    tempHostPath,
-                    _mainVm.LifetimeToken);
-
-                var newVolumes = inspect.HostConfig?.Binds?
-                    .Where(bind => !IsMatchingLegacyMount(bind, mountKind, sourceToRemove, targetToRemove))
-                    .ToList() ?? [];
-                var newMounts = inspect.HostConfig?.Mounts?
-                    .Where(mount => !(ContainerMountMapper.ParseKind(mount.Type) == mountKind &&
-                                      string.Equals(mount.Target, targetToRemove, StringComparison.Ordinal)))
-                    .ToList();
-
-                await containerService.RemoveContainerAsync(containerId);
-                originalRemoved = true;
-
-                replacementId = await containerService.RecreateContainerFromInspectAsync(
-                    inspect.Name,
-                    inspect,
-                    newVolumes,
-                    startContainer: wasRunning,
-                    mounts: newMounts);
-
-                string folderName = Path.GetFileName(mountPath.TrimEnd('/'));
-                string actualSourcePath = Path.Combine(tempHostPath, folderName);
-
-                if (Directory.Exists(actualSourcePath))
-                    await containerService.CopyToContainerAsync(
-                        replacementId,
-                        actualSourcePath,
-                        mountPath,
-                        _mainVm.LifetimeToken);
-                else
-                    await containerService.CopyToContainerAsync(
-                        replacementId,
-                        tempHostPath,
-                        mountPath,
-                        _mainVm.LifetimeToken);
-
-                containerNode.ContainerId = replacementId;
-                await containerNode.RefreshDetailsAsync();
-
-                _dialogService.ShowMessage("마운트 연결 해제 및 컨테이너 재생성이 완료되었습니다.");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                ContainerRecoveryResult recovery = await ContainerReplacementRecovery.RecoverAsync(
-                    containerNode,
-                    containerService,
-                    containerId,
-                    inspect,
-                    originalRemoved,
-                    wasRunning,
-                    replacementId);
-                keepBackup = recovery.KeepBackup;
-                if (recovery.CleanupOperation != null && containerNode.ParentSheet != null)
-                {
-                    _mainVm.RegisterAndShowResidualCleanup(
-                        recovery.CleanupOperation,
-                        containerNode.ParentSheet);
-                }
-
-                string backupMessage = keepBackup ? $"\n\n백업: {tempHostPath}" : string.Empty;
-                _dialogService.ShowMessage(
-                    $"해제 중 오류 발생: {ex.GetBaseException().Message}{recovery.UserMessage}{backupMessage}");
-                return false;
-            }
-            finally
-            {
-                _dialogService.SetBusyCursor(false);
-                if (!keepBackup)
-                    ContainerReplacementRecovery.DeleteTemporaryDirectory(tempHostPath);
-            }
-        }
-
-        private static bool IsMatchingLegacyMount(
-            string value,
-            MountKind kind,
-            string source,
-            string target)
-        {
-            try
-            {
-                ContainerMountSpec parsed = ContainerMountParser.ParseLegacy(value);
-                StringComparison sourceComparison = source.Length >= 2 && source[1] == ':'
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
-                return parsed.Kind == kind &&
-                       string.Equals(parsed.Source, source, sourceComparison) &&
-                       string.Equals(parsed.Target, target, StringComparison.Ordinal);
-            }
-            catch (FormatException)
-            {
-                return false;
-            }
+                Kind = isHostPath ? MountKind.Bind : MountKind.Volume,
+                Source = isHostPath ? storageNode.HostPath : storageNode.MountVolumeName,
+                Target = connector.MountPath ?? string.Empty
+            };
+            return _mainVm.ChangeContainerMountAsync(
+                containerNode, containerService, mount, _dialogService, attach: false);
         }
     }
 }

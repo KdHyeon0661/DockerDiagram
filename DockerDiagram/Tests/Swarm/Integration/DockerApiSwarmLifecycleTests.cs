@@ -35,14 +35,14 @@ public sealed class DockerApiSwarmLifecycleTests
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmClusterState state = await service.GetSwarmStateAsync();
 
         Assert.Equal(SwarmMembershipState.Manager, state.Membership);
         Assert.Equal("manager-1", state.NodeId);
         Assert.Single(server.Requests);
-        Assert.Equal(("GET", "/info"), RequestIdentity(server.Requests[0]));
+        Assert.Equal(("GET", "/info"), server.Requests[0].MethodAndTarget);
     }
 
     private static async Task InitializeRequiresInactiveStateAndPostsValidatedOptions()
@@ -50,7 +50,7 @@ public sealed class DockerApiSwarmLifecycleTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(InactiveInfo()),
             ScriptedDockerApiServer.Json("\"manager-new\""));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         string nodeId = await service.InitializeSwarmAsync(new SwarmInitializeOptions
         {
@@ -63,8 +63,8 @@ public sealed class DockerApiSwarmLifecycleTests
         });
 
         Assert.Equal("manager-new", nodeId);
-        Assert.Equal(("GET", "/info"), RequestIdentity(server.Requests[0]));
-        Assert.Equal(("POST", "/swarm/init"), RequestIdentity(server.Requests[1]));
+        Assert.Equal(("GET", "/info"), server.Requests[0].MethodAndTarget);
+        Assert.Equal(("POST", "/swarm/init"), server.Requests[1].MethodAndTarget);
         JObject body = JObject.Parse(server.Requests[1].Body);
         Assert.Equal("10.0.0.10:2377", body.Value<string>("AdvertiseAddr"));
         Assert.Equal(4789u, body.Value<uint>("DataPathPort"));
@@ -76,7 +76,7 @@ public sealed class DockerApiSwarmLifecycleTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(InactiveInfo()),
             ScriptedDockerApiServer.Empty());
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         await service.JoinSwarmAsync(new SwarmJoinOptions
         {
@@ -86,7 +86,7 @@ public sealed class DockerApiSwarmLifecycleTests
             AdvertiseAddress = "10.0.0.3:2377"
         });
 
-        Assert.Equal(("POST", "/swarm/join"), RequestIdentity(server.Requests[1]));
+        Assert.Equal(("POST", "/swarm/join"), server.Requests[1].MethodAndTarget);
         JObject body = JObject.Parse(server.Requests[1].Body);
         Assert.Equal(ExpectedRemoteManagers, body["RemoteAddrs"]!.Values<string>());
         Assert.Equal("SWMTKN-secret", body.Value<string>("JoinToken"));
@@ -105,14 +105,14 @@ public sealed class DockerApiSwarmLifecycleTests
                   }
                 }
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmJoinTokens tokens = await service.GetJoinTokensAsync();
 
         Assert.Equal("worker-token", tokens.WorkerToken);
         Assert.Equal("manager-token", tokens.ManagerToken);
         Assert.Equal("Swarm join tokens (redacted)", tokens.ToString());
-        Assert.Equal(("GET", "/swarm"), RequestIdentity(server.Requests[1]));
+        Assert.Equal(("GET", "/swarm"), server.Requests[1].MethodAndTarget);
     }
 
     private static async Task WorkerLeaveUsesNonForcedDockerRequest()
@@ -120,7 +120,7 @@ public sealed class DockerApiSwarmLifecycleTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(WorkerInfo()),
             ScriptedDockerApiServer.Empty());
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         await service.LeaveSwarmAsync(force: false);
 
@@ -133,7 +133,7 @@ public sealed class DockerApiSwarmLifecycleTests
     private static async Task PreCanceledInitializeDoesNotReachDocker()
     {
         await using var server = new ScriptedDockerApiServer();
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
 
@@ -147,17 +147,6 @@ public sealed class DockerApiSwarmLifecycleTests
 
         Assert.Empty(server.Requests);
     }
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 
     private static string InactiveInfo() => """
         {

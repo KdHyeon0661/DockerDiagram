@@ -209,12 +209,7 @@ namespace DockerDiagram.ViewModels
 
         public string EffectiveVolumeName =>
             string.IsNullOrWhiteSpace(DockerVolumeName) ? _node.Name : DockerVolumeName;
-        private string RuntimeOperationVolumeName =>
-            _node.ParentSheet != null &&
-            _node.ResourceOwnership == DiagramResourceOwnership.Managed &&
-            !string.IsNullOrWhiteSpace(_node.RuntimeResourceId)
-                ? _node.RuntimeResourceId
-                : EffectiveVolumeName;
+        private string RuntimeOperationVolumeName => _node.DockerVolumeIdentity;
 
         public ObservableCollection<string> UsedByContainers { get; } = [];
         public ObservableCollection<VolumeUsageInfo> UsageDetails { get; } = [];
@@ -242,6 +237,8 @@ namespace DockerDiagram.ViewModels
         public async Task RefreshDetailsAsync()
         {
             var volumeName = RuntimeOperationVolumeName;
+            if (string.IsNullOrWhiteSpace(volumeName))
+                throw new InvalidOperationException("조회할 Docker 볼륨 이름이 없습니다.");
             var volume = await _volumeService.InspectVolumeAsync(volumeName);
 
             _node.SetDockerConnection(true);
@@ -316,7 +313,7 @@ namespace DockerDiagram.ViewModels
                 {
                     var diskUsage = await systemService.GetSystemDiskUsageAsync();
                     var volumeUsage = diskUsage.Volumes.FirstOrDefault(item =>
-                        string.Equals(item.Name, volumeName, StringComparison.OrdinalIgnoreCase));
+                        string.Equals(item.Name, volumeName, StringComparison.Ordinal));
                     SizeText = volumeUsage?.FormattedSize ?? "Unknown";
                     RefCount = Math.Max(volumeUsage?.RefCount ?? 0, users.Count);
                 }
@@ -341,9 +338,7 @@ namespace DockerDiagram.ViewModels
 
         public async Task<bool> ReconnectAsync()
         {
-            string runtimeIdentity = !string.IsNullOrWhiteSpace(_node.RuntimeResourceId)
-                ? _node.RuntimeResourceId
-                : _node.ContainerId;
+            string runtimeIdentity = _node.DockerVolumeIdentity;
             if (string.IsNullOrWhiteSpace(runtimeIdentity))
             {
                 _dialogService.ShowInfo(
@@ -354,8 +349,7 @@ namespace DockerDiagram.ViewModels
 
             var volumes = await _volumeService.GetVolumesAsync();
             var match = volumes.FirstOrDefault(volume =>
-                string.Equals(volume.Id, runtimeIdentity, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(volume.Name, runtimeIdentity, StringComparison.OrdinalIgnoreCase));
+                string.Equals(volume.Name, runtimeIdentity, StringComparison.Ordinal));
 
             if (match == null)
             {
@@ -447,7 +441,7 @@ namespace DockerDiagram.ViewModels
 
             if (!_dialogService.TryShowVolumeOptionsDialog(currentOptions, out var newOptions)) return;
 
-            string oldVolumeName = EffectiveVolumeName;
+            string oldVolumeName = RuntimeOperationVolumeName;
             string newVolumeName = newOptions.EffectiveDockerVolumeName;
 
             if (_node.ParentSheet?.RuntimeKind is RuntimeKind.DockerEngine or RuntimeKind.DockerSwarm &&
@@ -461,11 +455,12 @@ namespace DockerDiagram.ViewModels
                 _node.DetailStatus = _node.IsDraft ? "Docker 반영 대기" : "로컬 변경 반영 대기";
                 _node.NotifyModified();
                 _dialogService.ShowInfo(
-                    $"볼륨 '{oldVolumeName}'의 변경을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
+                    $"볼륨 '{EffectiveVolumeName}'의 변경을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
                     "볼륨 설계 저장");
                 return;
             }
 
+            using IDisposable? runtimeMutation = _node.ParentSheet?.BeginRuntimeMutation();
             try
             {
                 _dialogService.SetBusyCursor(true);
@@ -481,6 +476,8 @@ namespace DockerDiagram.ViewModels
                     return;
                 }
 
+                if (string.IsNullOrWhiteSpace(oldVolumeName))
+                    throw new InvalidOperationException("재생성할 Docker 볼륨 이름이 없습니다.");
                 if (External)
                 {
                     _dialogService.ShowError(

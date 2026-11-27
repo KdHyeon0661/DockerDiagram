@@ -19,7 +19,7 @@ public sealed class DockerApiLogStreamingTests
             ScriptedDockerApiServer.Bytes(
                 Multiplex((1, "2026-09-20T03:04:07Z streamed\n")),
                 "application/vnd.docker.raw-stream"));
-        using var service = CreateService(server, RuntimeKind.DockerEngine);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
         var chunks = new List<string>();
 
         string logs = await service.GetContainerLogsAsync("container-1", 25);
@@ -49,7 +49,7 @@ public sealed class DockerApiLogStreamingTests
                     (1, "service ready\n"),
                     (2, "service warning\n")),
                 "application/vnd.docker.raw-stream"));
-        using var service = CreateService(server, RuntimeKind.DockerSwarm);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         string logs = await service.GetSwarmServiceLogsAsync("service-1", 20);
 
@@ -75,14 +75,4 @@ public sealed class DockerApiLogStreamingTests
         }
         return output.ToArray();
     }
-
-    private static DockerApiService CreateService(
-        ScriptedDockerApiServer server,
-        RuntimeKind runtimeKind) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = runtimeKind,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
 }

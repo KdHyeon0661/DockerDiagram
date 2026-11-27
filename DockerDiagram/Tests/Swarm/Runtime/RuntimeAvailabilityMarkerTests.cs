@@ -25,7 +25,7 @@ public sealed class RuntimeAvailabilityMarkerTests
             dockerService,
             dialogService,
             RuntimeKind.DockerSwarm);
-        sheet.CreateNodeAt(new DockerContainer { Name = "api", Id = "service-id" }, 0, 0);
+        sheet.PlaceNodeAt(new DockerContainer { Name = "api", Id = "service-id" }, 0, 0);
         NodeViewModel serviceNode = sheet.Nodes[^1];
         serviceNode.RuntimeKind = RuntimeKind.DockerSwarm;
         serviceNode.ResourceKind = RuntimeResourceKind.SwarmService;
@@ -66,7 +66,7 @@ public sealed class RuntimeAvailabilityMarkerTests
         };
         foreach (RuntimeResourceKind kind in nodeKinds)
         {
-            sheet.CreateNodeAt(new DockerContainer { Name = kind.ToString(), Id = kind.ToString() }, 0, 0);
+            sheet.PlaceNodeAt(new DockerContainer { Name = kind.ToString(), Id = kind.ToString() }, 0, 0);
             NodeViewModel node = sheet.Nodes[^1];
             node.RuntimeKind = RuntimeKind.DockerSwarm;
             node.ResourceKind = kind;

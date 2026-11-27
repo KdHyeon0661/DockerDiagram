@@ -202,13 +202,10 @@ namespace DockerDiagram
                 $"{sheet.Title} · 관리 리소스");
         }
 
-        private async void CleanupDockerResourcesAndDeleteSheet_Click(object sender, RoutedEventArgs e)
+        private async Task<bool> CleanupDockerResourcesForSheetDeletionAsync(SheetViewModel sheet)
         {
-            SheetViewModel? sheet = ResolveSheetFromMenuItem(sender);
-            if (sheet == null)
-                return;
             if (!EnsureDockerSynchronizationSheet(sheet))
-                return;
+                return false;
 
             DiagramResourceBinding[] managedBindings = sheet.ResourceBindings
                 .Where(binding => binding.Ownership == DiagramResourceOwnership.Managed &&
@@ -217,7 +214,7 @@ namespace DockerDiagram
             if (managedBindings.Length == 0)
             {
                 _dialogService.ShowInfo("정리할 관리 Docker 리소스가 없습니다.", "시트 삭제");
-                return;
+                return false;
             }
 
             Dictionary<string, DiagramResourceSyncState> bindingStates = managedBindings
@@ -229,6 +226,9 @@ namespace DockerDiagram
                 .ToDictionary(item => item.SyncBindingId, item => item.ResourceSyncState, StringComparer.Ordinal);
             SheetSyncCondition previousCondition = sheet.SyncCondition;
             long previousDesiredRevision = sheet.DesiredRevision;
+
+            void RestorePreviousState() => RestoreSheetCleanupState(
+                sheet, bindingStates, itemStates, previousCondition, previousDesiredRevision);
 
             try
             {
@@ -260,15 +260,11 @@ namespace DockerDiagram
                         $"관리 소유권이 확인된 Docker 리소스 {plan.DeleteCount}개를 정리한 뒤 " +
                         $"'{sheet.Title}' 시트를 삭제할까요?" + volumeWarning +
                         "\n\n외부 참조 리소스는 삭제하지 않습니다.",
-                        "Docker 리소스 정리 후 시트 삭제"))
+                        "Docker 리소스 정리 후 시트 삭제") ||
+                    !ViewModel.SheetManager.CanDeleteSheet(sheet))
                 {
-                    RestoreSheetCleanupState(
-                        sheet,
-                        bindingStates,
-                        itemStates,
-                        previousCondition,
-                        previousDesiredRevision);
-                    return;
+                    RestorePreviousState();
+                    return false;
                 }
 
                 DiagramSyncExecutionResult result = await ViewModel.SynchronizationExecutor.ApplyAsync(
@@ -293,10 +289,10 @@ namespace DockerDiagram
                         "일부 Docker 리소스를 정리하지 못해 시트를 유지했습니다. " +
                         "실패 항목을 확인한 뒤 다시 시도할 수 있습니다.",
                         "시트 삭제 중단");
-                    return;
+                    return false;
                 }
 
-                ViewModel.SheetManager.DeleteSheet(sheet);
+                return true;
             }
             catch (OperationCanceledException) when (ViewModel.LifetimeToken.IsCancellationRequested)
             {
@@ -304,12 +300,7 @@ namespace DockerDiagram
             }
             catch (Exception ex)
             {
-                RestoreSheetCleanupState(
-                    sheet,
-                    bindingStates,
-                    itemStates,
-                    previousCondition,
-                    previousDesiredRevision);
+                RestorePreviousState();
                 _dialogService.ShowError(
                     $"시트의 Docker 리소스 정리 계획을 처리하지 못했습니다.\n{ex.GetBaseException().Message}",
                     "시트 삭제");
@@ -318,6 +309,8 @@ namespace DockerDiagram
             {
                 _dialogService.SetBusyCursor(false);
             }
+
+            return false;
         }
 
         private bool EnsureDockerSynchronizationSheet(SheetViewModel sheet)
@@ -661,36 +654,41 @@ namespace DockerDiagram
         /// <summary>
         /// 시트 탭의 컨텍스트 메뉴에서 시트 삭제를 클릭했을 때 호출됩니다.
         /// </summary>
-        private void DeleteSheet_Click(object sender, RoutedEventArgs e)
+        private async void DeleteSheet_Click(object sender, RoutedEventArgs e)
         {
-            var menuItem = sender as MenuItem;
-            var contextMenu = menuItem?.Parent as ContextMenu;
-            var border = contextMenu?.PlacementTarget as FrameworkElement;
-            if (border?.DataContext is SheetViewModel sheet)
+            SheetViewModel? sheet = ResolveSheetFromMenuItem(sender);
+            if (sheet == null)
+                return;
+
+            SheetManagerViewModel sheetManager = ViewModel.SheetManager;
+            if (!sheetManager.CanDeleteSheet(sheet))
             {
-                if (sheet.IsSyncEnabled && sheet.HasManagedRuntimeResources)
-                {
-                    CleanupDockerResourcesAndDeleteSheet_Click(sender, e);
-                    return;
-                }
+                _dialogService.ShowInfo("워크스페이스에는 시트가 한 개 이상 있어야 합니다.", "시트 삭제");
+                return;
+            }
 
-                string retainedRuntimeWarning = sheet.HasManagedRuntimeResources
-                    ? "\n\n이 시트가 관리하던 Docker 리소스는 그대로 유지됩니다."
-                    : string.Empty;
-                string pendingWarning = sheet.IsPendingSynchronization && sheet.HasEverApplied
-                    ? "\n동기화 예정 작업과 삭제 예정 정보는 로컬에서 함께 제거됩니다."
-                    : string.Empty;
-                if (!_dialogService.ShowConfirm(
-                        $"'{sheet.Title}' 시트만 삭제할까요?" +
-                        pendingWarning +
-                        retainedRuntimeWarning +
-                        "\n\n이 작업은 Docker 리소스를 생성·수정·삭제하지 않습니다.",
-                        "시트만 삭제"))
-                {
-                    return;
-                }
+            if (sheet.IsSyncEnabled && sheet.HasManagedRuntimeResources)
+            {
+                await sheetManager.DeleteSheetWithCleanupAsync(
+                    sheet,
+                    () => CleanupDockerResourcesForSheetDeletionAsync(sheet));
+                return;
+            }
 
-                (DataContext as MainViewModel)?.SheetManager.DeleteSheet(sheet);
+            string retainedRuntimeWarning = sheet.HasManagedRuntimeResources
+                ? "\n\n이 시트가 관리하던 Docker 리소스는 그대로 유지됩니다."
+                : string.Empty;
+            string pendingWarning = sheet.IsPendingSynchronization && sheet.HasEverApplied
+                ? "\n동기화 예정 작업과 삭제 예정 정보는 로컬에서 함께 제거됩니다."
+                : string.Empty;
+            if (_dialogService.ShowConfirm(
+                    $"'{sheet.Title}' 시트만 삭제할까요?" +
+                    pendingWarning +
+                    retainedRuntimeWarning +
+                    "\n\n이 작업은 Docker 리소스를 생성·수정·삭제하지 않습니다.",
+                    "시트만 삭제"))
+            {
+                sheetManager.DeleteSheet(sheet);
             }
         }
 

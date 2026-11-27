@@ -213,84 +213,84 @@ public sealed class StackTemplateDeploymentServiceTests
     }
 
     [Fact]
-    public async Task RemoveWithReportCollectsEveryCleanupOutcome()
+    public async Task TemplateRemovalReportsAllOutcomesAndReturnsOnlyUnresolvedTargets()
     {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, StackTemplateDockerServiceProxy>();
-        var docker = (StackTemplateDockerServiceProxy)(object)dockerService;
-        docker.UseScriptedRemovalOutcomes = true;
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var sheet = CreateSheet(dockerService, dialogService);
-        var service = new StackTemplateDeploymentService(dockerService, dialogService);
-        var cleanup = new CollectingProgress<StackTemplateCleanupItemResult>();
-        StackTemplateApplication application = CreateCleanupApplication();
-        docker.RegisterOwnership(application);
+        {
+            using IDockerService dockerService = DispatchProxy.Create<IDockerService, StackTemplateDockerServiceProxy>();
+            var docker = (StackTemplateDockerServiceProxy)(object)dockerService;
+            docker.UseScriptedRemovalOutcomes = true;
+            IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+            using var sheet = CreateSheet(dockerService, dialogService);
+            var service = new StackTemplateDeploymentService(dockerService, dialogService);
+            var cleanup = new CollectingProgress<StackTemplateCleanupItemResult>();
+            StackTemplateApplication application = CreateCleanupApplication();
+            docker.RegisterOwnership(application);
 
-        StackTemplateCleanupReport report = await service.RemoveWithReportAsync(
-            application,
-            sheet,
-            removeDockerResources: true,
-            triggerMessage: "deployment failed",
-            cleanupProgress: cleanup);
+            StackTemplateCleanupReport report = await service.RemoveWithReportAsync(
+                application,
+                sheet,
+                removeDockerResources: true,
+                triggerMessage: "deployment failed",
+                cleanupProgress: cleanup);
 
-        Assert.Equal(4, report.TotalCount);
-        Assert.Equal(1, report.RemovedCount);
-        Assert.Equal(1, report.AlreadyAbsentCount);
-        Assert.Equal(1, report.BlockedCount);
-        Assert.Equal(1, report.FailedCount);
-        Assert.Equal(2, report.UnresolvedCount);
-        Assert.NotNull(report.CompletedAtUtc);
-        Assert.Equal(8, cleanup.Items.Count);
+            Assert.Equal(4, report.TotalCount);
+            Assert.Equal(1, report.RemovedCount);
+            Assert.Equal(1, report.AlreadyAbsentCount);
+            Assert.Equal(1, report.BlockedCount);
+            Assert.Equal(1, report.FailedCount);
+            Assert.Equal(2, report.UnresolvedCount);
+            Assert.NotNull(report.CompletedAtUtc);
+            Assert.Equal(8, cleanup.Items.Count);
+        }
+
+        {
+            using IDockerService dockerService = DispatchProxy.Create<IDockerService, StackTemplateDockerServiceProxy>();
+            var docker = (StackTemplateDockerServiceProxy)(object)dockerService;
+            docker.UseScriptedRemovalOutcomes = true;
+            IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+            using var sheet = CreateSheet(dockerService, dialogService);
+            var service = new StackTemplateDeploymentService(dockerService, dialogService);
+            StackTemplateApplication application = CreateCleanupApplication();
+            docker.RegisterOwnership(application);
+
+            ResidualCleanupOperation? operation = await service.RemoveAsync(
+                application,
+                sheet,
+                removeDockerResources: true,
+                initialFailureMessage: "deployment failed");
+
+            ResidualCleanupOperation residual = Assert.IsType<ResidualCleanupOperation>(operation);
+            Assert.Equal(2, residual.Targets.Count);
+            Assert.Contains(residual.Targets, target =>
+                target.ResourceId == "network-conflict" && target.State == ResidualCleanupState.Blocked);
+            Assert.Contains(residual.Targets, target =>
+                target.ResourceId == "network-fail" && target.State == ResidualCleanupState.Failed);
+            Assert.DoesNotContain(residual.Targets, target => target.ResourceId == "container-ok");
+            Assert.DoesNotContain(residual.Targets, target => target.ResourceId == "volume-missing");
+        }
     }
 
     [Fact]
-    public async Task RemoveAsyncReturnsOnlyBlockedAndFailedResidualTargets()
+    public void TemplateCancellationPreservesTheSourceOfTheRequest()
     {
-        using IDockerService dockerService = DispatchProxy.Create<IDockerService, StackTemplateDockerServiceProxy>();
-        var docker = (StackTemplateDockerServiceProxy)(object)dockerService;
-        docker.UseScriptedRemovalOutcomes = true;
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var sheet = CreateSheet(dockerService, dialogService);
-        var service = new StackTemplateDeploymentService(dockerService, dialogService);
-        StackTemplateApplication application = CreateCleanupApplication();
-        docker.RegisterOwnership(application);
+        {
+            using var cancellation = new StackTemplateDeploymentCancellation();
 
-        ResidualCleanupOperation? operation = await service.RemoveAsync(
-            application,
-            sheet,
-            removeDockerResources: true,
-            initialFailureMessage: "deployment failed");
+            Assert.True(cancellation.RequestCancellation());
+            Assert.False(cancellation.RequestCancellation());
+            Assert.True(cancellation.Token.IsCancellationRequested);
+            Assert.True(cancellation.WasCanceledByUser);
+        }
 
-        ResidualCleanupOperation residual = Assert.IsType<ResidualCleanupOperation>(operation);
-        Assert.Equal(2, residual.Targets.Count);
-        Assert.Contains(residual.Targets, target =>
-            target.ResourceId == "network-conflict" && target.State == ResidualCleanupState.Blocked);
-        Assert.Contains(residual.Targets, target =>
-            target.ResourceId == "network-fail" && target.State == ResidualCleanupState.Failed);
-        Assert.DoesNotContain(residual.Targets, target => target.ResourceId == "container-ok");
-        Assert.DoesNotContain(residual.Targets, target => target.ResourceId == "volume-missing");
-    }
+        {
+            using var lifetime = new CancellationTokenSource();
+            using var cancellation = new StackTemplateDeploymentCancellation(lifetime.Token);
 
-    [Fact]
-    public void UserCancellationIsIdempotentAndIdentifiesItsSource()
-    {
-        using var cancellation = new StackTemplateDeploymentCancellation();
+            lifetime.Cancel();
 
-        Assert.True(cancellation.RequestCancellation());
-        Assert.False(cancellation.RequestCancellation());
-        Assert.True(cancellation.Token.IsCancellationRequested);
-        Assert.True(cancellation.WasCanceledByUser);
-    }
-
-    [Fact]
-    public void LifetimeCancellationDoesNotMasqueradeAsUserCancellation()
-    {
-        using var lifetime = new CancellationTokenSource();
-        using var cancellation = new StackTemplateDeploymentCancellation(lifetime.Token);
-
-        lifetime.Cancel();
-
-        Assert.True(cancellation.Token.IsCancellationRequested);
-        Assert.False(cancellation.WasCanceledByUser);
+            Assert.True(cancellation.Token.IsCancellationRequested);
+            Assert.False(cancellation.WasCanceledByUser);
+        }
     }
 
     private static SheetViewModel CreateSheet(

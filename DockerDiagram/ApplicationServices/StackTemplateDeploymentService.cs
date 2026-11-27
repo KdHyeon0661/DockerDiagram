@@ -77,6 +77,7 @@ namespace DockerDiagram.ApplicationServices
             ArgumentNullException.ThrowIfNull(options);
             ArgumentNullException.ThrowIfNull(sheet);
 
+            using IDisposable? runtimeMutation = options.DeployToDocker ? sheet.BeginRuntimeMutation() : null;
             var application = new StackTemplateApplication();
             var values = BuildValues(template, options);
             application.TemplateName = template.Name;
@@ -935,7 +936,7 @@ namespace DockerDiagram.ApplicationServices
                     ref cleanupOrder);
 
                 foreach (StackTemplateCleanupItemResult item in cleanupReport.Items)
-                    cleanupProgress?.Report(CloneCleanupItem(item));
+                    cleanupProgress?.Report(item.CreateSnapshot());
             }
 
             foreach (var connector in application.Connectors.ToList())
@@ -1041,7 +1042,7 @@ namespace DockerDiagram.ApplicationServices
                         ex);
                 }
 
-                cleanupProgress?.Report(CloneCleanupItem(item));
+                cleanupProgress?.Report(item.CreateSnapshot());
             }
 
             sheet.UpdateGroupLayering();
@@ -1281,22 +1282,6 @@ namespace DockerDiagram.ApplicationServices
                     ? "정리 대기 중"
                     : "생성 여부를 확인하지 못했습니다. 소유권 확인 후 다시 정리해야 합니다.",
                 AttemptAutomatically = attemptAutomatically
-            };
-
-        private static StackTemplateCleanupItemResult CloneCleanupItem(
-            StackTemplateCleanupItemResult item) =>
-            new()
-            {
-                ItemId = item.ItemId,
-                ResourceKind = item.ResourceKind,
-                ResourceId = item.ResourceId,
-                ResourceName = item.ResourceName,
-                OwnershipResourceKey = item.OwnershipResourceKey,
-                CleanupOrder = item.CleanupOrder,
-                Outcome = item.Outcome,
-                Message = item.Message,
-                AttemptedAtUtc = item.AttemptedAtUtc,
-                AttemptAutomatically = item.AttemptAutomatically
             };
 
         private static string GetCleanupDisplayName(StackTemplateCleanupItemResult item) =>

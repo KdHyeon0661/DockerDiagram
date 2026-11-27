@@ -526,6 +526,12 @@ namespace DockerDiagram.ApplicationServices
             OwnedCleanupResource resource,
             ResidualCleanupTarget target)
         {
+            if (!string.IsNullOrWhiteSpace(target.ResourceId))
+            {
+                return resource.Id.Equals(target.ResourceId, target.ResourceKind == ResidualCleanupResourceKind.Volume
+                    ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+            }
+
             if (!string.IsNullOrWhiteSpace(target.OwnershipResourceKey))
             {
                 return resource.Labels.TryGetValue(
@@ -544,18 +550,7 @@ namespace DockerDiagram.ApplicationServices
                            StringComparison.OrdinalIgnoreCase);
             }
 
-            // Docker ID를 알고 있는 잔여 리소스는 반드시 그 ID만 허용한다.
-            // ID가 사라진 뒤 같은 이름으로 새 리소스가 생성되어도 정리 대상에
-            // 포함되지 않도록 이름은 ID가 없을 때만 보조 식별자로 사용한다.
-            if (!string.IsNullOrWhiteSpace(target.ResourceId))
-            {
-                return resource.Id.Equals(
-                    target.ResourceId,
-                    StringComparison.OrdinalIgnoreCase);
-            }
-
-            return !string.IsNullOrWhiteSpace(target.ResourceName) &&
-                   resource.Name.Equals(target.ResourceName, StringComparison.OrdinalIgnoreCase);
+            return false;
         }
 
         private static string GetExpectedResourceType(ResidualCleanupResourceKind resourceKind) =>
@@ -599,9 +594,7 @@ namespace DockerDiagram.ApplicationServices
 
                 Docker.DotNet.Models.EndpointSettings? actual =
                     container.NetworkSettings.Networks
-                    .Where(pair =>
-                        pair.Key.Equals(target.ResourceId, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(
+                    .Where(pair => string.Equals(
                             pair.Value.NetworkID,
                             target.ResourceId,
                             StringComparison.OrdinalIgnoreCase))

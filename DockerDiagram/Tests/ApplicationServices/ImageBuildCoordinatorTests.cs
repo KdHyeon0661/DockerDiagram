@@ -28,49 +28,47 @@ public sealed class ImageBuildCoordinatorTests
     }
 
     [Fact]
-    public async Task BuildAsyncRejectsUnavailableBackendBeforeExecution()
+    public async Task CoordinatorRejectsUnavailableInvalidAndCanceledRequestsBeforeExecution()
     {
-        var backend = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
-        var coordinator = new ImageBuildCoordinator(backend);
+        {
+            var backend = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
+            var coordinator = new ImageBuildCoordinator(backend);
 
-        NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(
-            () => coordinator.BuildAsync(ValidBuildxRequest()));
+            NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(
+                () => coordinator.BuildAsync(ValidBuildxRequest()));
 
-        Assert.Contains("Buildx", error.Message, StringComparison.Ordinal);
-        Assert.Null(backend.Request);
-    }
+            Assert.Contains("Buildx", error.Message, StringComparison.Ordinal);
+            Assert.Null(backend.Request);
+        }
 
-    [Fact]
-    public async Task CoordinatorRejectsInvalidConstructionAndRequestBeforeExecution()
-    {
-        var first = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
-        var duplicate = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
+        {
+            var first = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
+            var duplicate = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
 
-        Assert.Throws<ArgumentException>(() => new ImageBuildCoordinator());
-        Assert.Throws<ArgumentException>(() => new ImageBuildCoordinator(first, duplicate));
+            Assert.Throws<ArgumentException>(() => new ImageBuildCoordinator());
+            Assert.Throws<ArgumentException>(() => new ImageBuildCoordinator(first, duplicate));
 
-        var coordinator = new ImageBuildCoordinator(first);
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            coordinator.BuildAsync(ValidRequest() with { ImageReference = " " }));
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            coordinator.BuildAsync(ValidRequest() with { BuildContextPath = "" }));
-        await Assert.ThrowsAsync<ArgumentException>(() =>
-            coordinator.BuildAsync(ValidRequest() with { DockerfilePath = "" }));
-        Assert.Null(first.Request);
-    }
+            var coordinator = new ImageBuildCoordinator(first);
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                coordinator.BuildAsync(ValidRequest() with { ImageReference = " " }));
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                coordinator.BuildAsync(ValidRequest() with { BuildContextPath = "" }));
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                coordinator.BuildAsync(ValidRequest() with { DockerfilePath = "" }));
+            Assert.Null(first.Request);
+        }
 
-    [Fact]
-    public async Task BuildAsyncHonorsPreCanceledTokenBeforeCallingBackend()
-    {
-        var backend = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
-        var coordinator = new ImageBuildCoordinator(backend);
-        using var cancellation = new CancellationTokenSource();
-        cancellation.Cancel();
+        {
+            var backend = new RecordingImageBuildBackend(ImageBuildBackend.DockerEngineApi);
+            var coordinator = new ImageBuildCoordinator(backend);
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            coordinator.BuildAsync(ValidRequest(), cancellationToken: cancellation.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                coordinator.BuildAsync(ValidRequest(), cancellationToken: cancellation.Token));
 
-        Assert.Null(backend.Request);
+            Assert.Null(backend.Request);
+        }
     }
 
     private static ImageBuildRequest ValidRequest() =>

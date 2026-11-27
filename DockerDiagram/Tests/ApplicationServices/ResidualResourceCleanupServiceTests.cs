@@ -10,53 +10,46 @@ namespace DockerDiagram.Tests;
 public sealed class ResidualResourceCleanupServiceTests
 {
     [Fact]
-    public async Task RetryVolumeWithMatchingOwnershipRemovesVolume()
+    public async Task RetryVolumeDeletesOnlyWhenCurrentOwnershipMatches()
     {
         ConnectionProfile profile = LocalProfile("profile-a");
-        using IDockerService dockerService =
-            DispatchProxy.Create<IDockerService, ResidualCleanupDockerServiceProxy>();
-        var docker = (ResidualCleanupDockerServiceProxy)(object)dockerService;
-        docker.VolumeLabels[ResidualCleanupOwnership.OperationLabelKey] = "operation-a";
-        using var service = new ResidualResourceCleanupService();
-        ResidualCleanupOperation operation = service.Register(CreateVolumeOperation(
-            profile,
-            "operation-a",
-            ResidualCleanupState.Failed));
+        (string RegisteredOperation, string CurrentOwner, bool CanRemove)[] cases =
+        [
+            ("operation-a", "operation-a", true),
+            ("older-operation", "newer-operation", false)
+        ];
 
-        ResidualCleanupAttemptResult result = await service.RetryAsync(
-            operation.OperationId,
-            targetIds: null,
-            profile,
-            dockerService);
+        await Assert.AllAsync(cases, async testCase =>
+        {
+            using IDockerService dockerService =
+                DispatchProxy.Create<IDockerService, ResidualCleanupDockerServiceProxy>();
+            var docker = (ResidualCleanupDockerServiceProxy)(object)dockerService;
+            docker.VolumeLabels[ResidualCleanupOwnership.OperationLabelKey] = testCase.CurrentOwner;
+            using var service = new ResidualResourceCleanupService();
+            ResidualCleanupOperation operation = service.Register(CreateVolumeOperation(
+                profile,
+                testCase.RegisteredOperation,
+                ResidualCleanupState.Failed));
 
-        Assert.True(result.AllResolved);
-        Assert.Equal("cache-volume", docker.RemovedVolume);
-        Assert.Equal(ResidualCleanupState.Removed, operation.Targets.Single().State);
-    }
+            ResidualCleanupAttemptResult result = await service.RetryAsync(
+                operation.OperationId,
+                targetIds: null,
+                profile,
+                dockerService);
 
-    [Fact]
-    public async Task RetryVolumeWithDifferentOwnershipBlocksDeletion()
-    {
-        ConnectionProfile profile = LocalProfile("profile-a");
-        using IDockerService dockerService =
-            DispatchProxy.Create<IDockerService, ResidualCleanupDockerServiceProxy>();
-        var docker = (ResidualCleanupDockerServiceProxy)(object)dockerService;
-        docker.VolumeLabels[ResidualCleanupOwnership.OperationLabelKey] = "newer-operation";
-        using var service = new ResidualResourceCleanupService();
-        ResidualCleanupOperation operation = service.Register(CreateVolumeOperation(
-            profile,
-            "older-operation",
-            ResidualCleanupState.Failed));
-
-        ResidualCleanupAttemptResult result = await service.RetryAsync(
-            operation.OperationId,
-            targetIds: null,
-            profile,
-            dockerService);
-
-        Assert.Equal(1, result.BlockedCount);
-        Assert.Null(docker.RemovedVolume);
-        Assert.Contains("소유권 라벨", operation.Targets.Single().LastError, StringComparison.Ordinal);
+            if (testCase.CanRemove)
+            {
+                Assert.True(result.AllResolved);
+                Assert.Equal("cache-volume", docker.RemovedVolume);
+                Assert.Equal(ResidualCleanupState.Removed, operation.Targets.Single().State);
+            }
+            else
+            {
+                Assert.Equal(1, result.BlockedCount);
+                Assert.Null(docker.RemovedVolume);
+                Assert.Contains("소유권 라벨", operation.Targets.Single().LastError, StringComparison.Ordinal);
+            }
+        });
     }
 
     [Fact]

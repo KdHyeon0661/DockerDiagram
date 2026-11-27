@@ -180,6 +180,9 @@ namespace DockerDiagram.Models
         public DateTimeOffset AttemptedAtUtc { get; set; } = DateTimeOffset.UtcNow;
         public bool AttemptAutomatically { get; set; } = true;
 
+        internal StackTemplateCleanupItemResult CreateSnapshot() =>
+            (StackTemplateCleanupItemResult)MemberwiseClone();
+
         public bool RequiresOwnershipVerification =>
             !AttemptAutomatically && Outcome == StackTemplateCleanupOutcome.Pending;
 

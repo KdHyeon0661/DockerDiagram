@@ -85,6 +85,8 @@ public sealed class GroupNetworkTransactionTests
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             removeGroup.RemoveNodeAsync(removeNode));
         Assert.Contains(removeNode, removeGroup.ContainedNodes);
+        var proxy = (FailingNetworkMutationProxy)(object)networkService;
+        Assert.Equal(new[] { "id-add-net", "id-remove-net" }, proxy.NetworkIds);
     }
 
     private static GroupViewModel CreateGroup(
@@ -93,7 +95,9 @@ public sealed class GroupNetworkTransactionTests
         string name) =>
         new(0, 0, 300, 200, networkService, dialogService, name, GroupType.Network)
         {
-            IsDockerConnected = true
+            RuntimeResourceId = $"id-{name}",
+            IsDockerConnected = true,
+            ResourceOwnership = DiagramResourceOwnership.ExternalReference
         };
 
     private static NodeViewModel CreateNode(
@@ -104,20 +108,25 @@ public sealed class GroupNetworkTransactionTests
         {
             Name = id,
             Type = NodeType.Container,
-            ContainerId = id
+            ContainerId = id,
+            ResourceOwnership = DiagramResourceOwnership.ExternalReference
         };
 }
 
 public class FailingNetworkMutationProxy : DispatchProxy
 {
-    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
-        targetMethod?.Name switch
+    public List<string> NetworkIds { get; } = [];
+
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+    {
+        switch (targetMethod?.Name)
         {
-            nameof(INetworkService.ConnectNetworkAsync) => Task.FromException(
-                new InvalidOperationException("connect failed")),
-            nameof(INetworkService.DisconnectNetworkAsync) => Task.FromException(
-                new InvalidOperationException("disconnect failed")),
-            _ => throw new NotSupportedException(
-                $"Unexpected network service call: {targetMethod?.Name}")
-        };
+            case nameof(INetworkService.ConnectNetworkAsync):
+            case nameof(INetworkService.DisconnectNetworkAsync):
+                NetworkIds.Add((string)args![0]!);
+                return Task.FromException(new InvalidOperationException("network mutation failed"));
+            default:
+                throw new NotSupportedException($"Unexpected network service call: {targetMethod?.Name}");
+        }
+    }
 }

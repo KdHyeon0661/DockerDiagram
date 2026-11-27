@@ -10,65 +10,63 @@ namespace DockerDiagram.Tests;
 public sealed class SwarmServiceCreationPreflightTests
 {
     [Fact]
-    public async Task MissingIngressWhenRepairIsDeclinedDoesNotCreateNodeOrService()
+    public async Task ServiceCreationRepairsIngressOnlyWhenRequiredAndConfirmed()
     {
-        using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
-        var docker = (SwarmCreationDockerServiceProxy)(object)service;
-        IDialogService dialog = DispatchProxy.Create<IDialogService, DeclineRepairDialogProxy>();
-        using DockerServiceFactory factory = CreateDockerServiceFactory();
-        using MainViewModel main = CreateSwarmMainViewModel(service, dialog, factory);
+        {
+            using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
+            var docker = (SwarmCreationDockerServiceProxy)(object)service;
+            IDialogService dialog = DispatchProxy.Create<IDialogService, DeclineRepairDialogProxy>();
+            using DockerServiceFactory factory = CreateDockerServiceFactory();
+            using MainViewModel main = CreateSwarmMainViewModel(service, dialog, factory);
 
-        await main.CreateSwarmServiceNodeAsync(CreateOptions(SwarmPublishMode.Ingress), 100, 100);
+            await main.CreateSwarmServiceNodeAsync(CreateOptions(SwarmPublishMode.Ingress), 100, 100);
 
-        Assert.Equal(1, docker.NetworkQueryCount);
-        Assert.Equal(0, docker.NetworkCreateCount);
-        Assert.Equal(0, docker.ServiceCreateCount);
-        Assert.Empty(main.ActiveSheet!.Nodes);
-    }
+            Assert.Equal(1, docker.NetworkQueryCount);
+            Assert.Equal(0, docker.NetworkCreateCount);
+            Assert.Equal(0, docker.ServiceCreateCount);
+            Assert.Empty(main.ActiveSheet!.Nodes);
+        }
 
-    [Fact]
-    public async Task MissingIngressWhenRepairIsConfirmedRepairsBeforeCreatingService()
-    {
-        using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
-        var docker = (SwarmCreationDockerServiceProxy)(object)service;
-        docker.FailServiceCreation = true;
-        IDialogService dialog = DispatchProxy.Create<IDialogService, ConfirmRepairDialogProxy>();
-        var dialogProxy = (ConfirmRepairDialogProxy)(object)dialog;
-        using DockerServiceFactory factory = CreateDockerServiceFactory();
-        using MainViewModel main = CreateSwarmMainViewModel(service, dialog, factory);
+        {
+            using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
+            var docker = (SwarmCreationDockerServiceProxy)(object)service;
+            docker.FailServiceCreation = true;
+            IDialogService dialog = DispatchProxy.Create<IDialogService, ConfirmRepairDialogProxy>();
+            var dialogProxy = (ConfirmRepairDialogProxy)(object)dialog;
+            using DockerServiceFactory factory = CreateDockerServiceFactory();
+            using MainViewModel main = CreateSwarmMainViewModel(service, dialog, factory);
 
-        await main.CreateSwarmServiceNodeAsync(CreateOptions(SwarmPublishMode.Ingress), 100, 100);
+            await main.CreateSwarmServiceNodeAsync(CreateOptions(SwarmPublishMode.Ingress), 100, 100);
 
-        Assert.True(
-            docker.NetworkQueryCount == 2,
-            $"Expected two ingress network queries, but observed {docker.NetworkQueryCount}. " +
-            $"Runtime={main.ActiveSheet?.RuntimeKind}, " +
-            $"Unavailable={main.ActiveSheet?.IsRuntimeUnavailable}, " +
-            $"ServiceMatches={ReferenceEquals(service, main.ActiveSheet?.DockerService)}, " +
-            $"LastError={dialogProxy.LastError}");
-        Assert.Equal(1, docker.NetworkCreateCount);
-        Assert.True(docker.LastNetworkOptions?.Ingress);
-        Assert.Equal(1, docker.ServiceCreateCount);
-        NodeViewModel failedNode = Assert.Single(main.ActiveSheet!.Nodes);
-        Assert.True(failedNode.IsCreationFailed);
-        Assert.Same(main.ActiveSheet, failedNode.ParentSheet);
-    }
+            Assert.True(
+                docker.NetworkQueryCount == 2,
+                $"Expected two ingress network queries, but observed {docker.NetworkQueryCount}. " +
+                $"Runtime={main.ActiveSheet?.RuntimeKind}, " +
+                $"Unavailable={main.ActiveSheet?.IsRuntimeUnavailable}, " +
+                $"ServiceMatches={ReferenceEquals(service, main.ActiveSheet?.DockerService)}, " +
+                $"LastError={dialogProxy.LastError}");
+            Assert.Equal(1, docker.NetworkCreateCount);
+            Assert.True(docker.LastNetworkOptions?.Ingress);
+            Assert.Equal(1, docker.ServiceCreateCount);
+            NodeViewModel failedNode = Assert.Single(main.ActiveSheet!.Nodes);
+            Assert.True(failedNode.IsCreationFailed);
+            Assert.Same(main.ActiveSheet, failedNode.ParentSheet);
+        }
 
-    [Fact]
-    public async Task HostPublishingDoesNotRequireOrRepairIngress()
-    {
-        using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
-        var docker = (SwarmCreationDockerServiceProxy)(object)service;
-        docker.FailServiceCreation = true;
-        IDialogService dialog = DispatchProxy.Create<IDialogService, DeclineRepairDialogProxy>();
-        using DockerServiceFactory factory = CreateDockerServiceFactory();
-        using MainViewModel main = CreateSwarmMainViewModel(service, dialog, factory);
+        {
+            using ISwarmCreationTestService service = DispatchProxy.Create<ISwarmCreationTestService, SwarmCreationDockerServiceProxy>();
+            var docker = (SwarmCreationDockerServiceProxy)(object)service;
+            docker.FailServiceCreation = true;
+            IDialogService dialog = DispatchProxy.Create<IDialogService, DeclineRepairDialogProxy>();
+            using DockerServiceFactory factory = CreateDockerServiceFactory();
+            using MainViewModel main = CreateSwarmMainViewModel(service, dialog, factory);
 
-        await main.CreateSwarmServiceNodeAsync(CreateOptions(SwarmPublishMode.Host), 100, 100);
+            await main.CreateSwarmServiceNodeAsync(CreateOptions(SwarmPublishMode.Host), 100, 100);
 
-        Assert.Equal(0, docker.NetworkQueryCount);
-        Assert.Equal(0, docker.NetworkCreateCount);
-        Assert.Equal(1, docker.ServiceCreateCount);
+            Assert.Equal(0, docker.NetworkQueryCount);
+            Assert.Equal(0, docker.NetworkCreateCount);
+            Assert.Equal(1, docker.ServiceCreateCount);
+        }
     }
 
     [Fact]

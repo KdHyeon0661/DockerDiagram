@@ -57,7 +57,30 @@ namespace DockerDiagram.ViewModels
     public class SheetViewModel : ViewModelBase, IDisposable
     {
         private int _layoutUpdateDepth;
+        private int _runtimeMutationDepth;
+        internal long RuntimeMutationRevision { get; private set; }
+        internal bool IsRuntimeMutationInProgress => _runtimeMutationDepth > 0;
         public bool IsLayoutUpdating => _layoutUpdateDepth > 0;
+
+        internal IDisposable BeginRuntimeMutation()
+        {
+            _runtimeMutationDepth++;
+            RuntimeMutationRevision++;
+            return new RuntimeMutationScope(this);
+        }
+
+        private sealed class RuntimeMutationScope(SheetViewModel sheet) : IDisposable
+        {
+            private SheetViewModel? _sheet = sheet;
+
+            public void Dispose()
+            {
+                if (_sheet == null) return;
+                _sheet._runtimeMutationDepth--;
+                _sheet.RuntimeMutationRevision++;
+                _sheet = null;
+            }
+        }
 
         public IDisposable BeginLayoutUpdate()
         {
@@ -658,6 +681,14 @@ namespace DockerDiagram.ViewModels
             return _synchronizationTracker!.SuppressTracking();
         }
 
+        internal void AcceptObservedTopology(bool forceModified = true)
+        {
+            StartSynchronizationTracking();
+            bool changed = _synchronizationTracker!.AcceptObservedTopology();
+            if (forceModified || changed)
+                SynchronizationModified?.Invoke(this, EventArgs.Empty);
+        }
+
         internal void RecordDeployedRuntimeResources(IEnumerable<ConnectableItemViewModel> items)
         {
             using IDisposable suppression = SuppressSynchronizationTracking();
@@ -693,9 +724,9 @@ namespace DockerDiagram.ViewModels
 
         #region Node Methods
         /// <summary>
-        /// 지정된 좌표에 새로운 도커 노드(컨테이너, 볼륨, 인터넷)를 생성하여 도화지에 추가합니다.
+        /// 지정된 좌표에 노드를 배치하고 생성된 노드를 반환합니다.
         /// </summary>
-        public void CreateNodeAt(DockerNodeBase nodeModel, double x, double y)
+        internal NodeViewModel PlaceNodeAt(DockerNodeBase nodeModel, double x, double y)
         {
             NodeViewModel nodeVm = nodeModel switch
             {
@@ -840,6 +871,7 @@ namespace DockerDiagram.ViewModels
             }
 
             Nodes.Add(nodeVm);
+            return nodeVm;
         }
 
         /// <summary>
@@ -848,7 +880,9 @@ namespace DockerDiagram.ViewModels
         /// </summary>
         public void SynchronizeContainerMounts(
             NodeViewModel container,
-            IEnumerable<ContainerMountSpec>? mounts)
+            IEnumerable<ContainerMountSpec>? mounts,
+            bool existingStorageOnly = false,
+            bool allowHostPathCreation = false)
         {
             if (container.Type != NodeType.Container || container.IsSwarmService || container.IsKubernetesResource)
                 return;
@@ -881,9 +915,22 @@ namespace DockerDiagram.ViewModels
             int storageIndex = 0;
             foreach (ContainerMountSpec mount in diagramMounts)
             {
-                NodeViewModel storage = mount.Kind == MountKind.Volume
-                    ? GetOrCreateVolumeNode(mount, container, storageIndex)
-                    : GetOrCreateHostPathNode(mount, container, storageIndex);
+                NodeViewModel? storage;
+                if (existingStorageOnly && (mount.Kind == MountKind.Volume || !allowHostPathCreation))
+                {
+                    NodeType storageType = mount.Kind == MountKind.Volume ? NodeType.Volume : NodeType.HostPath;
+                    storage = Nodes.FirstOrDefault(node => node.Type == storageType &&
+                                                          !node.IsDraft && !node.HasPendingSyncChange &&
+                                                          StorageSourceEquals(node, mount.Source));
+                    if (storage == null)
+                        continue;
+                }
+                else
+                {
+                    storage = mount.Kind == MountKind.Volume
+                        ? GetOrCreateVolumeNode(mount, container, storageIndex)
+                        : GetOrCreateHostPathNode(mount, container, storageIndex);
+                }
 
                 ConnectorViewModel? connector = Connectors.FirstOrDefault(candidate =>
                     candidate.RelationType == RelationType.VolumeMount &&
@@ -892,11 +939,12 @@ namespace DockerDiagram.ViewModels
                     string.Equals(candidate.MountPath, mount.Target, StringComparison.Ordinal));
                 if (connector == null)
                 {
+                    bool storageIsLeft = existingStorageOnly && storage.CenterX < container.CenterX;
                     connector = new ConnectorViewModel(
                         container,
                         storage,
-                        PortDirection.Right,
-                        PortDirection.Left,
+                        storageIsLeft ? PortDirection.Left : PortDirection.Right,
+                        storageIsLeft ? PortDirection.Right : PortDirection.Left,
                         _dialogService)
                     {
                         RelationType = RelationType.VolumeMount
@@ -927,8 +975,7 @@ namespace DockerDiagram.ViewModels
         {
             NodeViewModel? volume = Nodes.FirstOrDefault(node =>
                 node.Type == NodeType.Volume &&
-                (string.Equals(node.Name, mount.Source, StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(node.EffectiveVolumeName, mount.Source, StringComparison.OrdinalIgnoreCase)));
+                string.Equals(node.MountVolumeName, mount.Source, StringComparison.Ordinal));
             if (volume != null)
                 return volume;
 
@@ -1018,8 +1065,7 @@ namespace DockerDiagram.ViewModels
         private static bool StorageSourceEquals(NodeViewModel storage, string source) =>
             storage.Type == NodeType.HostPath
                 ? HostPathEquals(storage.HostPath, source)
-                : string.Equals(storage.EffectiveVolumeName, source, StringComparison.OrdinalIgnoreCase) ||
-                  string.Equals(storage.Name, source, StringComparison.OrdinalIgnoreCase);
+                : string.Equals(storage.MountVolumeName, source, StringComparison.Ordinal);
 
         private static bool HostPathEquals(string left, string right)
             => ContainerMountParser.HostPathsEqual(left, right);
@@ -1153,6 +1199,36 @@ namespace DockerDiagram.ViewModels
         {
             group.ParentSheet = this;
             Groups.Add(group);
+        }
+
+        internal GroupViewModel PlaceObservedDockerNetwork(DockerNetworkGroup network, Rect bounds)
+        {
+            var group = new GroupViewModel(
+                bounds.X, bounds.Y, bounds.Width, bounds.Height,
+                DockerService, _dialogService, network.Name, GroupType.Network)
+            {
+                Id = network.Id,
+                Driver = network.Driver,
+                ComposeNetworkName = network.Name,
+                ComposeProjectIdentity = network.IsComposeManaged
+                    ? DockerComposeProject.CreateIdentityKey(
+                        network.ProjectSource, network.ComposeProjectName,
+                        network.ComposeWorkingDirectory, network.ComposeConfigFiles)
+                    : string.Empty,
+                ComposeProjectName = network.ComposeProjectName,
+                RuntimeKind = RuntimeKind.DockerEngine,
+                ResourceKind = RuntimeResourceKind.DockerNetwork,
+                BindingState = RuntimeBindingState.Bound,
+                RuntimeResourceId = network.Id,
+                ResourceOwnership = DiagramResourceOwnership.ExternalReference,
+                ResourceSyncState = DiagramResourceSyncState.Synchronized,
+                HasEverApplied = true,
+                LastSyncVerifiedAtUtc = DateTime.UtcNow,
+                External = true,
+                IsDockerConnected = true
+            };
+            AddGroup(group);
+            return group;
         }
 
         /// <summary>

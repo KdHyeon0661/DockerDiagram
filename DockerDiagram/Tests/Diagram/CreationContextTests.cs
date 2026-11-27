@@ -13,6 +13,20 @@ public sealed class CreationContextTests
     private static readonly string[] ExpectedDockerRunTokens = new[] { "docker", "run", "--name", "web", "nginx:latest" };
 
     [Fact]
+    public void DockerRunResultUsesTheUniqueCreationIdentity()
+    {
+        const string label = "com.dockerdiagram.cli-creation";
+        const string operation = "operation-a";
+        var oldContainer = new DockerContainer { Id = "old-id", Name = "web", Labels = { [label] = "operation-b" } };
+        var created = new DockerContainer { Id = "created-id", Name = "web", Labels = { [label] = operation } };
+        var ambiguous = new DockerContainer { Id = "another-id", Name = "other", Labels = { [label] = operation } };
+
+        Assert.Same(created, MainViewModel.MatchCliCreatedContainer([oldContainer, created], operation));
+        Assert.Null(MainViewModel.MatchCliCreatedContainer([oldContainer], operation));
+        Assert.Null(MainViewModel.MatchCliCreatedContainer([created, ambiguous], operation));
+    }
+
+    [Fact]
     public void ParseDockerRunCommandAcceptsOnlyDockerRun()
     {
         List<string> tokens = MainViewModel.ParseDockerRunCommand(
@@ -73,105 +87,104 @@ public sealed class CreationContextTests
     }
 
     [Fact]
-    public async Task CreateContainerMarksPreExistingNamedVolumeAsExternalReference()
+    public async Task CreateContainerPreservesVolumeOwnershipAndUsesConservativeFallbacks()
     {
-        using IDockerService service = DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>();
-        var proxy = (CreationDockerServiceProxy)(object)service;
-        proxy.Volumes.Add(new DockerVolume { Name = "important-data", Id = "volume-id" });
-
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var factory = new DockerServiceFactory(_ =>
-            DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>());
-        using var main = new MainViewModel(service, dialogService, factory);
-
-        await main.CreateNewContainerNodeAsync(
-            "web",
-            "nginx",
-            "latest",
-            new List<string>(),
-            new List<string>(),
-            new[]
-            {
-                new ContainerMountSpec
-                {
-                    Kind = MountKind.Volume,
-                    Source = "important-data",
-                    Target = "/data"
-                }
-            },
-            "no",
-            0,
-            0,
-            100,
-            100);
-
-        NodeViewModel volume = Assert.Single(main.ActiveSheet!.Nodes, node => node.Type == NodeType.Volume);
-        Assert.Equal("important-data", volume.EffectiveVolumeName);
-        Assert.True(volume.VolumeExternal);
-    }
-
-    [Fact]
-    public async Task CreateContainerDoesNotOverwriteOwnershipOfVolumeAlreadyOnSheet()
-    {
-        using IDockerService service = DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>();
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var factory = new DockerServiceFactory(_ =>
-            DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>());
-        using var main = new MainViewModel(service, dialogService, factory);
-        var existingVolume = new NodeViewModel(service, service, dialogService)
         {
-            Type = NodeType.Volume,
-            Name = "app-data",
-            DockerVolumeName = "app-data",
-            VolumeExternal = false,
-            ParentSheet = main.ActiveSheet
-        };
-        main.ActiveSheet!.Nodes.Add(existingVolume);
+            using IDockerService service = DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>();
+            var proxy = (CreationDockerServiceProxy)(object)service;
+            proxy.Volumes.Add(new DockerVolume { Name = "important-data", Id = "volume-id" });
 
-        await main.CreateNewContainerNodeAsync(
-            "worker",
-            "nginx",
-            "latest",
-            [],
-            [],
-            [new ContainerMountSpec { Kind = MountKind.Volume, Source = "app-data", Target = "/data" }],
-            "no",
-            0,
-            0,
-            100,
-            100);
+            IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+            using var factory = new DockerServiceFactory(_ =>
+                DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>());
+            using var main = new MainViewModel(service, dialogService, factory);
 
-        Assert.False(existingVolume.VolumeExternal);
-        Assert.Same(existingVolume, Assert.Single(main.ActiveSheet.Nodes, node => node.Type == NodeType.Volume));
+            await main.CreateNewContainerNodeAsync(
+                "web",
+                "nginx",
+                "latest",
+                new List<string>(),
+                new List<string>(),
+                new[]
+                {
+                    new ContainerMountSpec
+                    {
+                        Kind = MountKind.Volume,
+                        Source = "important-data",
+                        Target = "/data"
+                    }
+                },
+                "no",
+                0,
+                0,
+                100,
+                100);
+
+            NodeViewModel volume = Assert.Single(main.ActiveSheet!.Nodes, node => node.Type == NodeType.Volume);
+            Assert.Equal("important-data", volume.EffectiveVolumeName);
+            Assert.True(volume.VolumeExternal);
+        }
+
+        {
+            using IDockerService service = DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>();
+            IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+            using var factory = new DockerServiceFactory(_ =>
+                DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>());
+            using var main = new MainViewModel(service, dialogService, factory);
+            var existingVolume = new NodeViewModel(service, service, dialogService)
+            {
+                Type = NodeType.Volume,
+                Name = "app-data",
+                DockerVolumeName = "app-data",
+                VolumeExternal = false,
+                ParentSheet = main.ActiveSheet
+            };
+            main.ActiveSheet!.Nodes.Add(existingVolume);
+
+            await main.CreateNewContainerNodeAsync(
+                "worker",
+                "nginx",
+                "latest",
+                [],
+                [],
+                [new ContainerMountSpec { Kind = MountKind.Volume, Source = "app-data", Target = "/data" }],
+                "no",
+                0,
+                0,
+                100,
+                100);
+
+            Assert.False(existingVolume.VolumeExternal);
+            Assert.Same(existingVolume, Assert.Single(main.ActiveSheet.Nodes, node => node.Type == NodeType.Volume));
+        }
+
+        {
+            using IDockerService service = DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>();
+            var proxy = (CreationDockerServiceProxy)(object)service;
+            proxy.ThrowOnVolumeQuery = true;
+            IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+            using var factory = new DockerServiceFactory(_ =>
+                DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>());
+            using var main = new MainViewModel(service, dialogService, factory);
+
+            await main.CreateNewContainerNodeAsync(
+                "worker",
+                "nginx",
+                "latest",
+                [],
+                [],
+                [new ContainerMountSpec { Kind = MountKind.Volume, Source = "uncertain-data", Target = "/data" }],
+                "no",
+                0,
+                0,
+                100,
+                100);
+
+            NodeViewModel volume = Assert.Single(main.ActiveSheet!.Nodes, node => node.Type == NodeType.Volume);
+            Assert.True(volume.VolumeExternal);
+        }
     }
 
-    [Fact]
-    public async Task CreateContainerUsesConservativeOwnershipWhenVolumeInventoryFails()
-    {
-        using IDockerService service = DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>();
-        var proxy = (CreationDockerServiceProxy)(object)service;
-        proxy.ThrowOnVolumeQuery = true;
-        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
-        using var factory = new DockerServiceFactory(_ =>
-            DispatchProxy.Create<IDockerService, CreationDockerServiceProxy>());
-        using var main = new MainViewModel(service, dialogService, factory);
-
-        await main.CreateNewContainerNodeAsync(
-            "worker",
-            "nginx",
-            "latest",
-            [],
-            [],
-            [new ContainerMountSpec { Kind = MountKind.Volume, Source = "uncertain-data", Target = "/data" }],
-            "no",
-            0,
-            0,
-            100,
-            100);
-
-        NodeViewModel volume = Assert.Single(main.ActiveSheet!.Nodes, node => node.Type == NodeType.Volume);
-        Assert.True(volume.VolumeExternal);
-    }
 }
 
 public class CreationDockerServiceProxy : DispatchProxy

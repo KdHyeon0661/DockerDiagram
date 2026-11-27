@@ -7,56 +7,27 @@ namespace DockerDiagram.Tests;
 public sealed class SwarmResourceBehaviorTests
 {
     [Fact]
-    public void IsOverlayNetworkAcceptsUserOverlay()
+    public void IsOverlayNetworkAcceptsUserOverlayAndExcludesRoutingMeshAndBridge()
     {
-        var network = new DockerNetworkGroup
+        (string Name, string Driver, string Scope, bool Ingress, bool Expected)[] cases =
+        [
+            ("app-mesh", "overlay", "swarm", false, true),
+            ("ingress", "overlay", "swarm", false, false),
+            ("routing-mesh", "overlay", "swarm", true, false),
+            ("bridge-app", "bridge", "local", false, false)
+        ];
+        Assert.All(cases, testCase =>
         {
-            Name = "app-mesh",
-            Driver = "overlay",
-            Scope = "swarm"
-        };
+            var network = new DockerNetworkGroup
+            {
+                Name = testCase.Name,
+                Driver = testCase.Driver,
+                Scope = testCase.Scope,
+                Ingress = testCase.Ingress
+            };
 
-        Assert.True(SwarmResourceFilter.IsOverlayNetwork(network));
-    }
-
-    [Fact]
-    public void IsOverlayNetworkRejectsRoutingMeshIngress()
-    {
-        var network = new DockerNetworkGroup
-        {
-            Name = "ingress",
-            Driver = "overlay",
-            Scope = "swarm"
-        };
-
-        Assert.False(SwarmResourceFilter.IsOverlayNetwork(network));
-    }
-
-    [Fact]
-    public void IsOverlayNetworkRejectsIngressFlagEvenWhenNameIsUnexpected()
-    {
-        var network = new DockerNetworkGroup
-        {
-            Name = "routing-mesh",
-            Driver = "overlay",
-            Scope = "swarm",
-            Ingress = true
-        };
-
-        Assert.False(SwarmResourceFilter.IsOverlayNetwork(network));
-    }
-
-    [Fact]
-    public void IsOverlayNetworkRejectsLocalBridge()
-    {
-        var network = new DockerNetworkGroup
-        {
-            Name = "bridge-app",
-            Driver = "bridge",
-            Scope = "local"
-        };
-
-        Assert.False(SwarmResourceFilter.IsOverlayNetwork(network));
+            Assert.Equal(testCase.Expected, SwarmResourceFilter.IsOverlayNetwork(network));
+        });
     }
 
     [Fact]
@@ -103,77 +74,75 @@ public sealed class SwarmResourceBehaviorTests
     }
 
     [Fact]
-    public void TopologyCompilerReplacesDiagramOwnedTopologyAndPreservesServiceSettings()
+    public void TopologyCompilerAppliesOwnedChangesAndRejectsDuplicateTargets()
     {
-        SwarmServiceSpecOptions baseline = Baseline();
-        var topology = new SwarmDiagramTopologyInput
         {
-            HasDiagramPublishedPorts = true,
-            PublishedPorts = new[] { new SwarmPublishedPortOptions(443, 8443) },
-            HasDiagramMounts = true,
-            Mounts = new[] { new SwarmMountOptions(SwarmMountKind.Volume, "web-data", "/data") },
-            HasDiagramNetworks = true,
-            Networks = new[] { new SwarmNetworkAttachmentOptions("overlay-id") }
-        };
-
-        SwarmServiceSpecOptions result = SwarmDiagramTopologyCompiler.Apply(baseline, topology);
-
-        Assert.Equal(baseline.Name, result.Name);
-        Assert.Equal(baseline.Image, result.Image);
-        Assert.Equal(baseline.EnvironmentVariables, result.EnvironmentVariables);
-        Assert.Equal(8443U, result.PublishedPorts.Single().PublishedPort);
-        Assert.Equal("web-data", result.Mounts.Single().Source);
-        Assert.Equal("overlay-id", result.Networks.Single().Target);
-    }
-
-    [Fact]
-    public void TopologyCompilerPreservesUnmanagedAndClearsManagedCategories()
-    {
-        SwarmServiceSpecOptions baseline = Baseline();
-        SwarmServiceSpecOptions untouched = SwarmDiagramTopologyCompiler.Apply(
-            baseline,
-            new SwarmDiagramTopologyInput());
-        SwarmServiceSpecOptions cleared = SwarmDiagramTopologyCompiler.Apply(
-            baseline,
-            new SwarmDiagramTopologyInput
+            SwarmServiceSpecOptions baseline = Baseline();
+            var topology = new SwarmDiagramTopologyInput
             {
                 HasDiagramPublishedPorts = true,
+                PublishedPorts = new[] { new SwarmPublishedPortOptions(443, 8443) },
                 HasDiagramMounts = true,
-                HasDiagramNetworks = true
-            });
+                Mounts = new[] { new SwarmMountOptions(SwarmMountKind.Volume, "web-data", "/data") },
+                HasDiagramNetworks = true,
+                Networks = new[] { new SwarmNetworkAttachmentOptions("overlay-id") }
+            };
 
-        Assert.Same(baseline.PublishedPorts, untouched.PublishedPorts);
-        Assert.Same(baseline.Mounts, untouched.Mounts);
-        Assert.Same(baseline.Networks, untouched.Networks);
-        Assert.Empty(cleared.PublishedPorts);
-        Assert.Empty(cleared.Mounts);
-        Assert.Empty(cleared.Networks);
-    }
+            SwarmServiceSpecOptions result = SwarmDiagramTopologyCompiler.Apply(baseline, topology);
 
-    [Fact]
-    public void TopologyCompilerRejectsDuplicatePortAndMountTargets()
-    {
-        var duplicatePort = new SwarmDiagramTopologyInput
+            Assert.Equal(baseline.Name, result.Name);
+            Assert.Equal(baseline.Image, result.Image);
+            Assert.Equal(baseline.EnvironmentVariables, result.EnvironmentVariables);
+            Assert.Equal(8443U, result.PublishedPorts.Single().PublishedPort);
+            Assert.Equal("web-data", result.Mounts.Single().Source);
+            Assert.Equal("overlay-id", result.Networks.Single().Target);
+        }
+
         {
-            HasDiagramPublishedPorts = true,
-            PublishedPorts = new[]
-            {
-                new SwarmPublishedPortOptions(80, 8080),
-                new SwarmPublishedPortOptions(81, 8080)
-            }
-        };
-        var duplicateMount = new SwarmDiagramTopologyInput
-        {
-            HasDiagramMounts = true,
-            Mounts = new[]
-            {
-                new SwarmMountOptions(SwarmMountKind.Volume, "first", "/data"),
-                new SwarmMountOptions(SwarmMountKind.Volume, "second", "/data")
-            }
-        };
+            SwarmServiceSpecOptions baseline = Baseline();
+            SwarmServiceSpecOptions untouched = SwarmDiagramTopologyCompiler.Apply(
+                baseline,
+                new SwarmDiagramTopologyInput());
+            SwarmServiceSpecOptions cleared = SwarmDiagramTopologyCompiler.Apply(
+                baseline,
+                new SwarmDiagramTopologyInput
+                {
+                    HasDiagramPublishedPorts = true,
+                    HasDiagramMounts = true,
+                    HasDiagramNetworks = true
+                });
 
-        Assert.Throws<ArgumentException>(() => SwarmDiagramTopologyCompiler.Apply(Baseline(), duplicatePort));
-        Assert.Throws<ArgumentException>(() => SwarmDiagramTopologyCompiler.Apply(Baseline(), duplicateMount));
+            Assert.Same(baseline.PublishedPorts, untouched.PublishedPorts);
+            Assert.Same(baseline.Mounts, untouched.Mounts);
+            Assert.Same(baseline.Networks, untouched.Networks);
+            Assert.Empty(cleared.PublishedPorts);
+            Assert.Empty(cleared.Mounts);
+            Assert.Empty(cleared.Networks);
+        }
+
+        {
+            var duplicatePort = new SwarmDiagramTopologyInput
+            {
+                HasDiagramPublishedPorts = true,
+                PublishedPorts = new[]
+                {
+                    new SwarmPublishedPortOptions(80, 8080),
+                    new SwarmPublishedPortOptions(81, 8080)
+                }
+            };
+            var duplicateMount = new SwarmDiagramTopologyInput
+            {
+                HasDiagramMounts = true,
+                Mounts = new[]
+                {
+                    new SwarmMountOptions(SwarmMountKind.Volume, "first", "/data"),
+                    new SwarmMountOptions(SwarmMountKind.Volume, "second", "/data")
+                }
+            };
+
+            Assert.Throws<ArgumentException>(() => SwarmDiagramTopologyCompiler.Apply(Baseline(), duplicatePort));
+            Assert.Throws<ArgumentException>(() => SwarmDiagramTopologyCompiler.Apply(Baseline(), duplicateMount));
+        }
     }
 
     [Fact]

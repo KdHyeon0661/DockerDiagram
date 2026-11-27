@@ -3,6 +3,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using DockerDiagram.Infrastructure;
+using DockerDiagram.Models;
 
 namespace DockerDiagram.Tests;
 
@@ -25,6 +27,14 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
 
     public Uri DockerEndpoint { get; }
     public IReadOnlyList<Request> Requests => _requests.ToArray();
+
+    public DockerApiService CreateService(RuntimeKind runtimeKind) =>
+        new(new ConnectionProfile
+        {
+            Type = EndpointType.DockerContext,
+            RuntimeKind = runtimeKind,
+            DockerEndpoint = DockerEndpoint.ToString()
+        });
 
     public static Response Json(string body, int statusCode = 200) =>
         new(statusCode, body, "application/json");
@@ -230,5 +240,7 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
         IReadOnlyDictionary<string, string> Headers)
     {
         public string Target => Regex.Replace(RawTarget, @"^/v\d+(?:\.\d+)?", string.Empty);
+
+        public (string Method, string Target) MethodAndTarget => (Method, Target);
     }
 }

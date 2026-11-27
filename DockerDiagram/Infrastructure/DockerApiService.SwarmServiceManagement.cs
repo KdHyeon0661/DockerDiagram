@@ -1,5 +1,5 @@
-using System.Net;
 using System.Net.Http;
+using System.Net;
 using Docker.DotNet;
 using DockerDiagram.Contracts;
 using DockerDiagram.Models;
@@ -7,7 +7,9 @@ using Newtonsoft.Json.Linq;
 
 namespace DockerDiagram.Infrastructure
 {
-    public partial class DockerApiService : ISwarmServiceMutationService
+    public partial class DockerApiService :
+        ISwarmServiceMutationService,
+        ISwarmPlacementConstraintMutationService
     {
         public async Task<SwarmServiceMutationResult> CreateSwarmServiceAsync(
             SwarmServiceCreateOptions options,
@@ -52,47 +54,126 @@ namespace DockerDiagram.Infrastructure
             await EnsureSwarmManagerForMutationAsync(cancellationToken);
 
             string serviceId = options.ServiceId.Trim();
-            JObject current;
+            ulong version = options.Version!.Value;
+            JObject currentSpec = await ReadSwarmServiceSpecForUpdateAsync(
+                serviceId, version, "inspect", cancellationToken);
+            JObject desiredSpec = SwarmServiceSpecMapper.MergeForUpdate(currentSpec, options.Spec);
+            return await SubmitSwarmServiceUpdateAsync(
+                serviceId, version, desiredSpec, "update", cancellationToken);
+        }
+
+        public async Task<SwarmServicePlacementSnapshot> LoadSwarmServicePlacementAsync(
+            string serviceId,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(serviceId))
+                throw new ArgumentException("Swarm service ID가 비어 있습니다.", nameof(serviceId));
+            await EnsureSwarmManagerForMutationAsync(cancellationToken);
+
+            string trimmedId = serviceId.Trim();
+            JObject service = await InspectSwarmServiceForMutationAsync(
+                trimmedId, "inspect placement", cancellationToken);
+            return ReadPlacementSnapshot(service, trimmedId);
+        }
+
+        public async Task<SwarmServiceMutationResult> UpdateSwarmServicePlacementAsync(
+            SwarmServicePlacementUpdateOptions options,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(options);
+            options.Validate();
+            await EnsureSwarmManagerForMutationAsync(cancellationToken);
+
+            string serviceId = options.ServiceId.Trim();
+            JObject currentSpec = await ReadSwarmServiceSpecForUpdateAsync(
+                serviceId, options.Version, "inspect placement", cancellationToken);
+            JObject desiredSpec = (JObject)currentSpec.DeepClone();
+            JObject taskTemplate = SwarmServiceSpecMapper.GetOrCreateObject(desiredSpec, "TaskTemplate");
+            JObject placement = SwarmServiceSpecMapper.GetOrCreateObject(taskTemplate, "Placement");
+            placement["Constraints"] = new JArray(options.Constraints.Select(value => value.Trim()));
+
+            return await SubmitSwarmServiceUpdateAsync(
+                serviceId, options.Version, desiredSpec, "update placement", cancellationToken,
+                readResponseWarnings: false);
+        }
+
+        private static SwarmServicePlacementSnapshot ReadPlacementSnapshot(JObject service, string serviceId)
+        {
+            JArray? constraints = service["Spec"]?["TaskTemplate"]?["Placement"]?["Constraints"] as JArray;
+            return new SwarmServicePlacementSnapshot
+            {
+                ServiceId = service["ID"]?.Value<string>() ?? serviceId,
+                ServiceName = service["Spec"]?["Name"]?.Value<string>() ?? serviceId,
+                Version = ReadServiceVersion(service, serviceId),
+                Constraints = constraints?.Values<string>()
+                    .Where(value => !string.IsNullOrWhiteSpace(value))
+                    .Select(value => value!.Trim())
+                    .ToArray()
+                    ?? Array.Empty<string>()
+            };
+        }
+
+        private async Task<JObject> InspectSwarmServiceForMutationAsync(
+            string serviceId,
+            string operation,
+            CancellationToken cancellationToken)
+        {
             try
             {
-                current = await MakeRawDockerRequestAsync<JObject>(
+                return await MakeRawDockerRequestAsync<JObject>(
                     HttpMethod.Get,
                     $"services/{Uri.EscapeDataString(serviceId)}",
                     cancellationToken: cancellationToken);
             }
             catch (DockerApiException ex)
             {
-                throw TranslateSwarmMutationError("inspect", ex);
+                throw TranslateSwarmMutationError(operation, ex);
             }
+        }
 
+        private async Task<JObject> ReadSwarmServiceSpecForUpdateAsync(
+            string serviceId,
+            ulong expectedVersion,
+            string inspectOperation,
+            CancellationToken cancellationToken)
+        {
+            JObject current = await InspectSwarmServiceForMutationAsync(
+                serviceId, inspectOperation, cancellationToken);
             ulong actualVersion = ReadServiceVersion(current, serviceId);
-            ulong expectedVersion = options.Version!.Value;
             if (actualVersion != expectedVersion)
                 throw new SwarmServiceVersionConflictException(serviceId, expectedVersion, actualVersion);
 
-            JObject currentSpec = current["Spec"] as JObject
+            return current["Spec"] as JObject
                 ?? throw new InvalidOperationException("현재 Swarm service spec 정보를 찾을 수 없습니다.");
-            JObject desiredSpec = SwarmServiceSpecMapper.MergeForUpdate(currentSpec, options.Spec);
+        }
 
+        private async Task<SwarmServiceMutationResult> SubmitSwarmServiceUpdateAsync(
+            string serviceId,
+            ulong version,
+            JObject desiredSpec,
+            string operation,
+            CancellationToken cancellationToken,
+            bool readResponseWarnings = true)
+        {
             string responseBody;
             try
             {
                 responseBody = await MakeRawDockerApiRequestAsync(
                     HttpMethod.Post,
-                    $"services/{Uri.EscapeDataString(serviceId)}/update?version={actualVersion}",
+                    $"services/{Uri.EscapeDataString(serviceId)}/update?version={version}",
                     desiredSpec,
                     cancellationToken);
             }
             catch (DockerApiException ex)
             {
-                throw TranslateSwarmMutationError("update", ex);
+                throw TranslateSwarmMutationError(operation, ex);
             }
 
-            var warnings = SwarmServiceMutationResponseParser.ParseUpdateWarnings(responseBody).ToList();
+            List<string> warnings = readResponseWarnings
+                ? SwarmServiceMutationResponseParser.ParseUpdateWarnings(responseBody).ToList()
+                : [];
             ulong updatedVersion = await TryReadServiceVersionAfterMutationAsync(
-                serviceId,
-                warnings,
-                cancellationToken);
+                serviceId, warnings, cancellationToken);
             return SwarmServiceMutationResult.Create(serviceId, updatedVersion, warnings);
         }
 

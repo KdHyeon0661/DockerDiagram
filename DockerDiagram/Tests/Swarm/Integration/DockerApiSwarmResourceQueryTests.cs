@@ -45,7 +45,7 @@ public sealed class DockerApiSwarmResourceQueryTests
                   }
                 ]
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         List<DockerContainer> services = await service.GetSwarmServicesAsync();
 
@@ -62,7 +62,7 @@ public sealed class DockerApiSwarmResourceQueryTests
         DockerContainer global = Assert.Single(services, item => item.Id == "service-2");
         Assert.Equal("global", global.SwarmMode);
         Assert.Equal("Swarm", global.ProjectSource);
-        Assert.Equal(("GET", "/services"), RequestIdentity(Assert.Single(server.Requests)));
+        Assert.Equal(("GET", "/services"), Assert.Single(server.Requests).MethodAndTarget);
     }
 
     private static async Task NodesMapManagerFirstAndPreserveRuntimeFacts()
@@ -85,7 +85,7 @@ public sealed class DockerApiSwarmResourceQueryTests
                   }
                 ]
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         List<DockerSwarmNode> nodes = await service.GetSwarmNodesAsync();
 
@@ -94,7 +94,7 @@ public sealed class DockerApiSwarmResourceQueryTests
         Assert.Equal(StatusColors.Running, nodes[0].StateColor);
         Assert.Equal("drain", nodes[1].Availability);
         Assert.Equal(StatusColors.Failed, nodes[1].StateColor);
-        Assert.Equal(("GET", "/nodes"), RequestIdentity(Assert.Single(server.Requests)));
+        Assert.Equal(("GET", "/nodes"), Assert.Single(server.Requests).MethodAndTarget);
     }
 
     [Fact]
@@ -105,7 +105,7 @@ public sealed class DockerApiSwarmResourceQueryTests
                 {"ID":"service/name","Version":{"Index":4},"Spec":{"Name":"api"}}
                 """),
             ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         var raw = Assert.IsType<JObject>(await service.InspectSwarmServiceRawAsync("service/name"));
         await service.RemoveSwarmServiceAsync("service/name");
@@ -144,7 +144,7 @@ public sealed class DockerApiSwarmResourceQueryTests
                   {"Version":{"Index":99},"Spec":{"Name":"invalid-without-id"}}
                 ]
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         IReadOnlyList<SwarmDataResourceSnapshot> resources =
             await service.GetSwarmDataResourcesAsync(kind);
@@ -154,18 +154,7 @@ public sealed class DockerApiSwarmResourceQueryTests
         Assert.Equal(8ul, resources[1].Version);
         Assert.Equal("diagram", resources[1].Labels["owner"]);
         Assert.NotNull(resources[1].UpdatedAt);
-        Assert.Equal(("GET", expectedTarget), RequestIdentity(Assert.Single(server.Requests)));
+        Assert.Equal(("GET", expectedTarget), Assert.Single(server.Requests).MethodAndTarget);
         }
     }
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

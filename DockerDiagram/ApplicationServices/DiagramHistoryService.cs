@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using Docker.DotNet.Models;
+using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Infrastructure;
 using DockerDiagram.Models;
@@ -119,13 +120,13 @@ namespace DockerDiagram.ApplicationServices
                 affectsDocker: false,
                 undo: async () =>
                 {
-                    ApplyNodeRect(node, before);
+                    ApplyRect(node, before);
                     if (sheet != null) await RefreshGroupContainmentForNodeAsync(sheet, node);
                     _markModified();
                 },
                 redo: async () =>
                 {
-                    ApplyNodeRect(node, after);
+                    ApplyRect(node, after);
                     if (sheet != null) await RefreshGroupContainmentForNodeAsync(sheet, node);
                     _markModified();
                 },
@@ -141,13 +142,13 @@ namespace DockerDiagram.ApplicationServices
                 affectsDocker: false,
                 undo: () =>
                 {
-                    ApplyGroupRect(group, before);
+                    ApplyRect(group, before);
                     _markModified();
                     return Task.CompletedTask;
                 },
                 redo: () =>
                 {
-                    ApplyGroupRect(group, after);
+                    ApplyRect(group, after);
                     _markModified();
                     return Task.CompletedTask;
                 },
@@ -173,8 +174,8 @@ namespace DockerDiagram.ApplicationServices
                 IReadOnlyDictionary<GroupViewModel, Rect> groupRects)
             {
                 using IDisposable layoutUpdate = sheet.BeginLayoutUpdate();
-                foreach (var pair in nodeRects) ApplyNodeRect(pair.Key, pair.Value);
-                foreach (var pair in groupRects) ApplyGroupRect(pair.Key, pair.Value);
+                foreach (var pair in nodeRects) ApplyRect(pair.Key, pair.Value);
+                foreach (var pair in groupRects) ApplyRect(pair.Key, pair.Value);
                 sheet.UpdateGroupLayering();
                 _markModified();
             }
@@ -224,9 +225,9 @@ namespace DockerDiagram.ApplicationServices
                 using (sheet.BeginLayoutUpdate())
                 {
                     foreach (var pair in nodeRects)
-                        ApplyNodeRect(pair.Key, pair.Value);
+                        ApplyRect(pair.Key, pair.Value);
                     foreach (var pair in groupRects)
-                        ApplyGroupRect(pair.Key, pair.Value);
+                        ApplyRect(pair.Key, pair.Value);
                     sheet.UpdateGroupLayering();
                 }
 
@@ -287,6 +288,7 @@ namespace DockerDiagram.ApplicationServices
                 affectsDocker,
                 undo: async () =>
                 {
+                    using IDisposable? runtimeMutation = affectsDocker ? sheet.BeginRuntimeMutation() : null;
                     if (affectsDocker)
                     {
                         await RecreateDockerObjectsAsync(
@@ -301,6 +303,7 @@ namespace DockerDiagram.ApplicationServices
                 },
                 redo: async () =>
                 {
+                    using IDisposable? runtimeMutation = affectsDocker ? sheet.BeginRuntimeMutation() : null;
                     if (affectsDocker)
                     {
                         await DeleteDockerObjectsAsync(
@@ -335,12 +338,14 @@ namespace DockerDiagram.ApplicationServices
                 affectsDocker,
                 undo: async () =>
                 {
+                    using IDisposable? runtimeMutation = affectsDocker ? sheet.BeginRuntimeMutation() : null;
                     if (affectsDocker) await RecreateDockerObjectsAsync(sheet, targetService, Array.Empty<NodeViewModel>(), new[] { group });
                     await RestoreGroupDiagramAsync(sheet, group, relatedConnectors, containedNodes);
                     _markModified();
                 },
                 redo: async () =>
                 {
+                    using IDisposable? runtimeMutation = affectsDocker ? sheet.BeginRuntimeMutation() : null;
                     if (affectsDocker)
                     {
                         await DeleteDockerObjectsAsync(
@@ -397,6 +402,7 @@ namespace DockerDiagram.ApplicationServices
                 if (node.Type == NodeType.Container && !string.IsNullOrWhiteSpace(node.ContainerId))
                 {
                     ContainerInspectResponse inspect = await targetService.InspectContainerAsync(node.ContainerId);
+                    _ = DockerNetworkSafety.ResolveRecreationMode(inspect);
                     _containerUndoSnapshots[node.Id] = new ContainerUndoSnapshot(
                         inspect,
                         inspect.State?.Running == true);
@@ -407,20 +413,23 @@ namespace DockerDiagram.ApplicationServices
                 {
                     if (node.VolumeExternal && !deleteExternalVolumes) continue;
 
+                    string volumeName = node.DockerVolumeIdentity;
+                    if (string.IsNullOrWhiteSpace(volumeName))
+                        throw new InvalidOperationException($"'{node.Name}' 볼륨의 Docker 이름을 확인할 수 없습니다.");
                     var decision = forceVolumeDelete
                         ? (ShouldDelete: true, Force: true)
                         : await ConfirmVolumeDockerDeleteAsync(
                             targetService,
-                            node.EffectiveVolumeName,
+                            volumeName,
                             allowForceAttempt: false);
                     if (!decision.ShouldDelete)
-                        throw new InvalidOperationException($"볼륨 '{node.EffectiveVolumeName}'이 사용 중이어서 삭제하지 않았습니다.");
+                        throw new InvalidOperationException($"볼륨 '{volumeName}'이 사용 중이어서 삭제하지 않았습니다.");
 
                     if (_history.IncludeVolumeBackupForUndo)
                         await BackupVolumeForUndoAsync(targetService, node, deleteExternalVolumes);
 
-                    await targetService.RemoveVolumeAsync(node.EffectiveVolumeName, decision.Force);
-                    await EnsureVolumeWasRemovedAsync(targetService, node.EffectiveVolumeName);
+                    await targetService.RemoveVolumeAsync(volumeName, decision.Force);
+                    await EnsureVolumeWasRemovedAsync(targetService, volumeName);
                     node.SetDockerConnection(false);
                 }
             }
@@ -429,8 +438,9 @@ namespace DockerDiagram.ApplicationServices
             {
                 if (group.External) continue;
 
-                await targetService.RemoveNetworkAsync(
-                    !string.IsNullOrWhiteSpace(group.Id) ? group.Id : group.DockerNetworkName);
+                if (string.IsNullOrWhiteSpace(group.DockerNetworkId))
+                    throw new InvalidOperationException($"'{group.Title}' 네트워크의 Docker ID가 없습니다.");
+                await targetService.RemoveNetworkAsync(group.DockerNetworkId);
                 group.IsDockerConnected = false;
             }
 
@@ -472,8 +482,9 @@ namespace DockerDiagram.ApplicationServices
                     if (group.External)
                     {
                         var networks = await targetService.GetNetworksAsync();
-                        var existingNetwork = networks.FirstOrDefault(n =>
-                            string.Equals(n.Name, group.DockerNetworkName, StringComparison.OrdinalIgnoreCase));
+                        string networkId = group.DockerNetworkId;
+                        var existingNetwork = networks.FirstOrDefault(network => !string.IsNullOrWhiteSpace(networkId) &&
+                            string.Equals(network.Id, networkId, StringComparison.OrdinalIgnoreCase));
                         if (existingNetwork == null)
                         {
                             throw new InvalidOperationException(
@@ -486,6 +497,7 @@ namespace DockerDiagram.ApplicationServices
                     {
                         group.Id = await targetService.CreateNetworkAsync(group.ToNetworkCreateOptions());
                     }
+                    group.RuntimeResourceId = group.Id;
 
                     group.IsDockerConnected = true;
                 }
@@ -502,16 +514,19 @@ namespace DockerDiagram.ApplicationServices
                 {
                     try
                     {
+                        string volumeName = node.DockerVolumeIdentity;
+                        if (string.IsNullOrWhiteSpace(volumeName))
+                            throw new InvalidOperationException($"'{node.Name}' 볼륨의 Docker 이름을 확인할 수 없습니다.");
                         if (node.VolumeExternal && !recreateDeletedExternalVolumes)
                         {
-                            await targetService.InspectVolumeAsync(node.EffectiveVolumeName);
+                            await targetService.InspectVolumeAsync(volumeName);
                         }
                         else
                         {
                             await targetService.CreateVolumeAsync(new VolumeCreateOptions
                             {
                                 Name = node.Name,
-                                DockerVolumeName = node.DockerVolumeName,
+                                DockerVolumeName = volumeName,
                                 Driver = string.IsNullOrWhiteSpace(node.Driver) || node.Driver == "-"
                                     ? "local"
                                     : node.Driver,
@@ -584,8 +599,8 @@ namespace DockerDiagram.ApplicationServices
                 VolumeUndoBackupStore.DeleteFile(previousPath);
             }
 
-            string backupPath = VolumeUndoBackupStore.CreateBackupPath(node.EffectiveVolumeName);
-            await volumeService.BackupVolumeAsync(node.EffectiveVolumeName, backupPath);
+            string backupPath = VolumeUndoBackupStore.CreateBackupPath(node.DockerVolumeIdentity);
+            await volumeService.BackupVolumeAsync(node.DockerVolumeIdentity, backupPath);
             _volumeUndoBackups[node.Id] = backupPath;
         }
 
@@ -598,7 +613,7 @@ namespace DockerDiagram.ApplicationServices
             if (!_volumeUndoBackups.TryGetValue(node.Id, out var backupPath)) return;
             if (!File.Exists(backupPath)) return;
 
-            await volumeService.RestoreVolumeAsync(node.EffectiveVolumeName, backupPath);
+            await volumeService.RestoreVolumeAsync(node.DockerVolumeIdentity, backupPath);
             node.SetDockerConnection(true);
             await node.RefreshDetailsAsync();
         }
@@ -702,28 +717,6 @@ namespace DockerDiagram.ApplicationServices
                 node.Dispose();
         }
 
-        private static async Task RestoreNodeDiagramAsync(
-            SheetViewModel sheet,
-            NodeViewModel node,
-            List<ConnectorViewModel> connectors,
-            List<GroupViewModel> containingGroups)
-        {
-            if (!sheet.Nodes.Contains(node)) sheet.Nodes.Add(node);
-
-            foreach (var group in containingGroups)
-            {
-                if (sheet.Groups.Contains(group))
-                {
-                    await group.AddNodeAsync(node, isRestoring: true);
-                }
-            }
-
-            foreach (var connector in connectors)
-            {
-                if (!sheet.Connectors.Contains(connector)) sheet.Connectors.Add(connector);
-            }
-        }
-
         private static Task RemoveGroupFromDiagramOnlyAsync(
             SheetViewModel sheet,
             GroupViewModel group,
@@ -811,20 +804,12 @@ namespace DockerDiagram.ApplicationServices
             sheet.UpdateGroupLayering();
         }
 
-        private static void ApplyNodeRect(NodeViewModel node, Rect rect)
+        private static void ApplyRect(ConnectableItemViewModel item, Rect rect)
         {
-            node.X = rect.X;
-            node.Y = rect.Y;
-            node.Width = rect.Width;
-            node.Height = rect.Height;
-        }
-
-        private static void ApplyGroupRect(GroupViewModel group, Rect rect)
-        {
-            group.X = rect.X;
-            group.Y = rect.Y;
-            group.Width = rect.Width;
-            group.Height = rect.Height;
+            item.X = rect.X;
+            item.Y = rect.Y;
+            item.Width = rect.Width;
+            item.Height = rect.Height;
         }
 
         private static bool RectEquals(Rect a, Rect b)
@@ -843,19 +828,6 @@ namespace DockerDiagram.ApplicationServices
                    centerX <= group.X + group.Width &&
                    centerY >= group.Y &&
                    centerY <= group.Y + group.Height;
-        }
-
-        private static (string Image, string Tag) SplitImageTag(string imageName)
-        {
-            if (string.IsNullOrWhiteSpace(imageName)) return ("ubuntu", "latest");
-
-            int lastColon = imageName.LastIndexOf(':');
-            if (lastColon > 0 && lastColon < imageName.Length - 1)
-            {
-                return (imageName[..lastColon], imageName[(lastColon + 1)..]);
-            }
-
-            return (imageName, "latest");
         }
     }
 }

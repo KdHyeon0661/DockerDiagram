@@ -2,13 +2,13 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.Versioning;
 using System.Threading;
-using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using System.Windows;
 using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
@@ -489,8 +489,9 @@ namespace DockerDiagram
         private async void DockerMonitorTimer_Tick(object? sender, EventArgs e)
         {
             SheetViewModel? activeSheet = ViewModel.ActiveSheet;
-            if (activeSheet?.RuntimeKind == RuntimeKind.Kubernetes ||
-                activeSheet?.Profile.Type != EndpointType.Local)
+            if (activeSheet?.IsSyncEnabled != true ||
+                activeSheet.RuntimeKind == RuntimeKind.Kubernetes ||
+                activeSheet.Profile.Type != EndpointType.Local)
             {
                 _dockerHealthFailureCount = 0;
                 return;
@@ -548,9 +549,9 @@ namespace DockerDiagram
         private async Task<bool> CheckDockerStateAsync(bool refreshRuntimeResources = false)
         {
             SheetViewModel? activeSheet = ViewModel.ActiveSheet;
-            if (activeSheet == null) return true;
-            if (activeSheet.RuntimeKind == RuntimeKind.Kubernetes)
+            if (activeSheet?.IsSyncEnabled != true || activeSheet.RuntimeKind == RuntimeKind.Kubernetes)
             {
+                ViewModel.StartRuntimeSynchronization();
                 _dockerHealthFailureCount = 0;
                 return true;
             }
@@ -677,16 +678,10 @@ namespace DockerDiagram
             bool available,
             bool refreshRuntimeResources)
         {
-            ViewModel.SheetManager.SetRuntimeConnectionState(
-                sheet.DockerService,
-                available ? RuntimeConnectionState.Connected : RuntimeConnectionState.Disconnected,
-                available
-                    ? string.Empty
-                    : "Docker 연결이 끊겼습니다. 다시 연결하거나 비동기화 모드로 전환하세요.",
-                sheet.RuntimeKind);
             await ViewModel.SetDockerRuntimeAvailabilityAsync(
                 available,
-                refreshRuntimeResources);
+                refreshRuntimeResources,
+                sheet);
         }
 
         private Views.DockerUnavailableChoice ShowDockerStartupPrompt(
@@ -781,6 +776,11 @@ namespace DockerDiagram
             }
 
             return new Point(x, y);
+        }
+
+        private async void InspectorDelete_Click(object sender, RoutedEventArgs e)
+        {
+            await ViewModel.Inspector.DeleteSelectedAsync();
         }
 
         // --- 키보드 입력 ---
@@ -957,6 +957,5 @@ namespace DockerDiagram
                 this.Title = "Visual Docker Manager - New File";
             }
         }
-
     }
 }

@@ -131,6 +131,36 @@ namespace DockerDiagram.ViewModels
             return true;
         }
 
+        /// <summary>
+        /// Applies diagram topology and bound Swarm Secret/Config references.
+        /// Payload data is never read from or written to the diagram model.
+        /// </summary>
+        public async Task<bool> ApplySwarmDiagramTopologyWithReferencesAsync()
+        {
+            return await ApplySwarmDiagramTopologyAsync();
+        }
+
+        private List<(ConnectorViewModel Connector, NodeViewModel Resource)> ResolveReferencedResources(
+            IEnumerable<ConnectorViewModel> connectors,
+            RelationType relationType,
+            RuntimeResourceKind expectedKind)
+        {
+            return connectors
+                .Where(connector => connector.RelationType == relationType)
+                .Select(connector => (
+                    Connector: connector,
+                    Resource: (ReferenceEquals(connector.Source, this) ? connector.Target : connector.Source) as NodeViewModel))
+                .Where(reference => reference.Resource?.ResourceKind == expectedKind)
+                .Select(reference => (reference.Connector, reference.Resource!))
+                .ToList();
+        }
+
+        private static SwarmServiceResourceReferenceOptions ToResourceReference(
+            (ConnectorViewModel Connector, NodeViewModel Resource) reference) =>
+            reference.Connector.GetSwarmResourceReferenceOptions(
+                reference.Resource.ContainerId,
+                reference.Resource.Name);
+
         private async Task EnsureOverlayNetworksAsync(GroupViewModel[] groups)
         {
             if (groups.Length == 0) return;
@@ -140,13 +170,10 @@ namespace DockerDiagram.ViewModels
             List<DockerNetworkGroup> existing = await networkService.GetNetworksAsync();
             foreach (GroupViewModel group in groups)
             {
+                string networkId = group.DockerNetworkId;
                 DockerNetworkGroup? match = existing.FirstOrDefault(network =>
-                        !string.IsNullOrWhiteSpace(group.Id) &&
-                        string.Equals(network.Id, group.Id, StringComparison.OrdinalIgnoreCase))
-                    ?? existing.FirstOrDefault(network =>
-                        network.Name.Equals(group.DockerNetworkName, StringComparison.OrdinalIgnoreCase))
-                    ?? existing.FirstOrDefault(network =>
-                        network.Name.Equals(group.Title, StringComparison.OrdinalIgnoreCase));
+                    !string.IsNullOrWhiteSpace(networkId) &&
+                    string.Equals(network.Id, networkId, StringComparison.OrdinalIgnoreCase));
 
                 if (match == null)
                 {
@@ -159,6 +186,7 @@ namespace DockerDiagram.ViewModels
                     throw new InvalidOperationException($"'{match.Name}' is not a user-managed overlay network.");
 
                 group.Id = match.Id;
+                group.RuntimeResourceId = match.Id;
 
                 group.Driver = "overlay";
                 group.BindingState = RuntimeBindingState.Bound;

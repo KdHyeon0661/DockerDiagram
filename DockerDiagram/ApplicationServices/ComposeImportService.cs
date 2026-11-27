@@ -184,7 +184,7 @@ namespace DockerDiagram.ApplicationServices
                 {
                     if (!nodeMap.TryGetValue(svc.Key, out var sourceContainer)) continue;
 
-                    var serviceNetworks = ComposeYamlHelper.ToNetworkNames(svc.Value.Networks);
+                    var serviceNetworks = ComposeYamlHelper.ToListOrMappingKeys(svc.Value.Networks);
 
                     if (serviceNetworks.Count > 0)
                     {
@@ -225,7 +225,7 @@ namespace DockerDiagram.ApplicationServices
                     newSheet.SynchronizeContainerMounts(sourceContainer, composeMounts);
 
                     // 의존성(depends_on) 선 연결
-                    var dependsOn = ComposeYamlHelper.ToDependsOnServiceNames(svc.Value.DependsOn);
+                    var dependsOn = ComposeYamlHelper.ToListOrMappingKeys(svc.Value.DependsOn);
                     dependencyMap[svc.Key] = dependsOn;
                     if (dependsOn.Count > 0)
                     {
@@ -266,7 +266,10 @@ namespace DockerDiagram.ApplicationServices
 
                     newSheet.Groups.Add(groupVm);
                     foreach (NodeViewModel node in nodesInGroup.Distinct())
+                    {
+                        node.Network.MoveOptions(netName, groupVm.NetworkOptionsKey);
                         await groupVm.AddNodeAsync(node, isRestoring: true);
+                    }
                 }
 
                 var serviceNodeMap = composeData.Services.Keys.ToDictionary(
@@ -385,12 +388,12 @@ namespace DockerDiagram.ApplicationServices
 
                             foreach (NodeViewModel volumeNode in newSheet.Nodes.Where(node => node.Type == NodeType.Volume))
                             {
-                                DockerVolume? matched = allVolumes.FirstOrDefault(volume =>
+                                DockerVolume? matched = allVolumes.SingleOrDefault(volume =>
                                     (!string.IsNullOrWhiteSpace(composeProjectName) &&
-                                     string.Equals(volume.ComposeProjectName, composeProjectName, StringComparison.OrdinalIgnoreCase) &&
-                                     string.Equals(volume.ComposeResourceName, volumeNode.Name, StringComparison.OrdinalIgnoreCase)) ||
+                                     string.Equals(volume.ComposeProjectName, composeProjectName, StringComparison.Ordinal) &&
+                                     string.Equals(volume.ComposeResourceName, volumeNode.Name, StringComparison.Ordinal)) ||
                                     (volumeNode.VolumeExternal &&
-                                     string.Equals(volume.Name, volumeNode.EffectiveVolumeName, StringComparison.OrdinalIgnoreCase)));
+                                     string.Equals(volume.Name, volumeNode.EffectiveVolumeName, StringComparison.Ordinal)));
                                 if (matched == null)
                                 {
                                     unmatched.Add(volumeNode.Name);
@@ -414,12 +417,11 @@ namespace DockerDiagram.ApplicationServices
 
                             foreach (GroupViewModel networkGroup in newSheet.Groups.Where(group => group.Type == GroupType.Network))
                             {
-                                DockerNetworkGroup? matched = allNetworks.FirstOrDefault(network =>
-                                    (!string.IsNullOrWhiteSpace(composeProjectName) &&
-                                     string.Equals(network.ComposeProjectName, composeProjectName, StringComparison.OrdinalIgnoreCase) &&
-                                     string.Equals(network.ComposeResourceName, networkGroup.Title, StringComparison.OrdinalIgnoreCase)) ||
-                                    (networkGroup.External &&
-                                     string.Equals(network.Name, networkGroup.DockerNetworkName, StringComparison.OrdinalIgnoreCase)));
+                                DockerNetworkGroup? matched = networkGroup.External
+                                    ? DockerNetworkSafety.ResolveSelection(allNetworks, networkGroup.DockerNetworkName)
+                                    : allNetworks.SingleOrDefault(network => !string.IsNullOrWhiteSpace(network.Id) &&
+                                        string.Equals(network.ComposeProjectName, composeProjectName, StringComparison.Ordinal) &&
+                                        string.Equals(network.ComposeResourceName, networkGroup.Title, StringComparison.Ordinal));
                                 if (matched == null)
                                 {
                                     unmatched.Add(networkGroup.Title);

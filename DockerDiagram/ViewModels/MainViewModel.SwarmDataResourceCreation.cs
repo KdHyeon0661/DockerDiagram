@@ -20,11 +20,9 @@ namespace DockerDiagram.ViewModels
             RuntimeResourceKind resourceKind = resource.Kind == SwarmDataResourceKind.Secret
                 ? RuntimeResourceKind.SwarmSecret
                 : RuntimeResourceKind.SwarmConfig;
-            if (sheet.Nodes.Any(node =>
+            if (string.IsNullOrWhiteSpace(resource.Id) || sheet.Nodes.Any(node =>
                     node.ResourceKind == resourceKind &&
-                    ((!string.IsNullOrWhiteSpace(resource.Id) &&
-                      string.Equals(node.ContainerId, resource.Id, StringComparison.OrdinalIgnoreCase)) ||
-                     string.Equals(node.Name, resource.Name, StringComparison.OrdinalIgnoreCase))))
+                    string.Equals(node.ContainerId, resource.Id, StringComparison.OrdinalIgnoreCase)))
             {
                 return Task.CompletedTask;
             }

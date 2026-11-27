@@ -10,78 +10,106 @@ namespace DockerDiagram.Tests;
 public sealed class SheetSynchronizationTests
 {
     [Fact]
-    public async Task DockerSheetStartsSynchronizedAndEmptySheetCanEnterLockedUnsynchronizedMode()
+    public async Task EnteringUnsynchronizedModeAccountsForCurrentResourcesAndRuntimeLoss()
     {
-        using var context = new SynchronizationTestContext();
-        SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
-
-        Assert.True(sheet.IsSyncEnabled);
-        Assert.False(sheet.IsDiagramInteractionLocked);
-        Assert.True(sheet.IsDiagramEditingEnabled);
-        Assert.Equal(SheetSyncDisplayState.Synchronized, sheet.SyncDisplayState);
-        Assert.Equal("↔", sheet.SyncStatusSymbol);
-        Assert.True(sheet.CanSwitchToUnsynchronized);
-
-        sheet.SyncCondition = SheetSyncCondition.Applying;
-        Assert.Equal(SheetSyncDisplayState.Pending, sheet.SyncDisplayState);
-        Assert.Equal("↔", sheet.SyncStatusSymbol);
-        sheet.SyncCondition = SheetSyncCondition.Conflict;
-        Assert.Equal(SheetSyncDisplayState.Problem, sheet.SyncDisplayState);
-        sheet.SyncCondition = SheetSyncCondition.Clean;
-        Assert.Equal(SheetSyncDisplayState.Synchronized, sheet.SyncDisplayState);
-
-        await context.Main.SheetManager.ToggleSheetSynchronizationAsync(sheet);
-
-        Assert.False(sheet.IsSyncEnabled);
-        Assert.True(sheet.IsDiagramInteractionLocked);
-        Assert.False(sheet.IsDiagramEditingEnabled);
-        Assert.Equal(SheetSyncDisplayState.Unsynchronized, sheet.SyncDisplayState);
-        Assert.Equal("×", sheet.SyncStatusSymbol);
-
-        double zoom = sheet.Scale - 0.1;
-        sheet.Scale = zoom;
-        Assert.Equal(zoom, sheet.Scale);
-    }
-
-    [Fact]
-    public async Task DockerResourcesBlockManualUnsynchronizedModeButRuntimeLossCanForceIt()
-    {
-        RuntimeResourceKind[] blockingKinds =
-        [
-            RuntimeResourceKind.DockerContainer,
-            RuntimeResourceKind.DockerVolume,
-            RuntimeResourceKind.DockerNetwork,
-            RuntimeResourceKind.SwarmService,
-            RuntimeResourceKind.SwarmVolume,
-            RuntimeResourceKind.SwarmOverlayNetwork,
-            RuntimeResourceKind.SwarmSecret,
-            RuntimeResourceKind.SwarmConfig
-        ];
-
-        foreach (RuntimeResourceKind kind in blockingKinds)
         {
             using var context = new SynchronizationTestContext();
             SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
-            sheet.ResourceBindings.Add(new DiagramResourceBinding
-            {
-                BindingId = $"binding-{kind}",
-                ResourceKind = kind,
-                Ownership = DiagramResourceOwnership.Managed,
-                RuntimeResourceId = $"runtime-{kind}",
-                HasEverApplied = true
-            });
-
-            await context.Main.SheetManager.ToggleSheetSynchronizationAsync(sheet);
 
             Assert.True(sheet.IsSyncEnabled);
             Assert.False(sheet.IsDiagramInteractionLocked);
-            Assert.Equal(1, context.Dialog.InfoCount);
+            Assert.True(sheet.IsDiagramEditingEnabled);
+            Assert.Equal(SheetSyncDisplayState.Synchronized, sheet.SyncDisplayState);
+            Assert.Equal("↔", sheet.SyncStatusSymbol);
+            Assert.True(sheet.CanSwitchToUnsynchronized);
 
-            sheet.IsRuntimeUnavailable = true;
-            context.Main.SheetManager.EnterUnsynchronizedModeForUnavailableRuntime(sheet);
+            sheet.SyncCondition = SheetSyncCondition.Applying;
+            Assert.Equal(SheetSyncDisplayState.Pending, sheet.SyncDisplayState);
+            Assert.Equal("↔", sheet.SyncStatusSymbol);
+            sheet.SyncCondition = SheetSyncCondition.Conflict;
+            Assert.Equal(SheetSyncDisplayState.Problem, sheet.SyncDisplayState);
+            sheet.SyncCondition = SheetSyncCondition.Clean;
+            Assert.Equal(SheetSyncDisplayState.Synchronized, sheet.SyncDisplayState);
+
+            await context.Main.SheetManager.ToggleSheetSynchronizationAsync(sheet);
 
             Assert.False(sheet.IsSyncEnabled);
             Assert.True(sheet.IsDiagramInteractionLocked);
+            Assert.False(sheet.IsDiagramEditingEnabled);
+            Assert.Equal(SheetSyncDisplayState.Unsynchronized, sheet.SyncDisplayState);
+            Assert.Equal("×", sheet.SyncStatusSymbol);
+
+            double zoom = sheet.Scale - 0.1;
+            sheet.Scale = zoom;
+            Assert.Equal(zoom, sheet.Scale);
+        }
+
+        {
+            RuntimeResourceKind[] blockingKinds =
+            [
+                RuntimeResourceKind.DockerContainer,
+                RuntimeResourceKind.DockerVolume,
+                RuntimeResourceKind.DockerNetwork,
+                RuntimeResourceKind.SwarmService,
+                RuntimeResourceKind.SwarmVolume,
+                RuntimeResourceKind.SwarmOverlayNetwork,
+                RuntimeResourceKind.SwarmSecret,
+                RuntimeResourceKind.SwarmConfig
+            ];
+
+            foreach (RuntimeResourceKind kind in blockingKinds)
+            {
+                using var context = new SynchronizationTestContext();
+                SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
+                sheet.ResourceBindings.Add(new DiagramResourceBinding
+                {
+                    BindingId = $"binding-{kind}",
+                    ResourceKind = kind,
+                    Ownership = DiagramResourceOwnership.Managed,
+                    RuntimeResourceId = $"runtime-{kind}",
+                    HasEverApplied = true
+                });
+
+                await context.Main.SheetManager.ToggleSheetSynchronizationAsync(sheet);
+
+                Assert.True(sheet.IsSyncEnabled);
+                Assert.False(sheet.IsDiagramInteractionLocked);
+                Assert.Equal(1, context.Dialog.InfoCount);
+
+                sheet.IsRuntimeUnavailable = true;
+                context.Main.SheetManager.EnterUnsynchronizedModeForUnavailableRuntime(sheet);
+
+                Assert.False(sheet.IsSyncEnabled);
+                Assert.True(sheet.IsDiagramInteractionLocked);
+            }
+        }
+
+        {
+            using var context = new SynchronizationTestContext();
+            SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
+            GroupViewModel group = AddNetworkDesign(sheet, context.DockerService, context.DialogService, "deleted-network");
+            var binding = new DiagramResourceBinding
+            {
+                BindingId = group.SyncBindingId,
+                LocalResourceId = group.Id,
+                ResourceKind = RuntimeResourceKind.DockerNetwork,
+                Ownership = DiagramResourceOwnership.Managed,
+                RuntimeResourceId = "network-id",
+                HasEverApplied = true
+            };
+            sheet.ResourceBindings.Add(binding);
+            sheet.OfflineChangedBindingIds.Add(binding.BindingId);
+            Assert.True(sheet.HasDockerResources);
+
+            sheet.ForgetSynchronizationBinding(group);
+            sheet.Groups.Remove(group);
+
+            Assert.Empty(sheet.ResourceBindings);
+            Assert.DoesNotContain(binding.BindingId, sheet.OfflineChangedBindingIds);
+            Assert.False(sheet.HasDockerResources);
+
+            await context.Main.SheetManager.ToggleSheetSynchronizationAsync(sheet);
+            Assert.False(sheet.IsSyncEnabled);
         }
     }
 
@@ -130,41 +158,11 @@ public sealed class SheetSynchronizationTests
     }
 
     [Fact]
-    public async Task DeletedResourceBindingIsForgottenAndNoLongerBlocksUnsynchronizedMode()
-    {
-        using var context = new SynchronizationTestContext();
-        SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
-        GroupViewModel group = AddNetworkDesign(sheet, context.DockerService, context.DialogService, "deleted-network");
-        var binding = new DiagramResourceBinding
-        {
-            BindingId = group.SyncBindingId,
-            LocalResourceId = group.Id,
-            ResourceKind = RuntimeResourceKind.DockerNetwork,
-            Ownership = DiagramResourceOwnership.Managed,
-            RuntimeResourceId = "network-id",
-            HasEverApplied = true
-        };
-        sheet.ResourceBindings.Add(binding);
-        sheet.OfflineChangedBindingIds.Add(binding.BindingId);
-        Assert.True(sheet.HasDockerResources);
-
-        sheet.ForgetSynchronizationBinding(group);
-        sheet.Groups.Remove(group);
-
-        Assert.Empty(sheet.ResourceBindings);
-        Assert.DoesNotContain(binding.BindingId, sheet.OfflineChangedBindingIds);
-        Assert.False(sheet.HasDockerResources);
-
-        await context.Main.SheetManager.ToggleSheetSynchronizationAsync(sheet);
-        Assert.False(sheet.IsSyncEnabled);
-    }
-
-    [Fact]
     public void RuntimeRefreshLeavesUnsynchronizedSheetStateUntouched()
     {
         using var context = new SynchronizationTestContext();
         SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
-        sheet.CreateNodeAt(
+        sheet.PlaceNodeAt(
             new DockerContainer
             {
                 Id = "container-id",

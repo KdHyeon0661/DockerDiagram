@@ -40,42 +40,42 @@ public sealed class SwarmTaskDiagnosticAnalyzerTests
     }
 
     [Fact]
-    public void AnalyzeTracksReplicaAttemptsWhileKeepingGlobalNodeTasksCurrent()
+    public void DiagnosticsSeparateCurrentAttemptsFromHistoryAndSummarizeCurrentFailures()
     {
-        SwarmTaskDiagnostic oldTask = Task("old", 1, "shutdown", createdMinutes: 0);
-        SwarmTaskDiagnostic currentTask = Task("current", 1, "running", createdMinutes: 1);
-        IReadOnlyList<SwarmTaskDiagnostic> replicaResult =
-            SwarmTaskDiagnosticAnalyzer.Analyze(new[] { currentTask, oldTask });
+        {
+            SwarmTaskDiagnostic oldTask = Task("old", 1, "shutdown", createdMinutes: 0);
+            SwarmTaskDiagnostic currentTask = Task("current", 1, "running", createdMinutes: 1);
+            IReadOnlyList<SwarmTaskDiagnostic> replicaResult =
+                SwarmTaskDiagnosticAnalyzer.Analyze(new[] { currentTask, oldTask });
 
-        Assert.True(oldTask.IsHistorical);
-        Assert.Equal(1, oldTask.AttemptNumber);
-        Assert.False(currentTask.IsHistorical);
-        Assert.Equal(2, currentTask.AttemptNumber);
-        Assert.Equal("current", replicaResult[0].TaskId);
+            Assert.True(oldTask.IsHistorical);
+            Assert.Equal(1, oldTask.AttemptNumber);
+            Assert.False(currentTask.IsHistorical);
+            Assert.Equal(2, currentTask.AttemptNumber);
+            Assert.Equal("current", replicaResult[0].TaskId);
 
-        SwarmTaskDiagnostic first = Task("first", 0, "running", nodeId: "node-a");
-        SwarmTaskDiagnostic second = Task("second", 0, "running", nodeId: "node-b");
-        SwarmTaskDiagnosticAnalyzer.Analyze(new[] { first, second });
+            SwarmTaskDiagnostic first = Task("first", 0, "running", nodeId: "node-a");
+            SwarmTaskDiagnostic second = Task("second", 0, "running", nodeId: "node-b");
+            SwarmTaskDiagnosticAnalyzer.Analyze(new[] { first, second });
 
-        Assert.False(first.IsHistorical);
-        Assert.False(second.IsHistorical);
-        Assert.Equal(1, first.AttemptNumber);
-        Assert.Equal(1, second.AttemptNumber);
-    }
+            Assert.False(first.IsHistorical);
+            Assert.False(second.IsHistorical);
+            Assert.Equal(1, first.AttemptNumber);
+            Assert.Equal(1, second.AttemptNumber);
+        }
 
-    [Fact]
-    public void ReportSummaryCountsOnlyCurrentFailures()
-    {
-        SwarmTaskDiagnostic oldFailed = Task("old", 1, "failed", createdMinutes: 0);
-        SwarmTaskDiagnostic running = Task("new", 1, "running", createdMinutes: 1);
-        IReadOnlyList<SwarmTaskDiagnostic> analyzed =
-            SwarmTaskDiagnosticAnalyzer.Analyze(new[] { oldFailed, running });
-        var report = new SwarmTaskDiagnosticReport { Tasks = analyzed };
+        {
+            SwarmTaskDiagnostic oldFailed = Task("old", 1, "failed", createdMinutes: 0);
+            SwarmTaskDiagnostic running = Task("new", 1, "running", createdMinutes: 1);
+            IReadOnlyList<SwarmTaskDiagnostic> analyzed =
+                SwarmTaskDiagnosticAnalyzer.Analyze(new[] { oldFailed, running });
+            var report = new SwarmTaskDiagnosticReport { Tasks = analyzed };
 
-        Assert.Equal(1, report.CurrentCount);
-        Assert.Equal(1, report.RunningCount);
-        Assert.Equal(0, report.FailureCount);
-        Assert.Equal(1, report.HistoricalCount);
+            Assert.Equal(1, report.CurrentCount);
+            Assert.Equal(1, report.RunningCount);
+            Assert.Equal(0, report.FailureCount);
+            Assert.Equal(1, report.HistoricalCount);
+        }
     }
 
     private static SwarmTaskDiagnostic Task(

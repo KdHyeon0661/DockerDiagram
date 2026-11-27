@@ -277,7 +277,7 @@ namespace DockerDiagram.ApplicationServices
             SetDictionaryValue(netObj, "labels", netGroup.Labels);
             SetDictionaryValue(netObj, "driver_opts", netGroup.DriverOptions);
 
-            string? generatedSubnet = GetSubnetIfRequired(netGroup.Title, containerNodes);
+            string? generatedSubnet = GetSubnetIfRequired(netGroup, containerNodes);
             string? subnet = string.IsNullOrWhiteSpace(netGroup.Subnet) ? generatedSubnet : netGroup.Subnet;
 
             if (!string.IsNullOrWhiteSpace(subnet) ||
@@ -532,7 +532,7 @@ namespace DockerDiagram.ApplicationServices
             {
                 if (group.ContainedNodes.Contains(container))
                 {
-                    list.Add(new NetworkInfo { NetworkName = group.Title, Options = container.GetNetworkOptions(group.Title) });
+                    list.Add(new NetworkInfo { NetworkName = group.Title, Options = container.GetNetworkOptions(group) });
                 }
             }
             return list;
@@ -541,11 +541,11 @@ namespace DockerDiagram.ApplicationServices
         /// <summary>
         /// 특정 네트워크 안에 정적 IP를 가진 컨테이너가 있다면, 해당 IP를 분석하여 자동으로 서브넷(Subnet) 대역을 계산해 반환합니다.
         /// </summary>
-        private static string? GetSubnetIfRequired(string networkName, List<NodeViewModel> containers)
+        private static string? GetSubnetIfRequired(GroupViewModel group, List<NodeViewModel> containers)
         {
             foreach (var container in containers)
             {
-                var options = container.GetNetworkOptions(networkName);
+                var options = container.GetNetworkOptions(group);
                 if (options != null && IsValidIp(options.StaticIPv4))
                 {
                     var parts = options.StaticIPv4.Split('.');

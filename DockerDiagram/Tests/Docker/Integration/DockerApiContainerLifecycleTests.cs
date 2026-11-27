@@ -30,7 +30,7 @@ public sealed class DockerApiContainerLifecycleTests
         {
             await using var server =
                 new ScriptedDockerApiServer(ScriptedDockerApiServer.Empty(204));
-            using var service = CreateService(server);
+            using var service = server.CreateService(RuntimeKind.DockerEngine);
 
             await InvokeAsync(service, operation);
 
@@ -52,119 +52,119 @@ public sealed class DockerApiContainerLifecycleTests
     }
 
     [Fact]
-    public async Task CreateAndStartMapsRuntimeOptionsAndReturnsContainerId()
+    public async Task CreateAndStartMapsOptionsAndCleansUpWhenStartFails()
     {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("{\"Id\":\"created-1\",\"Warnings\":[]}", 201),
-            ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
+        {
+            await using var server = new ScriptedDockerApiServer(
+                ScriptedDockerApiServer.Json("{\"Id\":\"created-1\",\"Warnings\":[]}", 201),
+                ScriptedDockerApiServer.Empty(204));
+            using var service = server.CreateService(RuntimeKind.DockerEngine);
 
-        string id = await service.CreateAndStartContainerAsync(
-            "web api",
-            "registry.example:5000/team/api:2",
-            "ignored",
-            new List<string> { "8080:80", "53/udp" },
-            new List<string> { "MODE=production" },
-            new List<ContainerMountSpec>
-            {
-                new()
+            string id = await service.CreateAndStartContainerAsync(
+                "web api",
+                "registry.example:5000/team/api:2",
+                "ignored",
+                new List<string> { "8080:80", "53/udp" },
+                new List<string> { "MODE=production" },
+                new List<ContainerMountSpec>
                 {
-                    Kind = MountKind.Volume,
-                    Source = "data",
-                    Target = "/data",
-                    VolumeNoCopy = true
+                    new()
+                    {
+                        Kind = MountKind.Volume,
+                        Source = "data",
+                        Target = "/data",
+                        VolumeNoCopy = true
+                    },
+                    new()
+                    {
+                        Kind = MountKind.Bind,
+                        Source = "C:\\host-data",
+                        Target = "/host-data",
+                        ReadOnly = true,
+                        BindPropagation = "rshared"
+                    },
+                    new()
+                    {
+                        Kind = MountKind.Tmpfs,
+                        Target = "/run/cache",
+                        TmpfsSizeBytes = 32L * 1024 * 1024,
+                        TmpfsMode = Convert.ToUInt32("1770", 8)
+                    }
                 },
-                new()
+                "unless-stopped",
+                memoryMb: 128,
+                cpuCount: 1.5,
+                command: "dotnet Api.dll --urls \"http://+:80\"",
+                tty: true,
+                networkName: "backend",
+                labels: new Dictionary<string, string> { ["owner"] = "diagram" });
+
+            Assert.Equal("created-1", id);
+            Assert.StartsWith("/containers/create", server.Requests[0].Target, StringComparison.Ordinal);
+            Assert.Contains("name=web-api", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
+            JObject body = JObject.Parse(server.Requests[0].Body);
+            Assert.Equal("registry.example:5000/team/api:2", body.Value<string>("Image"));
+            Assert.Equal(ExpectedContainerCommand, body["Cmd"]!.Values<string>());
+            Assert.True(body.Value<bool>("Tty"));
+            Assert.True(body.Value<bool>("OpenStdin"));
+            Assert.Equal("MODE=production", body["Env"]!.Values<string>().Single());
+            Assert.Equal("diagram", body["Labels"]!.Value<string>("owner"));
+
+            var hostConfig = (JObject)body["HostConfig"]!;
+            Assert.Equal(128L * 1024 * 1024, hostConfig.Value<long>("Memory"));
+            Assert.Equal(
+                1_500_000_000L,
+                hostConfig.GetValue("NanoCpus", StringComparison.OrdinalIgnoreCase)!.Value<long>());
+            Assert.Equal("backend", hostConfig.Value<string>("NetworkMode"));
+            JArray mounts = Assert.IsType<JArray>(hostConfig["Mounts"]);
+            Assert.Collection(
+                mounts,
+                volume =>
                 {
-                    Kind = MountKind.Bind,
-                    Source = "C:\\host-data",
-                    Target = "/host-data",
-                    ReadOnly = true,
-                    BindPropagation = "rshared"
+                    Assert.Equal("volume", volume.Value<string>("Type"));
+                    Assert.Equal("data", volume.Value<string>("Source"));
+                    Assert.True(volume["VolumeOptions"]!.Value<bool>("NoCopy"));
                 },
-                new()
+                bind =>
                 {
-                    Kind = MountKind.Tmpfs,
-                    Target = "/run/cache",
-                    TmpfsSizeBytes = 32L * 1024 * 1024,
-                    TmpfsMode = Convert.ToUInt32("1770", 8)
-                }
-            },
-            "unless-stopped",
-            memoryMb: 128,
-            cpuCount: 1.5,
-            command: "dotnet Api.dll --urls \"http://+:80\"",
-            tty: true,
-            networkName: "backend",
-            labels: new Dictionary<string, string> { ["owner"] = "diagram" });
+                    Assert.Equal("bind", bind.Value<string>("Type"));
+                    Assert.Equal("C:\\host-data", bind.Value<string>("Source"));
+                    Assert.True(bind.Value<bool>("ReadOnly"));
+                    Assert.Equal("rshared", bind["BindOptions"]!.Value<string>("Propagation"));
+                },
+                tmpfs =>
+                {
+                    Assert.Equal("tmpfs", tmpfs.Value<string>("Type"));
+                    Assert.Equal("/run/cache", tmpfs.Value<string>("Target"));
+                    Assert.Equal(32L * 1024 * 1024, tmpfs["TmpfsOptions"]!.Value<long>("SizeBytes"));
+                    Assert.Equal(Convert.ToUInt32("1770", 8), tmpfs["TmpfsOptions"]!.Value<uint>("Mode"));
+                });
+            Assert.Equal(("POST", "/containers/created-1/start"), server.Requests[1].MethodAndTarget);
+        }
 
-        Assert.Equal("created-1", id);
-        Assert.StartsWith("/containers/create", server.Requests[0].Target, StringComparison.Ordinal);
-        Assert.Contains("name=web-api", server.Requests[0].Target, StringComparison.OrdinalIgnoreCase);
-        JObject body = JObject.Parse(server.Requests[0].Body);
-        Assert.Equal("registry.example:5000/team/api:2", body.Value<string>("Image"));
-        Assert.Equal(ExpectedContainerCommand, body["Cmd"]!.Values<string>());
-        Assert.True(body.Value<bool>("Tty"));
-        Assert.True(body.Value<bool>("OpenStdin"));
-        Assert.Equal("MODE=production", body["Env"]!.Values<string>().Single());
-        Assert.Equal("diagram", body["Labels"]!.Value<string>("owner"));
+        {
+            await using var server = new ScriptedDockerApiServer(
+                ScriptedDockerApiServer.Json("{\"Id\":\"created-1\",\"Warnings\":[]}", 201),
+                ScriptedDockerApiServer.Json("{\"message\":\"start failed\"}", 500),
+                ScriptedDockerApiServer.Empty(204));
+            using var service = server.CreateService(RuntimeKind.DockerEngine);
 
-        var hostConfig = (JObject)body["HostConfig"]!;
-        Assert.Equal(128L * 1024 * 1024, hostConfig.Value<long>("Memory"));
-        Assert.Equal(
-            1_500_000_000L,
-            hostConfig.GetValue("NanoCpus", StringComparison.OrdinalIgnoreCase)!.Value<long>());
-        Assert.Equal("backend", hostConfig.Value<string>("NetworkMode"));
-        JArray mounts = Assert.IsType<JArray>(hostConfig["Mounts"]);
-        Assert.Collection(
-            mounts,
-            volume =>
-            {
-                Assert.Equal("volume", volume.Value<string>("Type"));
-                Assert.Equal("data", volume.Value<string>("Source"));
-                Assert.True(volume["VolumeOptions"]!.Value<bool>("NoCopy"));
-            },
-            bind =>
-            {
-                Assert.Equal("bind", bind.Value<string>("Type"));
-                Assert.Equal("C:\\host-data", bind.Value<string>("Source"));
-                Assert.True(bind.Value<bool>("ReadOnly"));
-                Assert.Equal("rshared", bind["BindOptions"]!.Value<string>("Propagation"));
-            },
-            tmpfs =>
-            {
-                Assert.Equal("tmpfs", tmpfs.Value<string>("Type"));
-                Assert.Equal("/run/cache", tmpfs.Value<string>("Target"));
-                Assert.Equal(32L * 1024 * 1024, tmpfs["TmpfsOptions"]!.Value<long>("SizeBytes"));
-                Assert.Equal(Convert.ToUInt32("1770", 8), tmpfs["TmpfsOptions"]!.Value<uint>("Mode"));
-            });
-        Assert.Equal(("POST", "/containers/created-1/start"), RequestIdentity(server.Requests[1]));
-    }
+            await Assert.ThrowsAsync<DockerApiException>(() => service.CreateAndStartContainerAsync(
+                "web",
+                "nginx",
+                "latest",
+                new List<string>(),
+                new List<string>(),
+                new List<ContainerMountSpec>(),
+                "no",
+                0,
+                0));
 
-    [Fact]
-    public async Task StartFailureRemovesPartiallyCreatedContainer()
-    {
-        await using var server = new ScriptedDockerApiServer(
-            ScriptedDockerApiServer.Json("{\"Id\":\"created-1\",\"Warnings\":[]}", 201),
-            ScriptedDockerApiServer.Json("{\"message\":\"start failed\"}", 500),
-            ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
-
-        await Assert.ThrowsAsync<DockerApiException>(() => service.CreateAndStartContainerAsync(
-            "web",
-            "nginx",
-            "latest",
-            new List<string>(),
-            new List<string>(),
-            new List<ContainerMountSpec>(),
-            "no",
-            0,
-            0));
-
-        Assert.Equal(3, server.Requests.Count);
-        Assert.Equal("DELETE", server.Requests[2].Method);
-        Assert.StartsWith("/containers/created-1", server.Requests[2].Target, StringComparison.Ordinal);
-        Assert.Contains("force=1", server.Requests[2].Target, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(3, server.Requests.Count);
+            Assert.Equal("DELETE", server.Requests[2].Method);
+            Assert.StartsWith("/containers/created-1", server.Requests[2].Target, StringComparison.Ordinal);
+            Assert.Contains("force=1", server.Requests[2].Target, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     [Fact]
@@ -172,7 +172,7 @@ public sealed class DockerApiContainerLifecycleTests
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("{\"Id\":\"recreated-1\",\"Warnings\":[]}", 201));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
         var inspect = new ContainerInspectResponse
         {
             Name = "/web",
@@ -189,6 +189,7 @@ public sealed class DockerApiContainerLifecycleTests
             HostConfig = new HostConfig
             {
                 Binds = new List<string> { "old:/old" },
+                NetworkMode = "backend",
                 Memory = 256L * 1024 * 1024,
                 NanoCPUs = 750_000_000,
                 Privileged = true,
@@ -201,6 +202,7 @@ public sealed class DockerApiContainerLifecycleTests
                 {
                     ["backend"] = new()
                     {
+                        NetworkID = "backend-id",
                         Aliases = new List<string> { "web" },
                         DriverOpts = new Dictionary<string, string> { ["com.example.option"] = "on" }
                     }
@@ -226,9 +228,10 @@ public sealed class DockerApiContainerLifecycleTests
         Assert.True(hostConfig.Value<bool>("Privileged"));
         Assert.Equal("NET_ADMIN", hostConfig["CapAdd"]!.Values<string>().Single());
         Assert.Equal("important-data:/data:ro", hostConfig["Binds"]!.Values<string>().Single());
+        Assert.Equal("backend-id", hostConfig.Value<string>("NetworkMode"));
         Assert.Equal(
             "web",
-            body["NetworkingConfig"]!["EndpointsConfig"]!["backend"]!["Aliases"]!.Values<string>().Single());
+            body["NetworkingConfig"]!["EndpointsConfig"]!["backend-id"]!["Aliases"]!.Values<string>().Single());
     }
 
     private static Task InvokeAsync(DockerApiService service, string operation) => operation switch
@@ -243,15 +246,4 @@ public sealed class DockerApiContainerLifecycleTests
         "remove" => service.RemoveContainerAsync("container-1"),
         _ => throw new ArgumentOutOfRangeException(nameof(operation))
     };
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerEngine,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

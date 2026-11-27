@@ -6,35 +6,106 @@ namespace DockerDiagram.Tests;
 public sealed class SwarmReadinessPolicyTests
 {
     [Fact]
-    public void PausedNodeIsReportedAsNotSchedulable()
+    public void SchedulingReadinessRequiresKnownAvailableNodes()
     {
-        IReadOnlyList<SwarmReadinessCheck> checks = Evaluate(
-            Manager("one", "leader", "27.5.1"),
-            new DockerSwarmNode
-            {
-                Id = "worker",
-                Name = "worker",
-                Hostname = "worker",
-                Role = "worker",
-                Availability = "pause",
-                Status = "ready",
-                EngineVersion = "27.5.1"
-            });
+        {
+            IReadOnlyList<SwarmReadinessCheck> checks = Evaluate(
+                Manager("one", "leader", "27.5.1"),
+                new DockerSwarmNode
+                {
+                    Id = "worker",
+                    Name = "worker",
+                    Hostname = "worker",
+                    Role = "worker",
+                    Availability = "pause",
+                    Status = "ready",
+                    EngineVersion = "27.5.1"
+                });
 
-        Assert.Contains(checks, check =>
-            check.Name == "Scheduling" && check.Severity == SwarmReadinessSeverity.Warning);
+            Assert.Contains(checks, check =>
+                check.Name == "Scheduling" && check.Severity == SwarmReadinessSeverity.Warning);
+        }
+
+        {
+            IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
+                engineReachable: true,
+                new DockerCliProbeResult(true, "28.0.0", string.Empty),
+                SwarmClusterState.Create("active", controlAvailable: true, nodeId: "manager"),
+                Array.Empty<DockerSwarmNode>(),
+                serviceCount: 0);
+
+            Assert.Equal(
+                SwarmReadinessSeverity.Warning,
+                checks.Single(check => check.Name == "Engine versions").Severity);
+            Assert.Equal(
+                SwarmReadinessSeverity.Blocked,
+                checks.Single(check => check.Name == "Scheduling").Severity);
+        }
     }
 
     [Fact]
-    public void UnknownManagerStatusDoesNotCountTowardQuorum()
+    public void QuorumRequiresAKnownReachableManagerMajority()
     {
-        IReadOnlyList<SwarmReadinessCheck> checks = Evaluate(
-            Manager("one", "leader", "27.5.1"),
-            Manager("two", "unknown", "27.5.1"),
-            Manager("three", string.Empty, "27.5.1"));
+        {
+            SwarmClusterState cluster = SwarmClusterState.Create(
+                "active",
+                true,
+                nodeId: "manager-one",
+                nodeAddress: "10.0.0.10");
+            IReadOnlyList<DockerSwarmNode> nodes = new[]
+            {
+                Manager("one", "leader", "27.5.1"),
+                Manager("two", "reachable", "27.5.1"),
+                Manager("three", "reachable", "27.5.1"),
+                Worker("worker-one", "27.5.1")
+            };
 
-        Assert.Contains(checks, check =>
-            check.Name == "Quorum reachability" && check.Severity == SwarmReadinessSeverity.Blocked);
+            var report = new SwarmReadinessReport(
+                DateTimeOffset.Now,
+                SwarmReadinessPolicy.Evaluate(
+                    true,
+                    new DockerCliProbeResult(true, "29.8.0", string.Empty),
+                    cluster,
+                    nodes,
+                    serviceCount: 4));
+
+            Assert.Equal(SwarmReadinessSeverity.Pass, report.OverallSeverity);
+            Assert.Contains(report.Checks, check =>
+                check.Name == "Quorum reachability" && check.Severity == SwarmReadinessSeverity.Pass);
+            Assert.Contains(report.Checks, check =>
+                check.Name == "Leader" && check.Severity == SwarmReadinessSeverity.Pass);
+        }
+
+        {
+            SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
+            var nodes = new[]
+            {
+                Manager("one", "leader", "27.5.1"),
+                Manager("two", "unreachable", "27.5.1", status: "down"),
+                Manager("three", "unreachable", "27.5.1", status: "down")
+            };
+
+            IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
+                true,
+                new DockerCliProbeResult(true, "29.8.0", string.Empty),
+                cluster,
+                nodes,
+                serviceCount: null,
+                serviceQueryError: "control plane unavailable");
+
+            Assert.Contains(checks, check =>
+                check.Name == "Quorum reachability" && check.Severity == SwarmReadinessSeverity.Blocked);
+        }
+
+        {
+            IReadOnlyList<SwarmReadinessCheck> checks = Evaluate(
+                Manager("one", "leader", "27.5.1"),
+                Manager("two", "unknown", "27.5.1"),
+                Manager("three", string.Empty, "27.5.1"));
+
+            Assert.Contains(checks, check =>
+                check.Name == "Quorum reachability" && check.Severity == SwarmReadinessSeverity.Blocked);
+        }
     }
 
     private static IReadOnlyList<SwarmReadinessCheck> Evaluate(params DockerSwarmNode[] nodes) =>
@@ -44,24 +115,6 @@ public sealed class SwarmReadinessPolicyTests
             SwarmClusterState.Create("active", true, nodeId: "one"),
             nodes,
             serviceCount: 0);
-
-    [Fact]
-    public void UnknownNodeFactsDoNotReportPass()
-    {
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
-            engineReachable: true,
-            new DockerCliProbeResult(true, "28.0.0", string.Empty),
-            SwarmClusterState.Create("active", controlAvailable: true, nodeId: "manager"),
-            Array.Empty<DockerSwarmNode>(),
-            serviceCount: 0);
-
-        Assert.Equal(
-            SwarmReadinessSeverity.Warning,
-            checks.Single(check => check.Name == "Engine versions").Severity);
-        Assert.Equal(
-            SwarmReadinessSeverity.Blocked,
-            checks.Single(check => check.Name == "Scheduling").Severity);
-    }
 
     [Fact]
     public void UnreachableEngineIsBlockedWithoutInventingClusterState()
@@ -76,61 +129,6 @@ public sealed class SwarmReadinessPolicyTests
         Assert.Contains(checks, check =>
             check.Name == "Docker Engine" && check.Severity == SwarmReadinessSeverity.Blocked);
         Assert.DoesNotContain(checks, check => check.Name == "Manager count");
-    }
-
-    [Fact]
-    public void HealthyThreeManagerClusterPassesReadinessPolicy()
-    {
-        SwarmClusterState cluster = SwarmClusterState.Create(
-            "active",
-            true,
-            nodeId: "manager-one",
-            nodeAddress: "10.0.0.10");
-        IReadOnlyList<DockerSwarmNode> nodes = new[]
-        {
-            Manager("one", "leader", "27.5.1"),
-            Manager("two", "reachable", "27.5.1"),
-            Manager("three", "reachable", "27.5.1"),
-            Worker("worker-one", "27.5.1")
-        };
-
-        var report = new SwarmReadinessReport(
-            DateTimeOffset.Now,
-            SwarmReadinessPolicy.Evaluate(
-                true,
-                new DockerCliProbeResult(true, "29.8.0", string.Empty),
-                cluster,
-                nodes,
-                serviceCount: 4));
-
-        Assert.Equal(SwarmReadinessSeverity.Pass, report.OverallSeverity);
-        Assert.Contains(report.Checks, check =>
-            check.Name == "Quorum reachability" && check.Severity == SwarmReadinessSeverity.Pass);
-        Assert.Contains(report.Checks, check =>
-            check.Name == "Leader" && check.Severity == SwarmReadinessSeverity.Pass);
-    }
-
-    [Fact]
-    public void LostManagerMajorityIsBlocked()
-    {
-        SwarmClusterState cluster = SwarmClusterState.Create("active", true, nodeId: "one");
-        var nodes = new[]
-        {
-            Manager("one", "leader", "27.5.1"),
-            Manager("two", "unreachable", "27.5.1", status: "down"),
-            Manager("three", "unreachable", "27.5.1", status: "down")
-        };
-
-        IReadOnlyList<SwarmReadinessCheck> checks = SwarmReadinessPolicy.Evaluate(
-            true,
-            new DockerCliProbeResult(true, "29.8.0", string.Empty),
-            cluster,
-            nodes,
-            serviceCount: null,
-            serviceQueryError: "control plane unavailable");
-
-        Assert.Contains(checks, check =>
-            check.Name == "Quorum reachability" && check.Severity == SwarmReadinessSeverity.Blocked);
     }
 
     [Fact]

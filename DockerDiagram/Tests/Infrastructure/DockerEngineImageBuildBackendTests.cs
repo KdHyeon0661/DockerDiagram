@@ -45,41 +45,41 @@ public sealed class DockerEngineImageBuildBackendTests
     }
 
     [Fact]
-    public async Task BuildAsyncReportsFailureAndPreservesOriginalException()
+    public async Task BuildAsyncDistinguishesFailureFromCancellation()
     {
-        IImageService imageService = DispatchProxy.Create<IImageService, RecordingImageBuildServiceProxy>();
-        var recorder = (RecordingImageBuildServiceProxy)(object)imageService;
-        var expected = new InvalidOperationException("engine build failed");
-        recorder.Failure = expected;
-        var progress = new SynchronousRecordingProgress<ImageBuildProgress>();
+        {
+            IImageService imageService = DispatchProxy.Create<IImageService, RecordingImageBuildServiceProxy>();
+            var recorder = (RecordingImageBuildServiceProxy)(object)imageService;
+            var expected = new InvalidOperationException("engine build failed");
+            recorder.Failure = expected;
+            var progress = new SynchronousRecordingProgress<ImageBuildProgress>();
 
-        InvalidOperationException actual = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new DockerEngineImageBuildBackend(imageService).BuildAsync(
-                new ImageBuildRequest("example/api:1", "C:\\source", "C:\\source\\Dockerfile"),
-                progress));
+            InvalidOperationException actual = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new DockerEngineImageBuildBackend(imageService).BuildAsync(
+                    new ImageBuildRequest("example/api:1", "C:\\source", "C:\\source\\Dockerfile"),
+                    progress));
 
-        Assert.Same(expected, actual);
-        Assert.Equal(
-            "engine build failed",
-            Assert.Single(
-                progress.Values,
-                item => item.Phase == ImageBuildProgressPhase.Failed).Error);
-    }
+            Assert.Same(expected, actual);
+            Assert.Equal(
+                "engine build failed",
+                Assert.Single(
+                    progress.Values,
+                    item => item.Phase == ImageBuildProgressPhase.Failed).Error);
+        }
 
-    [Fact]
-    public async Task BuildAsyncPropagatesCancellationWithoutReportingFailure()
-    {
-        IImageService imageService = DispatchProxy.Create<IImageService, RecordingImageBuildServiceProxy>();
-        var recorder = (RecordingImageBuildServiceProxy)(object)imageService;
-        recorder.Failure = new OperationCanceledException("canceled");
-        var progress = new SynchronousRecordingProgress<ImageBuildProgress>();
+        {
+            IImageService imageService = DispatchProxy.Create<IImageService, RecordingImageBuildServiceProxy>();
+            var recorder = (RecordingImageBuildServiceProxy)(object)imageService;
+            recorder.Failure = new OperationCanceledException("canceled");
+            var progress = new SynchronousRecordingProgress<ImageBuildProgress>();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            new DockerEngineImageBuildBackend(imageService).BuildAsync(
-                new ImageBuildRequest("example/api:1", "C:\\source", "C:\\source\\Dockerfile"),
-                progress));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                new DockerEngineImageBuildBackend(imageService).BuildAsync(
+                    new ImageBuildRequest("example/api:1", "C:\\source", "C:\\source\\Dockerfile"),
+                    progress));
 
-        Assert.DoesNotContain(progress.Values, item => item.Phase == ImageBuildProgressPhase.Failed);
+            Assert.DoesNotContain(progress.Values, item => item.Phase == ImageBuildProgressPhase.Failed);
+        }
     }
 
     private sealed class SynchronousRecordingProgress<T> : IProgress<T>

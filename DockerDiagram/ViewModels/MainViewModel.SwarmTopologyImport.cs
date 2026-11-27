@@ -116,7 +116,7 @@ namespace DockerDiagram.ViewModels
 
                 NodeViewModel? volume = sheet.Nodes.FirstOrDefault(node =>
                     node.ResourceKind == RuntimeResourceKind.SwarmVolume &&
-                    string.Equals(node.EffectiveVolumeName, mount.Source, StringComparison.OrdinalIgnoreCase));
+                    string.Equals(node.EffectiveVolumeName, mount.Source, StringComparison.Ordinal));
                 if (volume == null)
                 {
                     volume = DiagramNodeFactory.CreateSwarmNode(
@@ -174,9 +174,8 @@ namespace DockerDiagram.ViewModels
             {
                 SwarmNetworkAttachmentOptions attachment = attachments[index];
                 DockerNetworkGroup? network = networks.FirstOrDefault(candidate =>
-                        string.Equals(candidate.Id, attachment.Target, StringComparison.OrdinalIgnoreCase))
-                    ?? networks.FirstOrDefault(candidate =>
-                        string.Equals(candidate.Name, attachment.Target, StringComparison.OrdinalIgnoreCase));
+                    !string.IsNullOrWhiteSpace(candidate.Id) &&
+                    string.Equals(candidate.Id, attachment.Target, StringComparison.OrdinalIgnoreCase));
                 if (network == null || !SwarmResourceFilter.IsOverlayNetwork(network))
                 {
                     warnings.Add($"- overlay network target: {attachment.Target}");
@@ -185,8 +184,7 @@ namespace DockerDiagram.ViewModels
 
                 GroupViewModel? group = sheet.Groups.FirstOrDefault(candidate =>
                     candidate.ResourceKind == RuntimeResourceKind.SwarmOverlayNetwork &&
-                    (string.Equals(candidate.Id, network.Id, StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(candidate.DockerNetworkName, network.Name, StringComparison.OrdinalIgnoreCase)));
+                    string.Equals(candidate.DockerNetworkId, network.Id, StringComparison.OrdinalIgnoreCase));
                 if (group == null)
                 {
                     double inset = index * 20;
@@ -201,6 +199,7 @@ namespace DockerDiagram.ViewModels
                         GroupType.Network)
                     {
                         Id = network.Id,
+                        RuntimeResourceId = network.Id,
                         Driver = "overlay",
                         ComposeNetworkName = network.Name,
                         RuntimeKind = RuntimeKind.DockerSwarm,

@@ -100,9 +100,6 @@ namespace DockerDiagram.ApplicationServices
         /// <summary>
         /// 다이얼로그 없이 기존에 저장된 경로에 즉시 덮어쓰기 저장을 수행합니다. (빠른 저장)
         /// </summary>
-        public static bool QuickSave(MainViewModel mainVm, string path) =>
-            QuickSaveWithResult(mainVm, path).Success;
-
         public static DiagramSaveResult QuickSaveWithResult(MainViewModel mainVm, string path)
         {
             if (string.IsNullOrWhiteSpace(path))
@@ -113,41 +110,6 @@ namespace DockerDiagram.ApplicationServices
                 SaveLastFilePath(path);
 
             return result;
-        }
-
-        public static async Task<DiagramSaveResult> QuickSaveWithResultAsync(
-            MainViewModel mainVm,
-            string path,
-            CancellationToken cancellationToken = default)
-        {
-            if (string.IsNullOrWhiteSpace(path))
-                return DiagramSaveResult.Failed("저장 경로가 비어 있습니다.");
-
-            try
-            {
-                long savedVersion = mainVm.SheetManager.ModificationVersion;
-                DiagramFile snapshot = CreateSaveSnapshot(mainVm);
-                DiagramSaveResult result = await Task.Run(
-                    () => PersistSnapshot(path, snapshot),
-                    cancellationToken);
-
-                if (result.Success)
-                {
-                    mainVm.SheetManager.MarkSavedIfCurrent(savedVersion);
-                    SaveLastFilePath(path);
-                }
-
-                return result;
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return DiagramSaveResult.Failed("저장이 취소되었습니다.");
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error("비동기 다이어그램 저장 실패", ex);
-                return DiagramSaveResult.Failed(ex.Message);
-            }
         }
 
         public static async Task<DiagramRecoverySaveResult> SaveRecoverySnapshotAsync(
@@ -362,7 +324,7 @@ namespace DockerDiagram.ApplicationServices
                     var sheetData = new SheetData
                     {
                         Title = sheetVm.Title,
-                        Profile = CloneConnectionProfile(sheetVm.Profile, sheetVm.RuntimeKind),
+                        Profile = sheetVm.Profile.CopyForRuntime(sheetVm.Profile.ProfileId, sheetVm.RuntimeKind),
                         RuntimeKind = sheetVm.RuntimeKind,
                         SynchronizationMetadataVersion = SheetData.CurrentSynchronizationMetadataVersion,
                         SheetId = sheetVm.SheetId,
@@ -373,10 +335,10 @@ namespace DockerDiagram.ApplicationServices
                         LastSyncVerifiedAtUtc = sheetVm.LastSyncVerifiedAtUtc,
                         HasEverApplied = sheetVm.HasEverApplied,
                         ResourceBindings = sheetVm.ResourceBindings
-                            .Select(CloneResourceBindingForSave)
+                            .Select(binding => CloneResourceBinding(binding, UserDataProtection.Protect))
                             .ToList(),
                         SyncIssues = sheetVm.SyncIssues
-                            .Select(CloneSyncIssueForSave)
+                            .Select(issue => CloneSyncIssue(issue, UserDataProtection.Protect))
                             .ToList(),
                         OfflineChangedBindingIds = sheetVm.OfflineChangedBindingIds
                             .OrderBy(id => id, StringComparer.Ordinal)
@@ -563,8 +525,9 @@ namespace DockerDiagram.ApplicationServices
                 return fileData;
         }
 
-        private static DiagramResourceBinding CloneResourceBindingForSave(
-            DiagramResourceBinding source) => new()
+        private static DiagramResourceBinding CloneResourceBinding(
+            DiagramResourceBinding source,
+            Func<string?, string> transformMessage) => new()
         {
             BindingId = source.BindingId,
             LocalResourceId = source.LocalResourceId,
@@ -581,47 +544,18 @@ namespace DockerDiagram.ApplicationServices
             LastObservedRuntimeVersionToken = source.LastObservedRuntimeVersionToken,
             LastVerifiedAtUtc = source.LastVerifiedAtUtc,
             HasEverApplied = source.HasEverApplied,
-            LastError = UserDataProtection.Protect(source.LastError)
+            LastError = transformMessage(source.LastError)
         };
 
-        private static DiagramSyncIssue CloneSyncIssueForSave(DiagramSyncIssue source) => new()
+        private static DiagramSyncIssue CloneSyncIssue(
+            DiagramSyncIssue source,
+            Func<string?, string> transformMessage) => new()
         {
             IssueId = source.IssueId,
             Kind = source.Kind,
             LocalResourceId = source.LocalResourceId,
             BindingId = source.BindingId,
-            Message = UserDataProtection.Protect(source.Message),
-            DetectedAtUtc = source.DetectedAtUtc
-        };
-
-        private static DiagramResourceBinding CloneResourceBindingForLoad(
-            DiagramResourceBinding source) => new()
-        {
-            BindingId = source.BindingId,
-            LocalResourceId = source.LocalResourceId,
-            ResourceKind = source.ResourceKind,
-            Ownership = source.Ownership,
-            SyncState = source.SyncState,
-            RuntimeResourceId = source.RuntimeResourceId,
-            RuntimeResourceName = source.RuntimeResourceName,
-            OwnershipLabel = source.OwnershipLabel,
-            ExternalReference = source.ExternalReference,
-            ImageReference = source.ImageReference,
-            ImageDigest = source.ImageDigest,
-            LastAppliedFingerprint = source.LastAppliedFingerprint,
-            LastObservedRuntimeVersionToken = source.LastObservedRuntimeVersionToken,
-            LastVerifiedAtUtc = source.LastVerifiedAtUtc,
-            HasEverApplied = source.HasEverApplied,
-            LastError = UserDataProtection.Unprotect(source.LastError)
-        };
-
-        private static DiagramSyncIssue CloneSyncIssueForLoad(DiagramSyncIssue source) => new()
-        {
-            IssueId = source.IssueId,
-            Kind = source.Kind,
-            LocalResourceId = source.LocalResourceId,
-            BindingId = source.BindingId,
-            Message = UserDataProtection.Unprotect(source.Message),
+            Message = transformMessage(source.Message),
             DetectedAtUtc = source.DetectedAtUtc
         };
 
@@ -635,30 +569,6 @@ namespace DockerDiagram.ApplicationServices
                 return WriteValidatedFileAtomically(fullPath, jsonString);
             }
         }
-
-        private static ConnectionProfile CloneConnectionProfile(
-            ConnectionProfile source,
-            RuntimeKind runtimeKind) =>
-            new()
-            {
-                ProfileId = source.ProfileId,
-                Name = source.Name,
-                Type = source.Type,
-                RuntimeKind = runtimeKind,
-                HostIp = source.HostIp,
-                SshUsername = source.SshUsername,
-                SshPort = source.SshPort,
-                LocalTunnelPort = source.LocalTunnelPort,
-                SshKeyFilePath = source.SshKeyFilePath,
-                RemoteDockerSocketPath = source.RemoteDockerSocketPath,
-                DockerContextName = source.DockerContextName,
-                DockerEndpoint = source.DockerEndpoint,
-                DockerTlsEnabled = source.DockerTlsEnabled,
-                DockerTlsSkipVerify = source.DockerTlsSkipVerify,
-                DockerTlsCaPath = source.DockerTlsCaPath,
-                DockerTlsCertPath = source.DockerTlsCertPath,
-                DockerTlsKeyPath = source.DockerTlsKeyPath
-            };
 
         internal static DiagramSaveResult WriteValidatedFileAtomically(string filePath, string json)
         {
@@ -872,9 +782,9 @@ namespace DockerDiagram.ApplicationServices
                     sheetVm.LastSyncVerifiedAtUtc = sheetData.LastSyncVerifiedAtUtc;
                     sheetVm.HasEverApplied = sheetData.HasEverApplied;
                     foreach (DiagramResourceBinding binding in sheetData.ResourceBindings ?? [])
-                        sheetVm.ResourceBindings.Add(CloneResourceBindingForLoad(binding));
+                        sheetVm.ResourceBindings.Add(CloneResourceBinding(binding, UserDataProtection.Unprotect));
                     foreach (DiagramSyncIssue issue in sheetData.SyncIssues ?? [])
-                        sheetVm.SyncIssues.Add(CloneSyncIssueForLoad(issue));
+                        sheetVm.SyncIssues.Add(CloneSyncIssue(issue, UserDataProtection.Unprotect));
                     foreach (string bindingId in sheetData.OfflineChangedBindingIds ?? [])
                     {
                         if (!string.IsNullOrWhiteSpace(bindingId))
@@ -1081,6 +991,8 @@ namespace DockerDiagram.ApplicationServices
                         itemMap[groupVm.Id] = groupVm; // 선 연결을 위해 그룹도 기억
                     }
 
+                    RestoreSavedNetworkOptionKeys(sheetVm);
+
                     // ==========================================
                     // 의존성 복원 단계 3: 연결선 (노드와 그룹이 모두 있어야 하므로 마지막)
                     // ==========================================
@@ -1230,6 +1142,26 @@ namespace DockerDiagram.ApplicationServices
                 }
                 dialogService.ShowMessage($"파일 불러오기 실패 ({filePath}):\n{ex.Message}");
                 return false;
+            }
+        }
+
+        private static void RestoreSavedNetworkOptionKeys(SheetViewModel sheet)
+        {
+            // Previous saves keyed the options by title. Use the already restored
+            // membership and transfer only keys that identify exactly one group.
+            GroupViewModel[] groups = sheet.Groups.Where(group => group.Type == GroupType.Network).ToArray();
+            var reservedKeys = groups.SelectMany(group => new[] { group.NetworkOptionsKey, group.DockerNetworkId })
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var names = groups
+                .SelectMany(group => new[] { group.Title, group.DockerNetworkName }
+                    .Where(name => !string.IsNullOrWhiteSpace(name) && !reservedKeys.Contains(name))
+                    .Distinct(StringComparer.Ordinal).Select(name => (Name: name, Group: group)))
+                .ToLookup(entry => entry.Name, StringComparer.Ordinal);
+            foreach (var name in names.Where(matches => matches.Count() == 1))
+            {
+                GroupViewModel group = name.First().Group;
+                foreach (NodeViewModel node in group.ContainedNodes)
+                    node.Network.MoveOptions(name.Key, group.NetworkOptionsKey);
             }
         }
 

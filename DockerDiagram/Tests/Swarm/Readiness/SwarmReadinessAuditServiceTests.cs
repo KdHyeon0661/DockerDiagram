@@ -38,7 +38,7 @@ public sealed class SwarmReadinessAuditServiceTests
                   {"Name":"ingress","Id":"ingress-1","Driver":"overlay","Scope":"swarm","Ingress":true}
                 ]
                 """));
-        using var docker = CreateService(server);
+        using var docker = server.CreateService(RuntimeKind.DockerSwarm);
         var audit = new SwarmReadinessAuditService(
             new StubCliProbe(new DockerCliProbeResult(true, "29.8.0", string.Empty)));
 
@@ -51,14 +51,14 @@ public sealed class SwarmReadinessAuditServiceTests
         Assert.Contains(report.Checks, check => check.Name == "Routing mesh ingress" && check.Severity == SwarmReadinessSeverity.Pass);
         Assert.Equal(
             new[] { ("GET", "/_ping"), ("GET", "/info"), ("GET", "/nodes"), ("GET", "/services"), ("GET", "/networks") },
-            server.Requests.Select(RequestIdentity));
+            server.Requests.Select(request => request.MethodAndTarget));
     }
 
     private static async Task AuditUnreachableEngineStopsBeforeSwarmQueries()
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json("""{"message":"engine unavailable"}""", 500));
-        using var docker = CreateService(server);
+        using var docker = server.CreateService(RuntimeKind.DockerSwarm);
         var audit = new SwarmReadinessAuditService(
             new StubCliProbe(new DockerCliProbeResult(false, string.Empty, "docker CLI missing")));
 
@@ -67,7 +67,7 @@ public sealed class SwarmReadinessAuditServiceTests
         Assert.Equal(SwarmReadinessSeverity.Blocked, report.OverallSeverity);
         Assert.Contains(report.Checks, check => check.Name == "Docker Engine" && check.Severity == SwarmReadinessSeverity.Blocked);
         Assert.Single(server.Requests);
-        Assert.Equal(("GET", "/_ping"), RequestIdentity(server.Requests[0]));
+        Assert.Equal(("GET", "/_ping"), server.Requests[0].MethodAndTarget);
     }
 
     private static string ManagerInfo() => """
@@ -85,17 +85,6 @@ public sealed class SwarmReadinessAuditServiceTests
           }
         ]
         """;
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 
     private sealed class StubCliProbe(DockerCliProbeResult result) : IDockerCliProbe
     {

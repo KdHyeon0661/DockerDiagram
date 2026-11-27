@@ -220,7 +220,7 @@ namespace DockerDiagram.Infrastructure
             {
                 string layerSuffix = string.IsNullOrWhiteSpace(currentLayerId)
                     ? string.Empty
-                    : $" [{ShortenLayerId(currentLayerId)}]";
+                    : $" [{DockerIdFormatter.Shorten(currentLayerId)}]";
                 details.Add(status + layerSuffix);
             }
 
@@ -239,9 +239,5 @@ namespace DockerDiagram.Infrastructure
                 ObservedLayerCount = _observedLayerIds.Count
             };
         }
-
-        private static string ShortenLayerId(string value) =>
-            DockerIdFormatter.Shorten(value);
-
     }
 }

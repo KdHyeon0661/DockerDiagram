@@ -9,6 +9,38 @@ namespace DockerDiagram.Tests;
 public sealed class NodeLifetimeTests
 {
     [Fact]
+    public async Task CleanupRunsOnlyWhenSheetCanBeDeleted()
+    {
+        using IDockerService dockerService = DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>();
+        IDialogService dialogService = DispatchProxy.Create<IDialogService, LenientDialogServiceProxy>();
+        using var factory = new DockerServiceFactory(_ => dockerService);
+        using var main = new MainViewModel(dockerService, dialogService, factory);
+        SheetViewModel firstSheet = Assert.Single(main.AllSheets);
+        var cleanup = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int cleanupCalls = 0;
+
+        Task<bool> CleanAsync()
+        {
+            cleanupCalls++;
+            return cleanup.Task;
+        }
+
+        Assert.False(await main.SheetManager.DeleteSheetWithCleanupAsync(firstSheet, CleanAsync)
+            .WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, cleanupCalls);
+
+        main.SheetManager.AddSheet();
+        SheetViewModel secondSheet = main.ActiveSheet!;
+        Task<bool> deletion = main.SheetManager.DeleteSheetWithCleanupAsync(secondSheet, CleanAsync);
+        Assert.Equal(1, cleanupCalls);
+        Assert.False(main.SheetManager.DeleteSheet(firstSheet));
+
+        cleanup.SetResult(true);
+        Assert.True(await deletion.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Same(firstSheet, Assert.Single(main.AllSheets));
+    }
+
+    [Fact]
     public void NodeAndSheetRemovalDetachSelectionsAndStopMonitoring()
     {
         using IDockerService dockerService =

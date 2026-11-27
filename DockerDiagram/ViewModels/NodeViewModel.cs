@@ -453,6 +453,9 @@ namespace DockerDiagram.ViewModels
         }
 
         public string EffectiveVolumeName => _volume.EffectiveVolumeName;
+        internal string DockerVolumeIdentity => IsDraft ? string.Empty :
+            string.IsNullOrWhiteSpace(RuntimeResourceId) ? DockerVolumeName : RuntimeResourceId;
+        internal string MountVolumeName => IsDraft ? EffectiveVolumeName : DockerVolumeIdentity;
         public bool IsAnonymousVolume =>
             Type == NodeType.Volume &&
             (VolumeLabels.ContainsKey("com.docker.volume.anonymous") ||
@@ -908,6 +911,9 @@ namespace DockerDiagram.ViewModels
 
         public ContainerNetworkOptions? GetNetworkOptions(string networkName) =>
             _network.GetOptions(networkName);
+
+        internal ContainerNetworkOptions? GetNetworkOptions(GroupViewModel group) =>
+            _network.GetOptions(group.NetworkOptionsKey) ?? _network.GetOptions(group.DockerNetworkId);
 
         public Task<bool> ValidateNetworkOptionsBeforeConnectAsync(
             INetworkService networkService,

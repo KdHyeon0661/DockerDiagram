@@ -193,6 +193,7 @@ namespace DockerDiagram.ViewModels
             }
 
             string originalContainerId = _node.ContainerId;
+            using IDisposable? runtimeMutation = _node.ParentSheet?.BeginRuntimeMutation();
             ContainerInspectResponse? inspect = null;
             bool originalRemoved = false;
             bool wasRunning = false;
@@ -204,6 +205,7 @@ namespace DockerDiagram.ViewModels
             try
             {
                 inspect = await _containerService.InspectContainerAsync(originalContainerId);
+                _ = DockerNetworkSafety.ResolveRecreationMode(inspect);
                 if (inspect.HostConfig?.AutoRemove == true)
                 {
                     throw new InvalidOperationException(

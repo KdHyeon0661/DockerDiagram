@@ -14,7 +14,7 @@ public sealed class DockerApiFileTransferTests
             ScriptedDockerApiServer.Archive(
                 CreateTar("result.txt", "copied from container")),
             ScriptedDockerApiServer.Empty(200));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
         string directory = CreateTempDirectory();
         string upload = Path.Combine(directory, "input.txt");
         await File.WriteAllTextAsync(upload, "copied to container");
@@ -64,7 +64,7 @@ public sealed class DockerApiFileTransferTests
             new ScriptedDockerApiServer.Response(200, progress, "application/json"),
             new ScriptedDockerApiServer.Response(200, progress, "application/json"),
             new ScriptedDockerApiServer.Response(200, progress, "application/json"));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
         string directory = CreateTempDirectory();
         string importTar = Path.Combine(directory, "rootfs.tar");
         string loadTar = Path.Combine(directory, "image.tar");
@@ -122,12 +122,4 @@ public sealed class DockerApiFileTransferTests
         Directory.CreateDirectory(directory);
         return directory;
     }
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerEngine,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
 }

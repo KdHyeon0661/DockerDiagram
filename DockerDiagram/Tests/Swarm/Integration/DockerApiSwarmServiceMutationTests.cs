@@ -30,7 +30,7 @@ public sealed class DockerApiSwarmServiceMutationTests
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Json("""{"ID":"service-1","Warnings":["registry digest unresolved"]}""", 201),
             ScriptedDockerApiServer.Json(Service("service-1", 2, "api", "example/api:2", 3)));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmServiceMutationResult result = await service.CreateSwarmServiceAsync(
             new SwarmServiceCreateOptions { Spec = Spec("api", "example/api:2", 3) });
@@ -45,7 +45,7 @@ public sealed class DockerApiSwarmServiceMutationTests
                 ("POST", "/services/create"),
                 ("GET", "/services/service-1")
             },
-            server.Requests.Select(RequestIdentity));
+            server.Requests.Select(request => request.MethodAndTarget));
         JObject body = JObject.Parse(server.Requests[1].Body);
         Assert.Equal("api", body.Value<string>("Name"));
         Assert.Equal("example/api:2", body["TaskTemplate"]!["ContainerSpec"]!.Value<string>("Image"));
@@ -76,7 +76,7 @@ public sealed class DockerApiSwarmServiceMutationTests
             ScriptedDockerApiServer.Json(current),
             ScriptedDockerApiServer.Json("{}"),
             ScriptedDockerApiServer.Json(Service("service-1", 8, "api", "example/api:2", 4)));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmServiceMutationResult result = await service.UpdateSwarmServiceAsync(
             new SwarmServiceUpdateOptions
@@ -115,7 +115,7 @@ public sealed class DockerApiSwarmServiceMutationTests
             ScriptedDockerApiServer.Json(current),
             ScriptedDockerApiServer.Json("{}"),
             ScriptedDockerApiServer.Json(Service("service-1", 8, "dns", "example/dns:1", 1)));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         await service.UpdateSwarmServiceAsync(new SwarmServiceUpdateOptions
         {
@@ -150,7 +150,7 @@ public sealed class DockerApiSwarmServiceMutationTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Json(Service("service-1", 9, "api", "example/api:1", 2)));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmServiceVersionConflictException error = await Assert.ThrowsAsync<SwarmServiceVersionConflictException>(
             () => service.UpdateSwarmServiceAsync(new SwarmServiceUpdateOptions
@@ -170,7 +170,7 @@ public sealed class DockerApiSwarmServiceMutationTests
     {
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(WorkerInfo()));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
             () => service.CreateSwarmServiceAsync(
@@ -208,15 +208,4 @@ public sealed class DockerApiSwarmServiceMutationTests
     private static string WorkerInfo() => """
         {"Swarm":{"LocalNodeState":"active","ControlAvailable":false,"NodeID":"worker-1","NodeAddr":"10.0.0.2","Error":""}}
         """;
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

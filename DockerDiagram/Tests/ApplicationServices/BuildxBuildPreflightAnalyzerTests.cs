@@ -6,30 +6,66 @@ namespace DockerDiagram.Tests;
 public sealed class BuildxBuildPreflightAnalyzerTests
 {
     [Fact]
-    public void AnalyzeSelectsCurrentOrExplicitBuilderAndRejectsUnknownSelection()
+    public void AnalyzeSelectsBuildersAndDistinguishesErrorsFromBootstrapWarnings()
     {
-        BuildxBuilderInfo[] builders =
-        [
-            CreateBuilder("default", "docker", ["linux/amd64"]),
-            CreateBuilder("multi", "docker-container", ["linux/amd64", "linux/arm64/v8"], isCurrent: true)
-        ];
+        {
+            BuildxBuilderInfo[] builders =
+            [
+                CreateBuilder("default", "docker", ["linux/amd64"]),
+                CreateBuilder("multi", "docker-container", ["linux/amd64", "linux/arm64/v8"], isCurrent: true)
+            ];
 
-        BuildxBuildPreflightResult current = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest(string.Empty, ["linux/arm64"]),
-            builders);
-        BuildxBuildPreflightResult explicitSelection = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("default", ["linux/amd64"]),
-            builders);
-        BuildxBuildPreflightResult missing = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("missing", ["linux/amd64"]),
-            builders);
+            BuildxBuildPreflightResult current = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest(string.Empty, ["linux/arm64"]),
+                builders);
+            BuildxBuildPreflightResult explicitSelection = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("default", ["linux/amd64"]),
+                builders);
+            BuildxBuildPreflightResult missing = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("missing", ["linux/amd64"]),
+                builders);
 
-        Assert.True(current.CanBuild, current.ErrorMessage);
-        Assert.Equal("multi", current.Builder?.Name);
-        Assert.True(explicitSelection.CanBuild, explicitSelection.ErrorMessage);
-        Assert.Equal("default", explicitSelection.Builder?.Name);
-        Assert.False(missing.CanBuild);
-        Assert.Contains("missing", missing.ErrorMessage, StringComparison.Ordinal);
+            Assert.True(current.CanBuild, current.ErrorMessage);
+            Assert.Equal("multi", current.Builder?.Name);
+            Assert.True(explicitSelection.CanBuild, explicitSelection.ErrorMessage);
+            Assert.Equal("default", explicitSelection.Builder?.Name);
+            Assert.False(missing.CanBuild);
+            Assert.Contains("missing", missing.ErrorMessage, StringComparison.Ordinal);
+        }
+
+        {
+            BuildxBuildPreflightResult failed = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("desktop-linux", ["linux/amd64"]),
+                [CreateBuilder(
+                    "desktop-linux",
+                    string.Empty,
+                    [],
+                    isCurrent: true,
+                    error: "Docker engine stopped")]);
+            BuildxBuildPreflightResult stopped = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("container", ["linux/amd64"]),
+                [CreateBuilder(
+                    "container",
+                    "docker-container",
+                    ["linux/amd64"],
+                    isCurrent: true,
+                    status: "stopped")]);
+            BuildxBuildPreflightResult partiallyStopped = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("cluster", ["linux/amd64"]),
+                [CreateBuilder(
+                    "cluster",
+                    "docker-container",
+                    ["linux/amd64"],
+                    isCurrent: true,
+                    status: "running, stopped")]);
+
+            Assert.False(failed.CanBuild);
+            Assert.Contains("Docker engine stopped", failed.ErrorMessage, StringComparison.Ordinal);
+            Assert.True(stopped.CanBuild, stopped.ErrorMessage);
+            Assert.Contains(stopped.Warnings, warning => warning.Contains("자동으로 기동", StringComparison.Ordinal));
+            Assert.True(partiallyStopped.CanBuild, partiallyStopped.ErrorMessage);
+            Assert.Contains(partiallyStopped.Warnings, warning => warning.Contains("running, stopped", StringComparison.Ordinal));
+        }
     }
 
     [Fact]
@@ -64,101 +100,65 @@ public sealed class BuildxBuildPreflightAnalyzerTests
     }
 
     [Fact]
-    public void AnalyzeDistinguishesFatalBuilderErrorsFromBootstrapWarnings()
+    public void AnalyzeChecksDriverExporterAndHostCapabilitiesTogether()
     {
-        BuildxBuildPreflightResult failed = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("desktop-linux", ["linux/amd64"]),
-            [CreateBuilder(
-                "desktop-linux",
-                string.Empty,
-                [],
-                isCurrent: true,
-                error: "Docker engine stopped")]);
-        BuildxBuildPreflightResult stopped = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("container", ["linux/amd64"]),
-            [CreateBuilder(
-                "container",
-                "docker-container",
-                ["linux/amd64"],
-                isCurrent: true,
-                status: "stopped")]);
-        BuildxBuildPreflightResult partiallyStopped = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("cluster", ["linux/amd64"]),
-            [CreateBuilder(
+        {
+            BuildxBuilderInfo docker = CreateBuilder(
+                "default",
+                "docker",
+                ["linux/amd64", "linux/arm64"],
+                isCurrent: true);
+            BuildxBuilderInfo container = CreateBuilder(
                 "cluster",
                 "docker-container",
-                ["linux/amd64"],
-                isCurrent: true,
-                status: "running, stopped")]);
+                ["linux/amd64", "linux/arm64"]);
 
-        Assert.False(failed.CanBuild);
-        Assert.Contains("Docker engine stopped", failed.ErrorMessage, StringComparison.Ordinal);
-        Assert.True(stopped.CanBuild, stopped.ErrorMessage);
-        Assert.Contains(stopped.Warnings, warning => warning.Contains("자동으로 기동", StringComparison.Ordinal));
-        Assert.True(partiallyStopped.CanBuild, partiallyStopped.ErrorMessage);
-        Assert.Contains(partiallyStopped.Warnings, warning => warning.Contains("running, stopped", StringComparison.Ordinal));
-    }
+            BuildxBuildPreflightResult archive = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("default", ["linux/amd64"], ImageBuildOutputType.OciArchive),
+                [docker]);
+            BuildxBuildPreflightResult registry = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("default", ["linux/amd64", "linux/arm64"], ImageBuildOutputType.Registry),
+                [docker]);
+            BuildxBuildPreflightResult load = BuildxBuildPreflightAnalyzer.Analyze(
+                CreateRequest("cluster", ["linux/amd64", "linux/arm64"], ImageBuildOutputType.DockerImageStore),
+                [docker, container]);
 
-    [Fact]
-    public void AnalyzeEnforcesDriverAndExporterCompatibility()
-    {
-        BuildxBuilderInfo docker = CreateBuilder(
-            "default",
-            "docker",
-            ["linux/amd64", "linux/arm64"],
-            isCurrent: true);
-        BuildxBuilderInfo container = CreateBuilder(
-            "cluster",
-            "docker-container",
-            ["linux/amd64", "linux/arm64"]);
+            Assert.False(archive.CanBuild);
+            Assert.Contains("docker driver", archive.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.True(registry.CanBuild, registry.ErrorMessage);
+            Assert.DoesNotContain(registry.Warnings, warning => warning.Contains("이미지 저장소", StringComparison.Ordinal));
+            Assert.False(load.CanBuild);
+            Assert.Contains("--load", load.ErrorMessage, StringComparison.Ordinal);
+        }
 
-        BuildxBuildPreflightResult archive = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("default", ["linux/amd64"], ImageBuildOutputType.OciArchive),
-            [docker]);
-        BuildxBuildPreflightResult registry = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("default", ["linux/amd64", "linux/arm64"], ImageBuildOutputType.Registry),
-            [docker]);
-        BuildxBuildPreflightResult load = BuildxBuildPreflightAnalyzer.Analyze(
-            CreateRequest("cluster", ["linux/amd64", "linux/arm64"], ImageBuildOutputType.DockerImageStore),
-            [docker, container]);
+        {
+            ImageBuildRequest request = CreateRequest(
+                "default",
+                ["linux/amd64", "linux/arm64"],
+                ImageBuildOutputType.DockerImageStore);
+            BuildxBuilderInfo builder = CreateBuilder(
+                "default",
+                "docker",
+                ["linux/amd64", "linux/arm64"],
+                isCurrent: true);
 
-        Assert.False(archive.CanBuild);
-        Assert.Contains("docker driver", archive.ErrorMessage, StringComparison.OrdinalIgnoreCase);
-        Assert.True(registry.CanBuild, registry.ErrorMessage);
-        Assert.DoesNotContain(registry.Warnings, warning => warning.Contains("이미지 저장소", StringComparison.Ordinal));
-        Assert.False(load.CanBuild);
-        Assert.Contains("--load", load.ErrorMessage, StringComparison.Ordinal);
-    }
+            BuildxBuildPreflightResult unknown = BuildxBuildPreflightAnalyzer.Analyze(request, [builder]);
+            BuildxBuildPreflightResult supported = BuildxBuildPreflightAnalyzer.Analyze(
+                request,
+                [builder],
+                new BuildxHostCapabilities(true, "io.containerd.snapshotter.v1"));
+            BuildxBuildPreflightResult unsupported = BuildxBuildPreflightAnalyzer.Analyze(
+                request,
+                [builder],
+                new BuildxHostCapabilities(false, "overlay2"));
 
-    [Fact]
-    public void AnalyzeUsesHostCapabilitiesForDockerDriverMultiPlatformLocalOutput()
-    {
-        ImageBuildRequest request = CreateRequest(
-            "default",
-            ["linux/amd64", "linux/arm64"],
-            ImageBuildOutputType.DockerImageStore);
-        BuildxBuilderInfo builder = CreateBuilder(
-            "default",
-            "docker",
-            ["linux/amd64", "linux/arm64"],
-            isCurrent: true);
-
-        BuildxBuildPreflightResult unknown = BuildxBuildPreflightAnalyzer.Analyze(request, [builder]);
-        BuildxBuildPreflightResult supported = BuildxBuildPreflightAnalyzer.Analyze(
-            request,
-            [builder],
-            new BuildxHostCapabilities(true, "io.containerd.snapshotter.v1"));
-        BuildxBuildPreflightResult unsupported = BuildxBuildPreflightAnalyzer.Analyze(
-            request,
-            [builder],
-            new BuildxHostCapabilities(false, "overlay2"));
-
-        Assert.True(unknown.CanBuild, unknown.ErrorMessage);
-        Assert.Contains(unknown.Warnings, warning => warning.Contains("다중 플랫폼", StringComparison.Ordinal));
-        Assert.True(supported.CanBuild, supported.ErrorMessage);
-        Assert.False(unsupported.CanBuild);
-        Assert.Contains("containerd", unsupported.ErrorMessage, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("overlay2", unsupported.ErrorMessage, StringComparison.Ordinal);
+            Assert.True(unknown.CanBuild, unknown.ErrorMessage);
+            Assert.Contains(unknown.Warnings, warning => warning.Contains("다중 플랫폼", StringComparison.Ordinal));
+            Assert.True(supported.CanBuild, supported.ErrorMessage);
+            Assert.False(unsupported.CanBuild);
+            Assert.Contains("containerd", unsupported.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("overlay2", unsupported.ErrorMessage, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

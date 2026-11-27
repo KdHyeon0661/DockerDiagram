@@ -1,271 +1,358 @@
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
-using System.Threading;
 using System.Windows.Threading;
 using Docker.DotNet.Models;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
+using DockerDiagram.Infrastructure;
+using DockerDiagram.Models;
 using DockerDiagram.ViewModels;
 
 namespace DockerDiagram.ApplicationServices
 {
     /// <summary>
-    /// Docker 리소스 목록의 읽기 전용 갱신을 직렬화합니다.
-    /// 시트 동기화 참여 여부는 Docker 변경 계획에만 적용하며,
-    /// 연결된 Docker의 런타임 인벤토리는 이벤트와 보조 주기로 계속 갱신합니다.
+    /// 동기화 시트가 있는 Docker 연결의 읽기 전용 리소스 갱신을 관리합니다.
     /// </summary>
     public sealed class DockerSyncCoordinator : IDisposable
     {
-        private readonly Func<IDockerService> _getActiveService;
         private readonly ResourceExplorerViewModel _explorer;
         private readonly SheetManagerViewModel _sheetManager;
         private readonly IDialogService _dialogService;
         private readonly DispatcherTimer _autoSyncTimer;
-        private readonly DispatcherTimer _eventSyncTimer;
-        private readonly CoalescingAsyncRequestPump _syncPump;
-        private readonly SwarmRuntimeRecoveryService _swarmRecovery;
-        private CancellationTokenSource? _eventsCts;
-        private IDockerService? _eventsService;
-        private Task? _eventsTask;
-        private bool _runtimeSyncEnabled;
+        private readonly Dictionary<ConnectionWorkspaceViewModel, WorkspaceSync> _connections = new();
+        private bool _started;
         private bool _disposed;
 
         public DockerSyncCoordinator(
-            Func<IDockerService> getActiveService,
             ResourceExplorerViewModel explorer,
             SheetManagerViewModel sheetManager,
             IDialogService dialogService,
             bool startImmediately = true)
         {
-            _getActiveService = getActiveService ?? throw new ArgumentNullException(nameof(getActiveService));
             _explorer = explorer ?? throw new ArgumentNullException(nameof(explorer));
             _sheetManager = sheetManager ?? throw new ArgumentNullException(nameof(sheetManager));
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
-            _swarmRecovery = new SwarmRuntimeRecoveryService(explorer);
-            _syncPump = new CoalescingAsyncRequestPump(SyncOnceAsync);
-
-            _autoSyncTimer = new DispatcherTimer
-            {
-                Interval = RuntimeSyncTiming.FullSyncInterval
-            };
+            _autoSyncTimer = new DispatcherTimer { Interval = RuntimeSyncTiming.FullSyncInterval };
             _autoSyncTimer.Tick += AutoSyncTimer_Tick;
-
-            _eventSyncTimer = new DispatcherTimer
-            {
-                Interval = RuntimeSyncTiming.EventDebounceInterval
-            };
-            _eventSyncTimer.Tick += EventSyncTimer_Tick;
-
             _sheetManager.PropertyChanged += SheetManager_PropertyChanged;
-            _runtimeSyncEnabled = startImmediately;
+            _sheetManager.Workspaces.CollectionChanged += Workspaces_CollectionChanged;
+
             if (startImmediately)
-            {
-                _autoSyncTimer.Start();
-                _ = _syncPump.RequestAsync();
-                RestartEventMonitor();
-            }
+                Start();
+        }
+
+        public void Start()
+        {
+            if (_disposed || _started) return;
+            _started = true;
+            _autoSyncTimer.Start();
+            RefreshForActiveSheet();
         }
 
         public Task OnDockerStartedAsync() =>
-            SetRuntimeAvailabilityAsync(available: true, refreshRuntimeResources: true);
+            SetRuntimeAvailabilityAsync(_sheetManager.ActiveSheet, available: true);
 
-        public async Task SetRuntimeAvailabilityAsync(
-            bool available,
-            bool refreshRuntimeResources = false)
+        public async Task SetRuntimeAvailabilityAsync(SheetViewModel? sheet, bool available)
         {
             if (_disposed) return;
 
-            _runtimeSyncEnabled = available;
-            if (!available)
+            ConnectionWorkspaceViewModel? workspace = _sheetManager.Workspaces.FirstOrDefault(
+                candidate => sheet != null && candidate.Sheets.Contains(sheet));
+            if (workspace == null)
             {
-                _autoSyncTimer.Stop();
-                _eventSyncTimer.Stop();
-                StopEventMonitor();
-                _explorer.LastSyncTime = "Docker 오프라인 · 마지막 화면 유지";
+                Start();
                 return;
             }
 
-            _explorer.LastSyncTime = "Docker 리소스 불러오는 중…";
-            _autoSyncTimer.Start();
+            WorkspaceSync connection = GetOrCreateConnection(workspace);
+            connection.IsPaused = !available;
+            if (!available)
+                MarkUnavailable(connection, "Docker 오프라인 · 마지막 화면 유지");
 
-            // 온라인 전환 시 refreshRuntimeResources 값과 관계없이 최초 인벤토리는 반드시 읽습니다.
-            // 이 작업은 Docker를 변경하지 않는 조회이며 시트의 동기화 참여 여부와도 무관합니다.
-            await _syncPump.RequestAsync();
-            if (_disposed || !_runtimeSyncEnabled) return;
-            RestartEventMonitor();
+            Start();
+            ReconcileWatchers();
+            if (available && CanRefresh(connection))
+                await connection.Pump.RequestAsync();
         }
 
-        /// <summary>
-        /// 메뉴, 런타임 작업 완료 등 사용자가 촉발한 명시적 목록 갱신입니다.
-        /// 목록 조회는 읽기 전용이므로 시트 동기화 참여 여부와 무관합니다.
-        /// </summary>
-        public Task RequestSyncAsync() =>
-            _runtimeSyncEnabled && _sheetManager.ActiveSheet?.IsSyncEnabled == true
-                ? _syncPump.RequestAsync()
+        public Task RequestSyncAsync()
+        {
+            ReconcileWatchers();
+            ConnectionWorkspaceViewModel? workspace = _sheetManager.ActiveWorkspace;
+            return workspace != null &&
+                   _sheetManager.ActiveSheet?.IsSyncEnabled == true &&
+                   _connections.TryGetValue(workspace, out WorkspaceSync? connection) &&
+                   CanRefresh(connection)
+                ? connection.Pump.RequestAsync()
                 : Task.CompletedTask;
+        }
 
-        /// <summary>
-        /// 시트 전환 시 이전 연결의 목록을 지우고 현재 연결의 목록을 한 번 조회합니다.
-        /// </summary>
         public void RefreshForActiveSheet()
         {
             if (_disposed) return;
             _explorer.ResetRuntimeViewWithoutQuery();
-            if (!_runtimeSyncEnabled || _sheetManager.ActiveSheet?.IsSyncEnabled != true)
+            if (_sheetManager.ActiveSheet?.IsSyncEnabled != true)
             {
-                StopEventMonitor();
+                _explorer.LastSyncTime = "비동기화";
+                ReconcileWatchers();
                 return;
             }
 
-            RestartEventMonitor();
-            _ = _syncPump.RequestAsync();
+            if (_sheetManager.ActiveWorkspace is { } workspace &&
+                _connections.TryGetValue(workspace, out WorkspaceSync? connection) &&
+                workspace.RuntimeKind != RuntimeKind.Kubernetes)
+            {
+                ShowInventoryIfActive(connection);
+            }
+
+            _ = RequestSyncAsync();
         }
 
-        private async Task SyncOnceAsync()
+        private WorkspaceSync GetOrCreateConnection(ConnectionWorkspaceViewModel workspace)
         {
-            if (_disposed || !_runtimeSyncEnabled) return;
+            if (!_connections.TryGetValue(workspace, out WorkspaceSync? connection))
+            {
+                connection = new WorkspaceSync(this, workspace);
+                _connections.Add(workspace, connection);
+            }
+            return connection;
+        }
 
-            SheetViewModel? sheet = _sheetManager.ActiveSheet;
-            if (sheet?.IsSyncEnabled != true)
-                return;
+        private void ReconcileWatchers()
+        {
+            if (!_started || _disposed) return;
 
-            IDockerService service = _getActiveService();
-            SwarmRuntimeRecoveryService.SwarmSyncCheckpoint? checkpoint = _swarmRecovery.Capture(sheet);
+            foreach (ConnectionWorkspaceViewModel removed in _connections.Keys
+                         .Where(workspace => !_sheetManager.Workspaces.Contains(workspace)).ToArray())
+            {
+                _connections[removed].Dispose();
+                _connections.Remove(removed);
+            }
+
+            foreach (ConnectionWorkspaceViewModel workspace in _sheetManager.Workspaces)
+            {
+                if (!_connections.TryGetValue(workspace, out WorkspaceSync? connection))
+                {
+                    if (!ShouldObserve(workspace)) continue;
+                    connection = GetOrCreateConnection(workspace);
+                }
+
+                bool refresh = CanRefresh(connection);
+                if (refresh && workspace.RuntimeKind != RuntimeKind.Kubernetes &&
+                    workspace.ConnectionState == RuntimeConnectionState.Connected)
+                    connection.StartEventMonitor();
+                else if (!refresh)
+                    connection.StopEventMonitor();
+
+                if (refresh && !connection.IsObserving)
+                    _ = connection.Pump.RequestAsync();
+                connection.IsObserving = refresh;
+            }
+        }
+
+        private bool ShouldObserve(ConnectionWorkspaceViewModel workspace) =>
+            workspace.RuntimeKind == RuntimeKind.Kubernetes
+                ? ReferenceEquals(_sheetManager.ActiveWorkspace, workspace) &&
+                  _sheetManager.ActiveSheet?.IsSyncEnabled == true
+                : workspace.Sheets.Any(sheet => sheet.IsSyncEnabled);
+
+        private bool CanRefresh(WorkspaceSync connection) =>
+            !_disposed && _started && !connection.IsPaused && !connection.Token.IsCancellationRequested &&
+            _sheetManager.Workspaces.Contains(connection.Workspace) &&
+            ShouldObserve(connection.Workspace);
+
+        private bool IsVisible(WorkspaceSync connection) =>
+            ReferenceEquals(_sheetManager.ActiveWorkspace, connection.Workspace) &&
+            _sheetManager.ActiveSheet is { IsSyncEnabled: true } sheet &&
+            connection.Workspace.Sheets.Contains(sheet);
+
+        private async Task RefreshConnectionAsync(WorkspaceSync connection)
+        {
+            if (!CanRefresh(connection)) return;
+
+            ConnectionWorkspaceViewModel workspace = connection.Workspace;
+            CancellationToken cancellationToken = connection.Token;
 
             try
             {
-                await _explorer.SyncCoreWithDockerEngineAsync(sheet, service);
-                if (_disposed || !_runtimeSyncEnabled) return;
-                if (checkpoint != null)
+                if (workspace.RuntimeKind == RuntimeKind.Kubernetes)
                 {
-                    await _swarmRecovery.ReconcileAsync(
-                        checkpoint,
-                        _sheetManager.ActiveSheet);
+                    if (_sheetManager.ActiveSheet is { } activeSheet)
+                        await _explorer.RefreshActiveKubernetesAsync(activeSheet);
+                    return;
                 }
+
+                if (workspace.Profile.Type == EndpointType.Local &&
+                    OperatingSystem.IsWindows() && !DockerServiceHelper.IsDockerRunning())
+                {
+                    MarkUnavailable(connection, "Docker stopped");
+                    return;
+                }
+
+                bool available = await workspace.DockerService.PingAsync(cancellationToken);
+                if (!CanRefresh(connection)) return;
+                if (!available)
+                {
+                    MarkUnavailable(connection, "Docker 엔진에 연결할 수 없습니다.");
+                    return;
+                }
+
+                bool isSwarm = workspace.RuntimeKind == RuntimeKind.DockerSwarm;
+                var before = isSwarm ? null : DockerSheetTopologyService.Capture(workspace.Sheets);
+                DockerRuntimeInventory observed = await DockerRuntimeInventory.ReadAsync(
+                    workspace.DockerService, isSwarm, cancellationToken);
+                if (!CanRefresh(connection)) return;
+                if (before?.Values.Any(snapshot => snapshot.Items.Values.Any(key => key.IsValid)) == true)
+                {
+                    await observed.CompleteContainerAttachmentsAsync(workspace.DockerService, cancellationToken);
+                    if (!CanRefresh(connection)) return;
+                }
+
+                connection.Inventory = observed.RetainFailedSections(connection.Inventory);
+                if (isSwarm && observed.Containers == null && observed.SwarmNodes == null)
+                {
+                    MarkUnavailable(connection, "Swarm Manager API에 연결할 수 없습니다.");
+                    return;
+                }
+
+                List<string> failures = observed.GetFailedSections(isSwarm);
+                connection.Status = failures.Count == 0
+                    ? $"Last updated: {DateTime.Now:HH:mm:ss}"
+                    : $"Partial sync: {string.Join(", ", failures)}";
+                workspace.ConnectionState = RuntimeConnectionState.Connected;
+                workspace.StatusText = "온라인";
+                connection.StartEventMonitor();
+
+                foreach (SheetViewModel sheet in workspace.Sheets.Where(sheet => sheet.IsSyncEnabled))
+                {
+                    sheet.IsRuntimeUnavailable = false;
+                    sheet.RuntimeStatusMessage = failures.Count == 0 ? string.Empty : connection.Status;
+                }
+
+                using (_explorer.DeferAvailableItemsUpdates())
+                {
+                    _explorer.UpdateDockerDiagramStates(workspace, observed);
+                    if (isSwarm)
+                    {
+                        foreach (SheetViewModel sheet in workspace.Sheets.Where(sheet => sheet.IsSyncEnabled))
+                            SwarmRuntimeRecoveryService.Reconcile(sheet, observed);
+                    }
+                    else
+                    {
+                        connection.Topology.Reconcile(workspace.Sheets, before!, observed, connection.Inventory);
+                        if (IsVisible(connection) && _sheetManager.ActiveSheet is { } activeSheet)
+                            _explorer.RemoveDetachedInspectorSelection(activeSheet);
+                    }
+                    ShowInventoryIfActive(connection);
+                }
+
+                if (IsVisible(connection))
+                {
+                    try
+                    {
+                        await _explorer.RefreshSelectedInspectorDetailsAsync(_sheetManager.ActiveSheet, observed);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.WarningThrottled("docker-sync-details", "선택한 Docker 리소스 상세 갱신 실패", ex);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // 워크스페이스 제거 또는 애플리케이션 종료
             }
             catch (Exception ex)
             {
-                AppLog.WarningThrottled(
-                    "docker-sync-refresh",
-                    "Docker 리소스 목록 갱신 실패",
-                    ex.GetBaseException());
-                if (ReferenceEquals(sheet, _sheetManager.ActiveSheet))
-                    _explorer.LastSyncTime = "갱신 실패 · 자동 재시도 예정";
+                if (!CanRefresh(connection)) return;
+                MarkUnavailable(connection, "Docker 연결 확인 실패 · 마지막 화면 유지");
+                AppLog.WarningThrottled("docker-sync-refresh", "Docker 리소스 목록 갱신 실패", ex);
             }
+        }
+
+        private void ShowInventoryIfActive(WorkspaceSync connection)
+        {
+            if (IsVisible(connection))
+                _explorer.ShowDockerInventory(
+                    connection.Workspace.RuntimeKind == RuntimeKind.DockerEngine
+                        ? connection.Topology.VisibleInventory(connection.Inventory)
+                        : connection.Inventory,
+                    connection.Status);
+        }
+
+        private void MarkUnavailable(WorkspaceSync connection, string message)
+        {
+            connection.StopEventMonitor();
+            connection.Workspace.ConnectionState = RuntimeConnectionState.Disconnected;
+            connection.Workspace.StatusText = "오프라인";
+            connection.Status = message;
+            foreach (SheetViewModel sheet in connection.Workspace.Sheets.Where(sheet => sheet.IsSyncEnabled))
+                SheetManagerViewModel.MarkSheetRuntimeUnavailable(sheet, message);
+            ShowInventoryIfActive(connection);
         }
 
         private async void AutoSyncTimer_Tick(object? sender, EventArgs e)
         {
-            if (_disposed || !_runtimeSyncEnabled) return;
-            await _syncPump.RequestAsync();
-            RestartEventMonitor();
-        }
-
-        private async void EventSyncTimer_Tick(object? sender, EventArgs e)
-        {
-            _eventSyncTimer.Stop();
-            if (_disposed || !_runtimeSyncEnabled) return;
-            await _syncPump.RequestAsync();
+            if (_disposed || !_started) return;
+            ReconcileWatchers();
+            await Task.WhenAll(_connections.Values.Where(CanRefresh)
+                .Select(connection => connection.Pump.RequestAsync()).ToArray());
         }
 
         private void SheetManager_PropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (e.PropertyName != nameof(SheetManagerViewModel.ActiveSheet)) return;
-            RefreshForActiveSheet();
+            if (e.PropertyName == nameof(SheetManagerViewModel.ActiveSheet))
+                RefreshForActiveSheet();
+            else if (e.PropertyName == nameof(SheetManagerViewModel.Sheets))
+                ReconcileWatchers();
         }
 
-        private void RestartEventMonitor()
+        private void Workspaces_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) =>
+            ReconcileWatchers();
+
+        private async Task MonitorEventsLoopAsync(WorkspaceSync connection, CancellationToken cancellationToken)
         {
-            if (_disposed || !_runtimeSyncEnabled || _sheetManager.ActiveSheet?.IsSyncEnabled != true) return;
-
-            IDockerService service = _getActiveService();
-            if (ReferenceEquals(service, _eventsService) &&
-                _eventsCts is { IsCancellationRequested: false } &&
-                _eventsTask is { IsCompleted: false })
-            {
-                return;
-            }
-
-            StopEventMonitor();
-
-            _eventsService = service;
-            _eventsCts = new CancellationTokenSource();
-            CancellationToken token = _eventsCts.Token;
-            _eventsTask = Task.Run(() => MonitorEventsLoopAsync(service, token), token);
-        }
-
-        private async Task MonitorEventsLoopAsync(IDockerService service, CancellationToken cancellationToken)
-        {
-            var progress = new Progress<Message>(message => OnDockerEventReceived(message, cancellationToken));
-
+            var progress = new Progress<Message>(message => OnDockerEventReceived(connection, message, cancellationToken));
             while (!cancellationToken.IsCancellationRequested)
             {
+                TimeSpan delay = RuntimeSyncTiming.InitialRetryDelay;
                 try
                 {
-                    await service.MonitorDockerEventsAsync(progress, cancellationToken);
-                    if (!cancellationToken.IsCancellationRequested)
-                        await Task.Delay(RuntimeSyncTiming.InitialRetryDelay, cancellationToken);
+                    await connection.Workspace.DockerService.MonitorDockerEventsAsync(progress, cancellationToken);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                catch (Exception ex) when (cancellationToken.IsCancellationRequested &&
+                    ex is OperationCanceledException or IOException or ObjectDisposedException)
                 {
-                    break;
-                }
-                catch (Exception ex) when (
-                    cancellationToken.IsCancellationRequested &&
-                    IsExpectedStreamShutdownException(ex))
-                {
-                    break;
+                    return;
                 }
                 catch (Exception ex)
                 {
-                    AppLog.WarningThrottled(
-                        "docker-event-stream",
-                        "Docker 이벤트 스트림 연결 끊김; 재연결을 시도합니다.",
-                        ex);
-                    try
-                    {
-                        await _dialogService.InvokeOnUiThreadAsync(() =>
-                        {
-                            if (!_disposed && _runtimeSyncEnabled)
-                                _explorer.LastSyncTime = "Docker 이벤트 재연결 중 · 목록 유지";
-                        });
-                    }
-                    catch (Exception) when (cancellationToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
+                    AppLog.WarningThrottled("docker-event-stream", "Docker 이벤트 스트림 연결 끊김; 재연결을 시도합니다.", ex);
+                    delay = RuntimeSyncTiming.FailureRetryDelay;
+                }
 
-                    try
-                    {
-                        await Task.Delay(RuntimeSyncTiming.FailureRetryDelay, cancellationToken);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
+                try
+                {
+                    await Task.Delay(delay, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
                 }
             }
         }
 
-        private static bool IsExpectedStreamShutdownException(Exception exception) =>
-            exception is OperationCanceledException or IOException or ObjectDisposedException;
-
-        private void OnDockerEventReceived(Message message, CancellationToken cancellationToken)
+        private void OnDockerEventReceived(
+            WorkspaceSync connection,
+            Message message,
+            CancellationToken cancellationToken)
         {
-            if (cancellationToken.IsCancellationRequested || _disposed || !_runtimeSyncEnabled) return;
-            if (!IsDiagramRelevantDockerEvent(message)) return;
-
+            if (cancellationToken.IsCancellationRequested || !IsDiagramRelevantDockerEvent(message)) return;
             _dialogService.BeginInvokeOnUiThread(() =>
             {
-                if (_disposed || !_runtimeSyncEnabled || cancellationToken.IsCancellationRequested) return;
-
-                string action = string.IsNullOrWhiteSpace(message.Action) ? "changed" : message.Action;
-                string type = string.IsNullOrWhiteSpace(message.Type) ? "docker" : message.Type;
-                _explorer.LastSyncTime = $"Docker 변경 감지: {type}/{action}";
-
-                // 마지막 관련 이벤트 이후 짧은 지연을 두고 한 번만 목록을 다시 읽습니다.
-                _eventSyncTimer.Stop();
-                _eventSyncTimer.Start();
+                if (cancellationToken.IsCancellationRequested || !CanRefresh(connection)) return;
+                connection.ScheduleEventRefresh();
             });
         }
 
@@ -288,55 +375,106 @@ namespace DockerDiagram.ApplicationServices
                    type.Equals("swarm", StringComparison.OrdinalIgnoreCase);
         }
 
-        private void StopEventMonitor()
-        {
-            _eventSyncTimer.Stop();
-
-            CancellationTokenSource? eventsCts = _eventsCts;
-            Task? eventsTask = _eventsTask;
-            _eventsCts = null;
-            _eventsTask = null;
-            _eventsService = null;
-
-            if (eventsCts == null) return;
-
-            eventsCts.Cancel();
-            if (eventsTask == null)
-            {
-                eventsCts.Dispose();
-                return;
-            }
-
-            _ = eventsTask.ContinueWith(
-                completedTask =>
-                {
-                    if (completedTask.IsFaulted)
-                    {
-                        AppLog.Warning(
-                            "Docker 이벤트 감시 종료 중 오류",
-                            completedTask.Exception?.GetBaseException());
-                    }
-
-                    eventsCts.Dispose();
-                },
-                default,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
-        }
-
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            _runtimeSyncEnabled = false;
-
             _sheetManager.PropertyChanged -= SheetManager_PropertyChanged;
+            _sheetManager.Workspaces.CollectionChanged -= Workspaces_CollectionChanged;
             _autoSyncTimer.Stop();
             _autoSyncTimer.Tick -= AutoSyncTimer_Tick;
-            _eventSyncTimer.Stop();
-            _eventSyncTimer.Tick -= EventSyncTimer_Tick;
-            _syncPump.Dispose();
-            StopEventMonitor();
+            foreach (WorkspaceSync connection in _connections.Values)
+                connection.Dispose();
+            _connections.Clear();
+        }
+
+        private sealed class WorkspaceSync : IDisposable
+        {
+            private readonly DockerSyncCoordinator _owner;
+            private readonly CancellationTokenSource _lifetime = new();
+            private readonly DispatcherTimer _eventTimer;
+            private CancellationTokenSource? _events;
+            private Task? _eventTask;
+
+            public WorkspaceSync(DockerSyncCoordinator owner, ConnectionWorkspaceViewModel workspace)
+            {
+                _owner = owner;
+                Workspace = workspace;
+                Token = _lifetime.Token;
+                Pump = new CoalescingAsyncRequestPump(() => owner.RefreshConnectionAsync(this));
+                _eventTimer = new DispatcherTimer { Interval = RuntimeSyncTiming.EventDebounceInterval };
+                _eventTimer.Tick += EventTimer_Tick;
+            }
+
+            public ConnectionWorkspaceViewModel Workspace { get; }
+            public CancellationToken Token { get; }
+            public CoalescingAsyncRequestPump Pump { get; }
+            public DockerRuntimeInventory Inventory { get; set; } = new();
+            public DockerSheetTopologyService Topology { get; } = new();
+            public string Status { get; set; } = "Docker 리소스 불러오는 중…";
+            public bool IsPaused { get; set; }
+            public bool IsObserving { get; set; }
+
+            public void StartEventMonitor()
+            {
+                if (_eventTask is { IsCompleted: false }) return;
+                StopEventMonitor();
+                _events = new CancellationTokenSource();
+                CancellationToken token = _events.Token;
+                _eventTask = Task.Run(() => _owner.MonitorEventsLoopAsync(this, token), token);
+            }
+
+            public void ScheduleEventRefresh()
+            {
+                _eventTimer.Stop();
+                _eventTimer.Start();
+            }
+
+            private async void EventTimer_Tick(object? sender, EventArgs e)
+            {
+                _eventTimer.Stop();
+                await Pump.RequestAsync();
+            }
+
+            public void StopEventMonitor()
+            {
+                _eventTimer.Stop();
+                if (_events is not { } events) return;
+
+                Task? task = _eventTask;
+                _events = null;
+                _eventTask = null;
+                events.Cancel();
+                _ = ReleaseEventMonitorAsync(task, events);
+            }
+
+            private static async Task ReleaseEventMonitorAsync(Task? task, CancellationTokenSource events)
+            {
+                using (events)
+                {
+                    try
+                    {
+                        if (task != null)
+                            await task.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (events.IsCancellationRequested)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warning("Docker 이벤트 감시 종료 중 오류", ex);
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                _eventTimer.Tick -= EventTimer_Tick;
+                StopEventMonitor();
+                _lifetime.Cancel();
+                _lifetime.Dispose();
+                Pump.Dispose();
+            }
         }
     }
 }

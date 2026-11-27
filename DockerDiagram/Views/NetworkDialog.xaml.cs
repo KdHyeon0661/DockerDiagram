@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -65,9 +64,9 @@ namespace DockerDiagram.Views
                 chkEnableIPv6.IsChecked = initialOptions.EnableIPv6;
                 chkExternal.IsChecked = initialOptions.External;
                 txtComposeName.Text = initialOptions.ComposeNetworkName;
-                txtLabels.Text = FormatKeyValueLines(initialOptions.Labels);
-                txtDriverOptions.Text = FormatKeyValueLines(initialOptions.DriverOptions);
-                txtAuxAddresses.Text = FormatKeyValueLines(initialOptions.AuxAddresses);
+                txtLabels.Text = KeyValueTextParser.Format(initialOptions.Labels);
+                txtDriverOptions.Text = KeyValueTextParser.Format(initialOptions.DriverOptions);
+                txtAuxAddresses.Text = KeyValueTextParser.Format(initialOptions.AuxAddresses);
                 if (initialOptions.DriverOptions.TryGetValue("parent", out string? parent))
                     txtParentInterface.Text = parent;
                 if (initialOptions.DriverOptions.TryGetValue("macvlan_mode", out string? macvlanMode))
@@ -174,9 +173,6 @@ namespace DockerDiagram.Views
         {
             return (comboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
         }
-
-        private static string FormatKeyValueLines(IReadOnlyDictionary<string, string> values) =>
-            string.Join(Environment.NewLine, values.Select(pair => $"{pair.Key}={pair.Value}"));
 
         private static void SelectComboValue(ComboBox comboBox, string value)
         {

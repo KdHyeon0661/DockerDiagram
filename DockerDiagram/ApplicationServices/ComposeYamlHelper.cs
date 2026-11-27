@@ -191,17 +191,7 @@ namespace DockerDiagram.ApplicationServices
             return result;
         }
 
-        public static List<string> ToDependsOnServiceNames(object? value)
-        {
-            Dictionary<object, object>? map = GetMapping(value);
-            return map == null
-                ? ToStringList(value)
-                : map.Keys.Select(key => key.ToString() ?? string.Empty)
-                    .Where(item => !string.IsNullOrWhiteSpace(item))
-                    .ToList();
-        }
-
-        public static List<string> ToNetworkNames(object? value)
+        public static List<string> ToListOrMappingKeys(object? value)
         {
             Dictionary<object, object>? map = GetMapping(value);
             return map == null

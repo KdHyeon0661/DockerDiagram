@@ -142,10 +142,27 @@ public sealed class SwarmStackDeploymentTests
     }
 
     [Fact]
-    public async Task DeploymentServicePreservesSourcePathBaseForUnchangedAndEditedYaml()
+    public async Task DeploymentPreservesRememberedSourceBaseAndRejectsMissingSource()
     {
-        await DeploymentServiceUsesOriginalSourceAndRelativePathBaseWhenUnchanged();
-        await DeploymentServiceKeepsEditedYamlBesideSourceAndCleansTemporaryFile();
+        {
+            await DeploymentServiceUsesOriginalSourceAndRelativePathBaseWhenUnchanged();
+            await DeploymentServiceKeepsEditedYamlBesideSourceAndCleansTemporaryFile();
+        }
+
+        {
+            var runner = new RecordingRunner();
+            var service = new DockerCliSwarmStackService(runner);
+            var options = new SwarmStackDeploymentOptions
+            {
+                StackName = "prod",
+                SourcePath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "missing.yml"),
+                Yaml = "services:\n  web:\n    image: nginx\n"
+            };
+
+            await Assert.ThrowsAsync<FileNotFoundException>(() =>
+                service.DeployAsync(options, new ConnectionProfile()));
+            Assert.Empty(runner.Arguments);
+        }
     }
 
     private static async Task DeploymentServiceUsesOriginalSourceAndRelativePathBaseWhenUnchanged()
@@ -253,23 +270,6 @@ public sealed class SwarmStackDeploymentTests
         {
             Directory.Delete(directory, recursive: true);
         }
-    }
-
-    [Fact]
-    public async Task DeploymentServiceRejectsMissingRememberedSourceInsteadOfChangingPathBase()
-    {
-        var runner = new RecordingRunner();
-        var service = new DockerCliSwarmStackService(runner);
-        var options = new SwarmStackDeploymentOptions
-        {
-            StackName = "prod",
-            SourcePath = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "missing.yml"),
-            Yaml = "services:\n  web:\n    image: nginx\n"
-        };
-
-        await Assert.ThrowsAsync<FileNotFoundException>(() =>
-            service.DeployAsync(options, new ConnectionProfile()));
-        Assert.Empty(runner.Arguments);
     }
 
     private static DockerContainer Service(string id, string name, string stack) => new()

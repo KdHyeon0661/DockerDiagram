@@ -31,7 +31,7 @@ public sealed class DockerApiSwarmDataMutationTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Json("""{"ID":"resource-1"}""", 201));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmDataResourceMutationResult result = await service.CreateSwarmDataResourceAsync(
             new SwarmDataResourceCreateOptions
@@ -45,7 +45,7 @@ public sealed class DockerApiSwarmDataMutationTests
         Assert.Equal("resource-1", result.ResourceId);
         Assert.Equal(kind, result.Kind);
         Assert.Equal("app-settings", result.Name);
-        Assert.Equal(("POST", expectedTarget), RequestIdentity(server.Requests[1]));
+        Assert.Equal(("POST", expectedTarget), server.Requests[1].MethodAndTarget);
         JObject body = JObject.Parse(server.Requests[1].Body);
         Assert.Equal("app-settings", body.Value<string>("Name"));
         Assert.Equal("diagram", body["Labels"]!.Value<string>("owner"));
@@ -65,11 +65,11 @@ public sealed class DockerApiSwarmDataMutationTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Empty(204));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         await service.RemoveSwarmDataResourceAsync(kind, "secret/one");
 
-        Assert.Equal(("DELETE", expectedTarget), RequestIdentity(server.Requests[1]));
+        Assert.Equal(("DELETE", expectedTarget), server.Requests[1].MethodAndTarget);
         }
     }
 
@@ -83,9 +83,9 @@ public sealed class DockerApiSwarmDataMutationTests
         await using var server = new ScriptedDockerApiServer(
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Json(current),
-            ScriptedDockerApiServer.Json("""{"Warnings":[]}"""),
+            ScriptedDockerApiServer.Json("""{"Warnings":["topology warning"]}"""),
             ScriptedDockerApiServer.Json(Service(7, string.Empty)));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmServiceMutationResult result = await service.UpdateSwarmServiceTopologyAsync(
             new SwarmServiceTopologyUpdateOptions
@@ -111,6 +111,7 @@ public sealed class DockerApiSwarmDataMutationTests
             });
 
         Assert.Equal(7ul, result.Version);
+        Assert.Equal("topology warning", Assert.Single(result.Warnings));
         Assert.Equal("/services/service-1/update?version=6", server.Requests[2].Target);
         JObject body = JObject.Parse(server.Requests[2].Body);
         JObject secret = Assert.IsType<JObject>(body["TaskTemplate"]!["ContainerSpec"]!["Secrets"]!.Single());
@@ -130,9 +131,9 @@ public sealed class DockerApiSwarmDataMutationTests
             ScriptedDockerApiServer.Json(current),
             ScriptedDockerApiServer.Json(ManagerInfo()),
             ScriptedDockerApiServer.Json(current),
-            ScriptedDockerApiServer.Json("{}"),
+            ScriptedDockerApiServer.Json("""{"Warnings":["placement response warning"]}"""),
             ScriptedDockerApiServer.Json(Service(12, string.Empty, "node.labels.storage==ssd")));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmServicePlacementSnapshot loaded = await service.LoadSwarmServicePlacementAsync("service-1");
         SwarmServiceMutationResult updated = await service.UpdateSwarmServicePlacementAsync(
@@ -145,6 +146,7 @@ public sealed class DockerApiSwarmDataMutationTests
 
         Assert.Equal(ExpectedLoadedConstraints, loaded.Constraints);
         Assert.Equal(12ul, updated.Version);
+        Assert.Empty(updated.Warnings);
         Assert.Equal("/services/service-1/update?version=11", server.Requests[4].Target);
         JObject body = JObject.Parse(server.Requests[4].Body);
         Assert.Equal(
@@ -199,15 +201,4 @@ public sealed class DockerApiSwarmDataMutationTests
     private static string ManagerInfo() => """
         {"Swarm":{"LocalNodeState":"active","ControlAvailable":true,"NodeID":"manager-1","NodeAddr":"10.0.0.1","Error":""}}
         """;
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

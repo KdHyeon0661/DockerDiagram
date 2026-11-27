@@ -143,6 +143,60 @@ namespace DockerDiagram.ApplicationServices
                 DiagramResourceSyncState.Synchronized);
         }
 
+        internal bool AcceptObservedTopology()
+        {
+            bool changed = false;
+            var items = CurrentItems().ToHashSet<ConnectableItemViewModel>(ReferenceEqualityComparer.Instance);
+            foreach (ConnectableItemViewModel removed in _itemSignatures.Keys
+                         .Where(item => !items.Contains(item)).ToArray())
+            {
+                DetachItem(removed);
+                changed = true;
+            }
+
+            foreach (ConnectableItemViewModel item in items)
+            {
+                bool attached = _itemSignatures.TryGetValue(item, out string? previous);
+                if (!attached)
+                {
+                    AttachItem(item);
+                    if (IsRuntimeResource(item) && item.ResourceOwnership == DiagramResourceOwnership.ExternalReference)
+                    {
+                        UpdateItemAndBinding(item, EnsureBinding(item),
+                            DiagramResourceOwnership.ExternalReference, DiagramResourceSyncState.Synchronized);
+                    }
+                }
+                string signature = BuildItemSignature(item);
+                changed |= !attached || previous != signature;
+                _itemSignatures[item] = signature;
+                if (item is GroupViewModel group)
+                {
+                    var membership = group.ContainedNodes.ToHashSet<NodeViewModel>(ReferenceEqualityComparer.Instance);
+                    changed |= !_groupMembership.TryGetValue(group, out var oldMembership) || !oldMembership.SetEquals(membership);
+                    _groupMembership[group] = membership;
+                }
+            }
+
+            var connectors = _sheet.Connectors.ToHashSet<ConnectorViewModel>(ReferenceEqualityComparer.Instance);
+            foreach (ConnectorViewModel removed in _connectorSignatures.Keys
+                         .Where(connector => !connectors.Contains(connector)).ToArray())
+            {
+                DetachConnector(removed);
+                changed = true;
+            }
+
+            foreach (ConnectorViewModel connector in connectors)
+            {
+                bool attached = _connectorSignatures.TryGetValue(connector, out var previous);
+                if (!attached)
+                    AttachConnector(connector);
+                var signature = BuildConnectorSignature(connector);
+                changed |= !attached || previous != signature;
+                _connectorSignatures[connector] = signature;
+            }
+            return changed;
+        }
+
         public void Dispose()
         {
             if (!_started)
@@ -619,10 +673,10 @@ namespace DockerDiagram.ApplicationServices
 
         private static string GetRuntimeResourceId(ConnectableItemViewModel item) => item switch
         {
+            NodeViewModel { Type: NodeType.Volume } volume => volume.DockerVolumeIdentity,
             NodeViewModel node when !string.IsNullOrWhiteSpace(node.RuntimeResourceId) => node.RuntimeResourceId,
             NodeViewModel node => node.ContainerId,
-            GroupViewModel group when !string.IsNullOrWhiteSpace(group.RuntimeResourceId) => group.RuntimeResourceId,
-            GroupViewModel group when group.IsDockerConnected => group.Id,
+            GroupViewModel group => group.DockerNetworkId,
             _ => item.RuntimeResourceId
         };
 

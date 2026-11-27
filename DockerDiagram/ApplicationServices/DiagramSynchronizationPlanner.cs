@@ -1119,13 +1119,13 @@ namespace DockerDiagram.ApplicationServices
                 if (!string.IsNullOrWhiteSpace(id))
                 {
                     RuntimeSnapshot? idMatch = resources.FirstOrDefault(resource =>
-                        string.Equals(resource.Id, id, StringComparison.OrdinalIgnoreCase));
+                        string.Equals(resource.Id, id, IdentityComparison(kind)));
                     if (idMatch != null)
                         return new RuntimeMatch(idMatch, false, false);
                 }
 
                 List<RuntimeSnapshot> nameMatches = resources.Where(resource =>
-                        string.Equals(resource.Name, name, StringComparison.OrdinalIgnoreCase))
+                        string.Equals(resource.Name, name, IdentityComparison(kind)))
                     .Take(2)
                     .ToList();
                 return nameMatches.Count switch
@@ -1145,8 +1145,11 @@ namespace DockerDiagram.ApplicationServices
                     !string.Equals(
                         resource.Id,
                         currentResourceId,
-                        StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(resource.Name, name, StringComparison.OrdinalIgnoreCase));
+                        IdentityComparison(kind)) &&
+                    string.Equals(resource.Name, name, IdentityComparison(kind)));
+
+            private static StringComparison IdentityComparison(RuntimeResourceKind kind) =>
+                kind == RuntimeResourceKind.DockerVolume ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         }
 
         private sealed class CatalogSegment

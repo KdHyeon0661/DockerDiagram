@@ -382,7 +382,6 @@ namespace DockerDiagram.ViewModels
         {
             _cachedMounts = mounts?.ToList() ?? [];
             List<ContainerMountSpec> specifications = ContainerMountMapper.FromInspect(_cachedMounts, configuredMounts);
-            _node.SetMountSpecifications(specifications);
             var namedItems = new List<MountDisplayItem>();
             var bindItems = new List<MountDisplayItem>();
             var tmpfsItems = new List<MountDisplayItem>();
@@ -431,7 +430,34 @@ namespace DockerDiagram.ViewModels
                 }
             }
 
-            _node.ParentSheet?.SynchronizeContainerMounts(_node, specifications);
+            if (_node.ParentSheet is { } sheet)
+            {
+                if (sheet is { RuntimeKind: RuntimeKind.DockerEngine, IsSyncEnabled: true })
+                {
+                    if (!sheet.IsRuntimeMutationInProgress && !_node.HasPendingSyncChange)
+                    {
+                        using IDisposable tracking = sheet.SuppressSynchronizationTracking();
+                        // Leave Docker volume membership to the workspace inventory. Inspect
+                        // has richer mount options and still owns host path details.
+                        var knownVolumes = _node.MountSpecifications.Where(mount => mount.Kind == MountKind.Volume)
+                            .Select(mount => specifications.FirstOrDefault(inspected =>
+                                inspected.Kind == MountKind.Volume && inspected.Target == mount.Target &&
+                                string.Equals(inspected.Source, mount.Source, StringComparison.OrdinalIgnoreCase)) ?? mount);
+                        sheet.SynchronizeContainerMounts(_node,
+                            knownVolumes.Concat(specifications.Where(mount => mount.Kind != MountKind.Volume)),
+                            existingStorageOnly: true, allowHostPathCreation: true);
+                        sheet.AcceptObservedTopology(forceModified: false);
+                    }
+                }
+                else
+                {
+                    sheet.SynchronizeContainerMounts(_node, specifications);
+                }
+            }
+            else
+            {
+                _node.SetMountSpecifications(specifications);
+            }
         }
 
         private async Task OpenDetailWindowAsync()

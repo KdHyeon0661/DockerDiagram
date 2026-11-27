@@ -1,5 +1,3 @@
-using System.Collections.Generic;
-using System.Linq;
 using System.Windows;
 using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
@@ -63,8 +61,8 @@ namespace DockerDiagram.Views
                 txtDockerVolumeName.Text = initialOptions.DockerVolumeName;
                 txtDriver.Text = initialOptions.Driver;
                 chkExternal.IsChecked = initialOptions.External;
-                txtLabels.Text = FormatKeyValueLines(initialOptions.Labels);
-                txtDriverOptions.Text = FormatKeyValueLines(initialOptions.DriverOptions);
+                txtLabels.Text = KeyValueTextParser.Format(initialOptions.Labels);
+                txtDriverOptions.Text = KeyValueTextParser.Format(initialOptions.DriverOptions);
             }
 
             txtName.Focus();
@@ -88,8 +86,5 @@ namespace DockerDiagram.Views
             _createOptions = result.Value!;
             DialogResult = true;
         }
-
-        private static string FormatKeyValueLines(Dictionary<string, string> values)
-            => KeyValueTextParser.Format(values);
     }
 }

@@ -7,75 +7,75 @@ namespace DockerDiagram.Tests;
 public sealed class DockerBuildxBuilderProviderTests
 {
     [Fact]
-    public async Task GetBuildersAsyncParsesCurrentMultiNodeCapabilitiesAndConnectionIdentity()
+    public async Task GetBuildersAsyncMapsValidRowsAndReportsDiscoveryFailures()
     {
-        var runner = new StubBuildxCommandRunner
         {
-            Result = new BuildxCommandResult(
-                0,
-                """
-                {"Current":false,"Driver":"docker","Name":"default","Nodes":[{"Name":"default","Endpoint":"default","Status":"running","Buildkit":"v0.13.2","Platforms":"linux/amd64, linux/386"}]}
-                {"Current":true,"Driver":"docker-container","Name":"remote","Nodes":[{"Name":"healthy","Endpoint":"production","Status":"running","BuildKit":"v0.13.2","Platforms":["linux/amd64","linux/arm64*"]},{"Name":"offline","Endpoint":"ssh://arm.example","Status":"stopped","Buildkit":"v0.13.3","Platforms":["linux/arm/v7"],"Error":"node unavailable"}]}
-                """,
-                string.Empty)
-        };
-        var profile = new ConnectionProfile
+            var runner = new StubBuildxCommandRunner
+            {
+                Result = new BuildxCommandResult(
+                    0,
+                    """
+                    {"Current":false,"Driver":"docker","Name":"default","Nodes":[{"Name":"default","Endpoint":"default","Status":"running","Buildkit":"v0.13.2","Platforms":"linux/amd64, linux/386"}]}
+                    {"Current":true,"Driver":"docker-container","Name":"remote","Nodes":[{"Name":"healthy","Endpoint":"production","Status":"running","BuildKit":"v0.13.2","Platforms":["linux/amd64","linux/arm64*"]},{"Name":"offline","Endpoint":"ssh://arm.example","Status":"stopped","Buildkit":"v0.13.3","Platforms":["linux/arm/v7"],"Error":"node unavailable"}]}
+                    """,
+                    string.Empty)
+            };
+            var profile = new ConnectionProfile
+            {
+                Type = EndpointType.DockerContext,
+                DockerContextName = "production",
+                DockerEndpoint = "tcp://manager.example:2376"
+            };
+
+            IReadOnlyList<BuildxBuilderInfo> builders =
+                await new DockerBuildxBuilderProvider(runner, profile).GetBuildersAsync();
+
+            Assert.Equal(["remote", "default"], builders.Select(builder => builder.Name));
+            BuildxBuilderInfo current = builders[0];
+            Assert.True(current.IsCurrent);
+            Assert.True(current.IsAvailable);
+            Assert.Equal("running, stopped", current.Status);
+            Assert.Equal("v0.13.2, v0.13.3", current.BuildKitVersion);
+            Assert.Equal(["linux/amd64", "linux/arm/v7", "linux/arm64"], current.Platforms);
+            Assert.Equal("node unavailable", current.AllErrors);
+            Assert.Equal(BuildxEndpointMatch.MatchesActiveConnection, current.NodeDetails[0].EndpointMatch);
+            Assert.Equal(BuildxCommandBuilder.CreateBuilderListArguments(), runner.Arguments);
+        }
+
         {
-            Type = EndpointType.DockerContext,
-            DockerContextName = "production",
-            DockerEndpoint = "tcp://manager.example:2376"
-        };
+            var failedRunner = new StubBuildxCommandRunner
+            {
+                Result = new BuildxCommandResult(1, string.Empty, "buildx plugin is missing")
+            };
+            InvalidOperationException cliError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new DockerBuildxBuilderProvider(failedRunner).GetBuildersAsync());
+            Assert.Contains("buildx plugin is missing", cliError.Message, StringComparison.Ordinal);
 
-        IReadOnlyList<BuildxBuilderInfo> builders =
-            await new DockerBuildxBuilderProvider(runner, profile).GetBuildersAsync();
+            var mixedRunner = new StubBuildxCommandRunner
+            {
+                Result = new BuildxCommandResult(
+                    0,
+                    """
+                    not-json
+                    []
+                    {"Current":true,"Driver":"docker","Name":"default","Nodes":[]}
+                    {"Current":false,"Driver":"docker-container","Name":"DEFAULT","Nodes":[]}
+                    {"Current":false,"Driver":"docker","Name":"","Nodes":[]}
+                    """,
+                    string.Empty)
+            };
+            BuildxBuilderInfo builder = Assert.Single(
+                await new DockerBuildxBuilderProvider(mixedRunner).GetBuildersAsync());
+            Assert.Equal("default", builder.Name);
 
-        Assert.Equal(["remote", "default"], builders.Select(builder => builder.Name));
-        BuildxBuilderInfo current = builders[0];
-        Assert.True(current.IsCurrent);
-        Assert.True(current.IsAvailable);
-        Assert.Equal("running, stopped", current.Status);
-        Assert.Equal("v0.13.2, v0.13.3", current.BuildKitVersion);
-        Assert.Equal(["linux/amd64", "linux/arm/v7", "linux/arm64"], current.Platforms);
-        Assert.Equal("node unavailable", current.AllErrors);
-        Assert.Equal(BuildxEndpointMatch.MatchesActiveConnection, current.NodeDetails[0].EndpointMatch);
-        Assert.Equal(BuildxCommandBuilder.CreateBuilderListArguments(), runner.Arguments);
-    }
-
-    [Fact]
-    public async Task GetBuildersAsyncDistinguishesCliFailureMalformedRowsAndMissingResults()
-    {
-        var failedRunner = new StubBuildxCommandRunner
-        {
-            Result = new BuildxCommandResult(1, string.Empty, "buildx plugin is missing")
-        };
-        InvalidOperationException cliError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new DockerBuildxBuilderProvider(failedRunner).GetBuildersAsync());
-        Assert.Contains("buildx plugin is missing", cliError.Message, StringComparison.Ordinal);
-
-        var mixedRunner = new StubBuildxCommandRunner
-        {
-            Result = new BuildxCommandResult(
-                0,
-                """
-                not-json
-                []
-                {"Current":true,"Driver":"docker","Name":"default","Nodes":[]}
-                {"Current":false,"Driver":"docker-container","Name":"DEFAULT","Nodes":[]}
-                {"Current":false,"Driver":"docker","Name":"","Nodes":[]}
-                """,
-                string.Empty)
-        };
-        BuildxBuilderInfo builder = Assert.Single(
-            await new DockerBuildxBuilderProvider(mixedRunner).GetBuildersAsync());
-        Assert.Equal("default", builder.Name);
-
-        var emptyRunner = new StubBuildxCommandRunner
-        {
-            Result = new BuildxCommandResult(0, "not-json\n{\"Name\":\"\"}", string.Empty)
-        };
-        InvalidOperationException emptyError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new DockerBuildxBuilderProvider(emptyRunner).GetBuildersAsync());
-        Assert.Contains("정보를 반환하지 않았습니다", emptyError.Message, StringComparison.Ordinal);
+            var emptyRunner = new StubBuildxCommandRunner
+            {
+                Result = new BuildxCommandResult(0, "not-json\n{\"Name\":\"\"}", string.Empty)
+            };
+            InvalidOperationException emptyError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                new DockerBuildxBuilderProvider(emptyRunner).GetBuildersAsync());
+            Assert.Contains("정보를 반환하지 않았습니다", emptyError.Message, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

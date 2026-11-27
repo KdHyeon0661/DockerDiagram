@@ -76,6 +76,12 @@ namespace DockerDiagram.ViewModels
         public Dictionary<string, string> DriverOptions { get; set; } = [];
         public Dictionary<string, string> AuxAddresses { get; set; } = [];
         public string DockerNetworkName => string.IsNullOrWhiteSpace(ComposeNetworkName) ? Title : ComposeNetworkName;
+        internal string DockerNetworkId => Type != GroupType.Network || IsDraft
+            ? string.Empty
+            : !string.IsNullOrWhiteSpace(RuntimeResourceId)
+                ? RuntimeResourceId
+                : !string.IsNullOrWhiteSpace(Id) && !Guid.TryParse(Id, out _) ? Id : string.Empty;
+        internal string NetworkOptionsKey => string.IsNullOrWhiteSpace(SyncBindingId) ? Id : SyncBindingId;
         public int ZIndex { get => _zIndex; set => SetProperty(ref _zIndex, value); }
         public bool IsDockerConnected
         {
@@ -212,6 +218,8 @@ namespace DockerDiagram.ViewModels
                 ? "새 그룹"
                 : title;
             Type = type; // 타입 확정!
+            if (type == GroupType.Network)
+                SyncBindingId = Guid.NewGuid().ToString("N");
 
             ArrangeCommand = new RelayCommand(_ => ArrangeNodes());
             StartAllCommand = new AsyncRelayCommand(StartAllContainers);
@@ -257,7 +265,8 @@ namespace DockerDiagram.ViewModels
 
             try
             {
-                if (string.IsNullOrWhiteSpace(Id) || Guid.TryParse(Id, out _))
+                string networkId = DockerNetworkId;
+                if (string.IsNullOrWhiteSpace(networkId))
                 {
                     _dialogService.ShowInfo(
                         "저장된 Docker 네트워크 ID가 없어 자동으로 연결할 수 없습니다. Docker의 네트워크 상태를 확인한 뒤 시트에 다시 추가해 주세요.",
@@ -267,11 +276,8 @@ namespace DockerDiagram.ViewModels
                 }
 
                 var networks = await _networkService.GetNetworksAsync();
-                var match = networks.FirstOrDefault(n =>
-                    !string.IsNullOrWhiteSpace(n.Id) &&
-                    (n.Id.Equals(Id, StringComparison.OrdinalIgnoreCase) ||
-                     n.Id.StartsWith(Id, StringComparison.OrdinalIgnoreCase) ||
-                     Id.StartsWith(n.Id, StringComparison.OrdinalIgnoreCase)));
+                var match = networks.FirstOrDefault(network =>
+                    string.Equals(network.Id, networkId, StringComparison.OrdinalIgnoreCase));
 
                 if (match == null)
                 {
@@ -281,6 +287,7 @@ namespace DockerDiagram.ViewModels
                 }
 
                 Id = match.Id;
+                RuntimeResourceId = match.Id;
                 if (!External && string.IsNullOrWhiteSpace(ComposeNetworkName))
                     Title = match.Name;
                 else
@@ -308,31 +315,27 @@ namespace DockerDiagram.ViewModels
         {
             if (!ContainedNodes.Contains(node))
             {
-                // 관리 중인 설계는 계획 적용까지 기다립니다. 이미 Docker에 있는 외부 참조끼리의
-                // 명시적 연결은 사용자가 누른 동작대로 Docker에 즉시 반영합니다.
-                bool deferRuntimeMutation = ParentSheet != null &&
-                    (ParentSheet.IsRuntimeUnavailable ||
-                     IsDraft ||
-                     node.IsDraft ||
-                     ResourceOwnership == DiagramResourceOwnership.LocalOnly ||
-                     node.ResourceOwnership == DiagramResourceOwnership.LocalOnly);
-                if (!deferRuntimeMutation && !isRestoring && !IsDraft && Type == GroupType.Network &&
-                    ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
-                    !string.IsNullOrEmpty(node.ContainerId))
+                bool applyToRuntime = ShouldApplyNetworkMembershipToRuntime(node, isRestoring);
+                using IDisposable? runtimeMutation = applyToRuntime && Type == GroupType.Network
+                    ? ParentSheet?.BeginRuntimeMutation()
+                    : null;
+                if (CanChangeDockerNetworkMembership(node, applyToRuntime))
                 {
-                    if (!await node.ValidateNetworkOptionsBeforeConnectAsync(_networkService, this.Title, DockerNetworkName))
+                    if (string.IsNullOrWhiteSpace(DockerNetworkId))
+                        throw new InvalidOperationException("Docker 네트워크 ID를 확인할 수 없습니다.");
+                    if (!await node.ValidateNetworkOptionsBeforeConnectAsync(_networkService, NetworkOptionsKey, DockerNetworkId))
                     {
                         return;
                     }
                 }
 
-                if (!deferRuntimeMutation && !isRestoring && !IsDraft && Type == GroupType.Network &&
-                    ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
-                    !string.IsNullOrEmpty(node.ContainerId))
+                // 옵션 검증을 기다리는 동안 리소스 상태가 바뀔 수 있습니다.
+                if (CanChangeDockerNetworkMembership(node, applyToRuntime))
                 {
                     try
                     {
-                        await _networkService.ConnectNetworkAsync(DockerNetworkName, node.ContainerId, node.GetNetworkOptions(this.Title));
+                        await _networkService.ConnectNetworkAsync(DockerNetworkId, node.ContainerId,
+                            node.GetNetworkOptions(this));
                     }
                     catch (Exception ex)
                     {
@@ -365,21 +368,17 @@ namespace DockerDiagram.ViewModels
         {
             if (ContainedNodes.Contains(node))
             {
-                // 관리 중인 설계는 계획 적용까지 기다립니다. 이미 Docker에 있는 외부 참조끼리의
-                // 명시적 해제는 사용자가 누른 동작대로 Docker에 즉시 반영합니다.
-                bool deferRuntimeMutation = ParentSheet != null &&
-                    (ParentSheet.IsRuntimeUnavailable ||
-                     IsDraft ||
-                     node.IsDraft ||
-                     ResourceOwnership == DiagramResourceOwnership.LocalOnly ||
-                     node.ResourceOwnership == DiagramResourceOwnership.LocalOnly);
-                if (!deferRuntimeMutation && !isRestoring && !IsDraft && Type == GroupType.Network &&
-                    ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
-                    !string.IsNullOrEmpty(node.ContainerId))
+                bool applyToRuntime = ShouldApplyNetworkMembershipToRuntime(node, isRestoring);
+                using IDisposable? runtimeMutation = applyToRuntime && Type == GroupType.Network
+                    ? ParentSheet?.BeginRuntimeMutation()
+                    : null;
+                if (CanChangeDockerNetworkMembership(node, applyToRuntime))
                 {
+                    if (string.IsNullOrWhiteSpace(DockerNetworkId))
+                        throw new InvalidOperationException("Docker 네트워크 ID를 확인할 수 없습니다.");
                     try
                     {
-                        await _networkService.DisconnectNetworkAsync(DockerNetworkName, node.ContainerId);
+                        await _networkService.DisconnectNetworkAsync(DockerNetworkId, node.ContainerId);
                     }
                     catch (Exception ex)
                     {
@@ -402,6 +401,20 @@ namespace DockerDiagram.ViewModels
                 RaiseModified();
             }
         }
+
+        private bool ShouldApplyNetworkMembershipToRuntime(NodeViewModel node, bool isRestoring) =>
+            !isRestoring &&
+            (ParentSheet == null ||
+             (!ParentSheet.IsRuntimeUnavailable &&
+              !IsDraft &&
+              !node.IsDraft &&
+              ResourceOwnership != DiagramResourceOwnership.LocalOnly &&
+              node.ResourceOwnership != DiagramResourceOwnership.LocalOnly));
+
+        private bool CanChangeDockerNetworkMembership(NodeViewModel node, bool applyToRuntime) =>
+            applyToRuntime && !IsDraft && Type == GroupType.Network &&
+            ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
+            !string.IsNullOrEmpty(node.ContainerId);
 
         /// <summary>
         /// 사용자가 마우스로 그룹 전체를 드래그할 때, 그룹 자체의 위치뿐만 아니라 내부에 포함된 모든 자식 노드들의 위치도 함께 이동시킵니다.

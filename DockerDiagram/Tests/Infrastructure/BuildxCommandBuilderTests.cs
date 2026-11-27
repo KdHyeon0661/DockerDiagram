@@ -6,47 +6,88 @@ namespace DockerDiagram.Tests;
 public sealed class BuildxCommandBuilderTests
 {
     [Fact]
-    public void CreateBuildArgumentsMapsAdvancedOptionsAndSecretSourcesWithoutShellQuoting()
+    public void CommandConstructionPreservesArgumentValuesAndRespectsTheDockerContext()
     {
-        ImageBuildRequest request = CreateRequest(
-            ImageBuildOutputType.OciArchive,
-            "C:\\output folder\\app.oci.tar") with
         {
-            BuildxOptions = CreateRequest(
+            ImageBuildRequest request = CreateRequest(
                 ImageBuildOutputType.OciArchive,
-                "C:\\output folder\\app.oci.tar").BuildxOptions! with
+                "C:\\output folder\\app.oci.tar") with
             {
-                Secrets =
+                BuildxOptions = CreateRequest(
+                    ImageBuildOutputType.OciArchive,
+                    "C:\\output folder\\app.oci.tar").BuildxOptions! with
+                {
+                    Secrets =
+                    [
+                        new BuildxBuildSecret("npm", BuildxSecretSourceType.Environment, "NPM_TOKEN"),
+                        new BuildxBuildSecret("nuget", BuildxSecretSourceType.File, "C:\\secret,files\\nuget.config")
+                    ]
+                }
+            };
+
+            IReadOnlyList<string> arguments = BuildxCommandBuilder.CreateBuildArguments(
+                request,
+                "C:\\temp folder\\metadata.json");
+
+            Assert.Equal("C:\\source folder\\Dockerfile.custom", ValueAfter(arguments, "--file"));
+            Assert.Equal("registry.example.com/team/app:2", ValueAfter(arguments, "--tag"));
+            Assert.Equal("desktop-linux", ValueAfter(arguments, "--builder"));
+            Assert.Equal("linux/amd64,linux/arm64", ValueAfter(arguments, "--platform"));
+            Assert.Equal("runtime", ValueAfter(arguments, "--target"));
+            Assert.Contains("--pull", arguments);
+            Assert.Contains("--no-cache", arguments);
+            Assert.Equal("type=oci,dest=C:\\output folder\\app.oci.tar", ValueAfter(arguments, "--output"));
+            Assert.Equal("C:\\source folder", arguments[^1]);
+            Assert.Equal(
+                ["CONFIGURATION=Release", "TOKEN=value with spaces=and=equals"],
+                ValuesAfter(arguments, "--build-arg").OrderBy(value => value));
+            Assert.Equal(
                 [
-                    new BuildxBuildSecret("npm", BuildxSecretSourceType.Environment, "NPM_TOKEN"),
-                    new BuildxBuildSecret("nuget", BuildxSecretSourceType.File, "C:\\secret,files\\nuget.config")
-                ]
-            }
-        };
+                    "type=env,id=npm,src=NPM_TOKEN",
+                    "type=file,id=nuget,src=\"C:\\secret,files\\nuget.config\""
+                ],
+                ValuesAfter(arguments, "--secret"));
+            Assert.DoesNotContain(arguments, argument => argument.Contains("secret-value", StringComparison.Ordinal));
+        }
 
-        IReadOnlyList<string> arguments = BuildxCommandBuilder.CreateBuildArguments(
-            request,
-            "C:\\temp folder\\metadata.json");
+        {
+            ImageBuildRequest request = CreateRequest(ImageBuildOutputType.Registry, string.Empty);
+            request = request with
+            {
+                BuildxOptions = request.BuildxOptions! with
+                {
+                    BuilderName = "  desktop-linux  ",
+                    Platforms = [" linux/amd64 ", "linux/arm64/v8"],
+                    BuildArguments = new Dictionary<string, string>(),
+                    TargetStage = "  runtime  ",
+                    Pull = false,
+                    NoCache = false
+                }
+            };
 
-        Assert.Equal("C:\\source folder\\Dockerfile.custom", ValueAfter(arguments, "--file"));
-        Assert.Equal("registry.example.com/team/app:2", ValueAfter(arguments, "--tag"));
-        Assert.Equal("desktop-linux", ValueAfter(arguments, "--builder"));
-        Assert.Equal("linux/amd64,linux/arm64", ValueAfter(arguments, "--platform"));
-        Assert.Equal("runtime", ValueAfter(arguments, "--target"));
-        Assert.Contains("--pull", arguments);
-        Assert.Contains("--no-cache", arguments);
-        Assert.Equal("type=oci,dest=C:\\output folder\\app.oci.tar", ValueAfter(arguments, "--output"));
-        Assert.Equal("C:\\source folder", arguments[^1]);
-        Assert.Equal(
-            ["CONFIGURATION=Release", "TOKEN=value with spaces=and=equals"],
-            ValuesAfter(arguments, "--build-arg").OrderBy(value => value));
-        Assert.Equal(
-            [
-                "type=env,id=npm,src=NPM_TOKEN",
-                "type=file,id=nuget,src=\"C:\\secret,files\\nuget.config\""
-            ],
-            ValuesAfter(arguments, "--secret"));
-        Assert.DoesNotContain(arguments, argument => argument.Contains("secret-value", StringComparison.Ordinal));
+            IReadOnlyList<string> arguments = BuildxCommandBuilder.CreateBuildArguments(
+                request,
+                "metadata.json");
+            var profile = new ConnectionProfile
+            {
+                Type = EndpointType.DockerContext,
+                DockerContextName = "production"
+            };
+            System.Diagnostics.ProcessStartInfo startInfo =
+                DockerBuildxCommandRunner.CreateStartInfo(arguments, profile);
+
+            Assert.Equal("desktop-linux", ValueAfter(arguments, "--builder"));
+            Assert.Equal("linux/amd64,linux/arm64/v8", ValueAfter(arguments, "--platform"));
+            Assert.Equal("runtime", ValueAfter(arguments, "--target"));
+            Assert.DoesNotContain("--build-arg", arguments);
+            Assert.DoesNotContain("--pull", arguments);
+            Assert.DoesNotContain("--no-cache", arguments);
+            Assert.Equal("docker", startInfo.FileName);
+            Assert.False(startInfo.UseShellExecute);
+            Assert.Equal(arguments, startInfo.ArgumentList);
+            Assert.Equal("production", startInfo.Environment["DOCKER_CONTEXT"]);
+            Assert.False(startInfo.Environment.ContainsKey("DOCKER_HOST"));
+        }
     }
 
     [Fact]
@@ -72,47 +113,6 @@ public sealed class BuildxCommandBuilderTests
                     CreateRequest(ImageBuildOutputType.LocalDirectory, "C:\\output,\"quoted\""),
                     "metadata.json"),
                 "--output"));
-    }
-
-    [Fact]
-    public void CommandConstructionNormalizesOptionalValuesAndTargetsSelectedDockerContext()
-    {
-        ImageBuildRequest request = CreateRequest(ImageBuildOutputType.Registry, string.Empty);
-        request = request with
-        {
-            BuildxOptions = request.BuildxOptions! with
-            {
-                BuilderName = "  desktop-linux  ",
-                Platforms = [" linux/amd64 ", "linux/arm64/v8"],
-                BuildArguments = new Dictionary<string, string>(),
-                TargetStage = "  runtime  ",
-                Pull = false,
-                NoCache = false
-            }
-        };
-
-        IReadOnlyList<string> arguments = BuildxCommandBuilder.CreateBuildArguments(
-            request,
-            "metadata.json");
-        var profile = new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            DockerContextName = "production"
-        };
-        System.Diagnostics.ProcessStartInfo startInfo =
-            DockerBuildxCommandRunner.CreateStartInfo(arguments, profile);
-
-        Assert.Equal("desktop-linux", ValueAfter(arguments, "--builder"));
-        Assert.Equal("linux/amd64,linux/arm64/v8", ValueAfter(arguments, "--platform"));
-        Assert.Equal("runtime", ValueAfter(arguments, "--target"));
-        Assert.DoesNotContain("--build-arg", arguments);
-        Assert.DoesNotContain("--pull", arguments);
-        Assert.DoesNotContain("--no-cache", arguments);
-        Assert.Equal("docker", startInfo.FileName);
-        Assert.False(startInfo.UseShellExecute);
-        Assert.Equal(arguments, startInfo.ArgumentList);
-        Assert.Equal("production", startInfo.Environment["DOCKER_CONTEXT"]);
-        Assert.False(startInfo.Environment.ContainsKey("DOCKER_HOST"));
     }
 
     private static string[] ValuesAfter(

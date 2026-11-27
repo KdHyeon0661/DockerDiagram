@@ -8,54 +8,92 @@ namespace DockerDiagram.Tests;
 public sealed class ResourceExplorerComposeProjectTests
 {
     [Fact]
-    public void ComposeProjectPaletteHidesPlacedProjectAndRestoresItAfterRemoval()
+    public void ComposePaletteKeepsRowsStableAndShowsOnlyUnplacedResources()
     {
-        using var context = new SynchronizationTestContext();
-        SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
-        var project = new DockerComposeProject
         {
-            Name = "webstack",
-            Source = "Template",
-            Containers =
-            [
-                new DockerContainer
-                {
-                    Id = "frontend-id",
-                    Name = "frontend",
-                    ComposeProjectName = "webstack",
-                    ProjectSource = "Template"
-                }
-            ]
-        };
-        SetRawComposeProjects(context.Main.Explorer, project);
+            using var context = new SynchronizationTestContext();
+            SheetViewModel sheet = Assert.IsType<SheetViewModel>(context.Main.ActiveSheet);
+            var project = new DockerComposeProject
+            {
+                Name = "webstack",
+                Source = "Template",
+                Containers =
+                [
+                    new DockerContainer
+                    {
+                        Id = "frontend-id",
+                        Name = "frontend",
+                        ComposeProjectName = "webstack",
+                        ProjectSource = "Template"
+                    },
+                    new DockerContainer { Id = "backend-id", Name = "backend" }
+                ]
+            };
+            SetRawComposeProjects(context.Main.Explorer, project);
 
-        context.Main.Explorer.UpdateAvailableItems();
-        Assert.Same(project, Assert.Single(context.Main.Explorer.ComposeProjects));
+            context.Main.Explorer.UpdateAvailableItems();
+            Assert.Equal(2, Assert.Single(context.Main.Explorer.ComposeProjects).ResourceCount);
 
-        NodeViewModel placedNode = DiagramNodeFactory.CreateContainer(
-            context.DockerService,
-            context.DockerService,
-            context.DialogService);
-        placedNode.Name = "frontend";
-        placedNode.ComposeProjectIdentity = project.IdentityKey;
-        placedNode.ComposeProjectName = project.Name;
-        sheet.Nodes.Add(placedNode);
+            NodeViewModel placedNode = DiagramNodeFactory.CreateContainer(
+                context.DockerService,
+                context.DockerService,
+                context.DialogService);
+            placedNode.Name = "frontend";
+            placedNode.ContainerId = "frontend-id";
+            placedNode.ComposeProjectIdentity = project.IdentityKey;
+            placedNode.ComposeProjectName = project.Name;
+            sheet.Nodes.Add(placedNode);
 
-        Assert.Empty(context.Main.Explorer.ComposeProjects);
+            context.Main.SheetManager.AddSheet();
+            SetRawComposeProjects(context.Main.Explorer, project);
+            context.Main.Explorer.UpdateAvailableItems();
+            Assert.Equal("backend-id", Assert.Single(Assert.Single(context.Main.Explorer.ComposeProjects).Containers).Id);
+            context.Main.ActiveSheet!.PlaceNodeAt(project.Containers[1], 200, 200);
+            Assert.Empty(context.Main.Explorer.ComposeProjects);
 
-        sheet.Nodes.Remove(placedNode);
+            sheet.Nodes.Remove(placedNode);
+            context.Main.Explorer.UpdateAvailableItems();
+            Assert.Equal("frontend-id", Assert.Single(Assert.Single(context.Main.Explorer.ComposeProjects).Containers).Id);
+        }
 
-        Assert.Same(project, Assert.Single(context.Main.Explorer.ComposeProjects));
+        {
+            using var context = new SynchronizationTestContext();
+            ResourceExplorerViewModel explorer = context.Main.Explorer;
+            DockerContainer Container(string id, string state) => new()
+            {
+                Id = id, Name = id, State = state, ComposeProjectName = "webstack", ProjectSource = "Compose"
+            };
+            var first = new DockerRuntimeInventory
+            {
+                Containers = [Container("frontend", "running"), Container("backend", "running")],
+                Volumes = [new DockerVolume { Id = "data", Name = "data", ComposeProjectName = "webstack", ProjectSource = "Compose" }]
+            };
+            explorer.ShowDockerInventory(first, "first");
+            DockerComposeProject row = Assert.Single(explorer.ComposeProjects);
+            row.IsDetailsExpanded = true;
+            DockerContainer backend = Assert.IsType<DockerContainer>(row.Containers.Single(item => item.Id == "backend"));
+            int collectionChanges = 0;
+            explorer.ComposeProjects.CollectionChanged += (_, _) => collectionChanges++;
+            var propertyChanges = new List<string?>();
+            row.PropertyChanged += (_, args) => propertyChanges.Add(args.PropertyName);
 
-        NodeViewModel legacyTemplateNode = DiagramNodeFactory.CreateContainer(
-            context.DockerService,
-            context.DockerService,
-            context.DialogService);
-        legacyTemplateNode.Name = "legacy-frontend";
-        legacyTemplateNode.ComposeProjectName = project.Name;
-        sheet.Nodes.Add(legacyTemplateNode);
+            var stateChanged = first with { Containers = [Container("frontend", "running"), Container("backend", "exited")] };
+            explorer.ShowDockerInventory(stateChanged, "updated");
+            Assert.Same(row, Assert.Single(explorer.ComposeProjects));
+            Assert.Equal("exited", backend.State);
+            Assert.True(row.IsDetailsExpanded);
+            Assert.Empty(propertyChanges);
 
-        Assert.Empty(context.Main.Explorer.ComposeProjects);
+            row.IsDetailsExpanded = false;
+            explorer.ShowDockerInventory(stateChanged with { Containers = [Container("backend", "exited")] }, "one removed");
+            Assert.Same(row, Assert.Single(explorer.ComposeProjects));
+            Assert.False(row.IsDetailsExpanded);
+            Assert.Equal("backend", Assert.Single(row.Containers).Id);
+            Assert.Equal(2, row.ResourceCount);
+            Assert.Contains(nameof(DockerComposeProject.Containers), propertyChanges);
+            Assert.Contains(nameof(DockerComposeProject.ResourceCount), propertyChanges);
+            Assert.Equal(0, collectionChanges);
+        }
     }
 
     private static void SetRawComposeProjects(

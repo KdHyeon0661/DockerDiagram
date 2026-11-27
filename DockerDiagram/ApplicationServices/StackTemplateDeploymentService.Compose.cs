@@ -182,7 +182,6 @@ namespace DockerDiagram.ApplicationServices
                     };
                     DockerResource? resource = resources.SingleOrDefault(candidate =>
                         !string.IsNullOrWhiteSpace(candidate.Id) &&
-                        string.Equals(candidate.Name.TrimStart('/'), intent.ResourceName, StringComparison.OrdinalIgnoreCase) &&
                         candidate.Labels.TryGetValue("com.docker.compose.project", out string? projectName) &&
                         string.Equals(projectName, application.ProjectName, StringComparison.Ordinal) &&
                         HasCreationOwnership(candidate.Labels, application.OperationId, intent) &&

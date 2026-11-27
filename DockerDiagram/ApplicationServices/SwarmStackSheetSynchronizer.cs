@@ -92,8 +92,7 @@ namespace DockerDiagram.ApplicationServices
                 {
                     double x = 140 + (index % 4) * 210;
                     double y = 120 + (index / 4) * 130;
-                    sheet.CreateNodeAt(service, x, y);
-                    node = sheet.Nodes[^1];
+                    node = sheet.PlaceNodeAt(service, x, y);
                     node.RuntimeKind = RuntimeKind.DockerSwarm;
                     node.ResourceKind = RuntimeResourceKind.SwarmService;
                 }

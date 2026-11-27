@@ -16,13 +16,13 @@ namespace DockerDiagram.ApplicationServices
                 MountKind? kind = ParseKind(actual.Type);
                 if (!kind.HasValue) continue;
 
-                string source = kind == MountKind.Volume && !string.IsNullOrWhiteSpace(actual.Name)
-                    ? actual.Name
-                    : actual.Source ?? string.Empty;
                 string target = actual.Destination ?? string.Empty;
                 Mount? options = configured.FirstOrDefault(candidate =>
                     ParseKind(candidate.Type) == kind &&
                     string.Equals(candidate.Target, target, StringComparison.Ordinal));
+                string source = kind == MountKind.Volume
+                    ? string.IsNullOrWhiteSpace(actual.Name) ? options?.Source ?? string.Empty : actual.Name
+                    : actual.Source ?? string.Empty;
 
                 result.Add(new ContainerMountSpec
                 {

@@ -504,7 +504,7 @@
             <TextBlock x:Name="ModeDescriptionText" VerticalAlignment="Center" Margin="2,0,18,0"
                        Foreground="{StaticResource DialogMutedTextBrush}" FontSize="10.5" TextWrapping="Wrap"/>
             <StackPanel Grid.Column="1" Orientation="Horizontal">
-                <Button x:Name="btnOk" Content="시트에 추가" IsDefault="True" Click="BtnOk_Click"
+                <Button x:Name="btnOk" Content="생성 및 시작" IsDefault="True" Click="BtnOk_Click"
                         MinWidth="120" Style="{StaticResource DialogPrimaryButtonStyle}" Margin="0,0,10,0"/>
                 <Button x:Name="btnCancel" Content="취소" IsCancel="True"
                         Width="100" Style="{StaticResource DialogSecondaryButtonStyle}"/>

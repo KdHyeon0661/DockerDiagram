@@ -15,6 +15,24 @@ namespace DockerDiagram.Diagram
 
     public sealed record ComposeLayoutEdge(string SourceId, string TargetId);
 
+    internal sealed class ComposeLayoutEdgeComparer : IEqualityComparer<ComposeLayoutEdge>
+    {
+        public static ComposeLayoutEdgeComparer Instance { get; } = new();
+
+        public bool Equals(ComposeLayoutEdge? left, ComposeLayoutEdge? right)
+        {
+            if (ReferenceEquals(left, right)) return true;
+            if (left is null || right is null) return false;
+            return string.Equals(left.SourceId, right.SourceId, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(left.TargetId, right.TargetId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public int GetHashCode(ComposeLayoutEdge edge) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(edge.SourceId),
+                StringComparer.OrdinalIgnoreCase.GetHashCode(edge.TargetId));
+    }
+
     public sealed class ComposeGraphTopology
     {
         internal ComposeGraphTopology(
@@ -355,24 +373,6 @@ namespace DockerDiagram.Diagram
                 nodeId => nodeId,
                 nodeId => componentRanks[stronglyConnectedComponentByNode[nodeId]],
                 StringComparer.OrdinalIgnoreCase);
-        }
-
-        private sealed class ComposeLayoutEdgeComparer : IEqualityComparer<ComposeLayoutEdge>
-        {
-            public static ComposeLayoutEdgeComparer Instance { get; } = new();
-
-            public bool Equals(ComposeLayoutEdge? left, ComposeLayoutEdge? right)
-            {
-                if (ReferenceEquals(left, right)) return true;
-                if (left is null || right is null) return false;
-                return string.Equals(left.SourceId, right.SourceId, StringComparison.OrdinalIgnoreCase) &&
-                       string.Equals(left.TargetId, right.TargetId, StringComparison.OrdinalIgnoreCase);
-            }
-
-            public int GetHashCode(ComposeLayoutEdge edge) =>
-                HashCode.Combine(
-                    StringComparer.OrdinalIgnoreCase.GetHashCode(edge.SourceId),
-                    StringComparer.OrdinalIgnoreCase.GetHashCode(edge.TargetId));
         }
     }
 }

@@ -14,7 +14,7 @@ public sealed class DockerApiExtendedOperationsTests
                 200,
                 "{\"status\":\"Pull complete\",\"id\":\"layer-1\",\"progressDetail\":{\"current\":10,\"total\":10}}\n",
                 "application/json"));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
         var messages = new List<JSONMessage>();
 
         await service.PullImageWithProgressAsync(
@@ -47,7 +47,7 @@ public sealed class DockerApiExtendedOperationsTests
         await using var server = new ScriptedDockerApiServer(
             new ScriptedDockerApiServer.Response(200, progress, "application/json"),
             new ScriptedDockerApiServer.Response(200, progress, "application/json"));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
 
         await service.PullImageAsync("private/api", "2", "user", "password", "registry.example");
         await service.PushImageAsync("private/api", "2", "user", "password", "registry.example");
@@ -83,7 +83,7 @@ public sealed class DockerApiExtendedOperationsTests
                   }
                 }
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
 
         ContainerImageMetadata metadata = Assert.IsType<ContainerImageMetadata>(
             await service.GetImageMetadataAsync("example/api:2"));
@@ -95,15 +95,4 @@ public sealed class DockerApiExtendedOperationsTests
         Assert.Equal(ExpectedEntrypoint, metadata.Entrypoint);
         Assert.Equal(ExpectedCommand, metadata.Command);
     }
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerEngine,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

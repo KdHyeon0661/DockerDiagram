@@ -76,9 +76,7 @@ namespace DockerDiagram.ViewModels
             if (Type != GroupType.Network || !IsDockerConnected || IsNetworkDetailsLoading)
                 return;
 
-            string inspectKey = !string.IsNullOrWhiteSpace(Id) && !Guid.TryParse(Id, out _)
-                ? Id
-                : DockerNetworkName;
+            string inspectKey = DockerNetworkId;
             if (string.IsNullOrWhiteSpace(inspectKey))
                 return;
 
@@ -138,7 +136,8 @@ namespace DockerDiagram.ViewModels
 
                 // 외부 참조 네트워크는 Docker가 원본입니다. 실제 endpoint ID와 일치하는
                 // 외부 참조 컨테이너만 반영하며, 이름만 같은 노드는 연결하지 않습니다.
-                if (ResourceOwnership == DiagramResourceOwnership.ExternalReference)
+                if (ResourceOwnership == DiagramResourceOwnership.ExternalReference &&
+                    !(ParentSheet is { IsSyncEnabled: true, RuntimeKind: RuntimeKind.DockerEngine }))
                     SynchronizeExternalRuntimeMembership(runtimeDiagramNodes);
 
                 OnPropertyChanged(nameof(HasNetworkConnectedContainers));

@@ -27,11 +27,11 @@ public sealed class DockerApiSwarmQueryTests
                 }
                 """),
             ScriptedDockerApiServer.Empty());
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         await service.ScaleSwarmServiceAsync("service-1", 5);
 
-        Assert.Equal(("GET", "/services/service-1"), RequestIdentity(server.Requests[0]));
+        Assert.Equal(("GET", "/services/service-1"), server.Requests[0].MethodAndTarget);
         Assert.Equal("POST", server.Requests[1].Method);
         Assert.Equal("/services/service-1/update?version=7", server.Requests[1].Target);
         JObject spec = JObject.Parse(server.Requests[1].Body);
@@ -66,7 +66,7 @@ public sealed class DockerApiSwarmQueryTests
                   }
                 ]
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         DockerSwarmTask task = Assert.Single(await service.GetSwarmServiceTasksAsync("service-1"));
 
@@ -74,17 +74,6 @@ public sealed class DockerApiSwarmQueryTests
         Assert.Equal("nginx:1.27", task.Image);
         Assert.StartsWith("/tasks?filters=", server.Requests[0].Target, StringComparison.Ordinal);
         Assert.Contains("service-1", Uri.UnescapeDataString(server.Requests[0].Target), StringComparison.Ordinal);
-        Assert.Equal(("GET", "/nodes"), RequestIdentity(server.Requests[1]));
+        Assert.Equal(("GET", "/nodes"), server.Requests[1].MethodAndTarget);
     }
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }

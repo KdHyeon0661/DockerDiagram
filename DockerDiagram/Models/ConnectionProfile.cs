@@ -35,6 +35,28 @@ namespace DockerDiagram.Models
         public string? DockerTlsCaPath { get; set; }
         public string? DockerTlsCertPath { get; set; }
         public string? DockerTlsKeyPath { get; set; }
+
+        internal ConnectionProfile CopyForRuntime(string profileId, RuntimeKind runtimeKind) =>
+            new()
+            {
+                ProfileId = profileId,
+                Name = Name,
+                Type = Type,
+                RuntimeKind = runtimeKind,
+                HostIp = HostIp,
+                SshUsername = SshUsername,
+                SshPort = SshPort,
+                LocalTunnelPort = LocalTunnelPort,
+                SshKeyFilePath = SshKeyFilePath,
+                RemoteDockerSocketPath = RemoteDockerSocketPath,
+                DockerContextName = DockerContextName,
+                DockerEndpoint = DockerEndpoint,
+                DockerTlsEnabled = DockerTlsEnabled,
+                DockerTlsSkipVerify = DockerTlsSkipVerify,
+                DockerTlsCaPath = DockerTlsCaPath,
+                DockerTlsCertPath = DockerTlsCertPath,
+                DockerTlsKeyPath = DockerTlsKeyPath
+            };
     }
 
     public class DockerContextInfo

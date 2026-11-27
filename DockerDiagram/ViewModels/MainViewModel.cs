@@ -92,9 +92,6 @@ namespace DockerDiagram.ViewModels
         private INetworkService _networkService => ActiveSheet?.DockerService ?? _defaultDockerService;
         private IImageService _imageService => ActiveSheet?.DockerService ?? _defaultDockerService;
 
-        private static bool ShouldDeferDockerMutation(SheetViewModel sheet) =>
-            sheet.IsRuntimeUnavailable || !sheet.IsSyncEnabled;
-
         private static bool ShouldDeferDiagramResourceMutation(SheetViewModel sheet) =>
             sheet.IsRuntimeUnavailable || !sheet.IsSyncEnabled;
 
@@ -286,7 +283,6 @@ namespace DockerDiagram.ViewModels
             SheetManager.AddSheet(markModified: false);
 
             _dockerSync = new DockerSyncCoordinator(
-                () => ActiveSheet?.DockerService ?? _defaultDockerService,
                 Explorer,
                 SheetManager,
                 _dialogService,
@@ -313,9 +309,12 @@ namespace DockerDiagram.ViewModels
 
         public Task SetDockerRuntimeAvailabilityAsync(
             bool available,
-            bool refreshRuntimeResources = false) =>
-            _dockerSync?.SetRuntimeAvailabilityAsync(available, refreshRuntimeResources)
+            bool refreshRuntimeResources = false,
+            SheetViewModel? sheet = null) =>
+            _dockerSync?.SetRuntimeAvailabilityAsync(sheet ?? ActiveSheet, available)
             ?? Task.CompletedTask;
+
+        internal void StartRuntimeSynchronization() => _dockerSync?.Start();
 
         internal Task RefreshRuntimeResourcesAsync() =>
             _dockerSync?.RequestSyncAsync() ?? Task.CompletedTask;
@@ -344,15 +343,10 @@ namespace DockerDiagram.ViewModels
             GroupViewModel? existingProjectGroup = sheet.Groups.FirstOrDefault(group =>
                 string.Equals(group.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal));
 
-            // 이전 저장 파일에는 고유키가 없으므로 프로젝트명 기준으로 한 번만 호환 판정합니다.
-            existingProjectNode ??= sheet.Nodes.FirstOrDefault(node =>
-                string.IsNullOrWhiteSpace(node.ComposeProjectIdentity) &&
-                !string.IsNullOrWhiteSpace(node.ComposeProjectName) &&
-                string.Equals(node.ComposeProjectName, project.Name, StringComparison.OrdinalIgnoreCase));
-
-            if (existingProjectNode != null || existingProjectGroup != null)
+            project = ResourceExplorerViewModel.UnplacedComposeResources(project, Explorer.GetPlacedDockerResources());
+            if (project.ResourceCount == 0)
             {
-                if (centerOnPoint)
+                if (centerOnPoint && (existingProjectNode != null || existingProjectGroup != null))
                 {
                     string layoutInstanceId =
                         existingProjectNode?.ComposeLayoutInstanceId ??
@@ -364,9 +358,7 @@ namespace DockerDiagram.ViewModels
                             layoutInstanceId,
                             StringComparison.Ordinal)).ToList()
                         : sheet.Nodes.Where(node =>
-                            string.Equals(node.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal) ||
-                            (string.IsNullOrWhiteSpace(node.ComposeProjectIdentity) &&
-                             string.Equals(node.ComposeProjectName, project.Name, StringComparison.OrdinalIgnoreCase))).ToList();
+                            string.Equals(node.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal)).ToList();
                     IReadOnlyCollection<GroupViewModel> existingGroups = !string.IsNullOrWhiteSpace(layoutInstanceId)
                         ? sheet.Groups.Where(group => string.Equals(
                             group.ComposeLayoutInstanceId,
@@ -384,7 +376,8 @@ namespace DockerDiagram.ViewModels
                     IsModified = true;
                 }
 
-                Inspector.SelectedElement = (object?)existingProjectNode ?? existingProjectGroup;
+                if (existingProjectNode != null || existingProjectGroup != null)
+                    Inspector.SelectedElement = (object?)existingProjectNode ?? existingProjectGroup;
                 return;
             }
 
@@ -484,27 +477,20 @@ namespace DockerDiagram.ViewModels
             {
                 if (connector.Source is not NodeViewModel source || connector.Target is not NodeViewModel target) continue;
                 if (!serviceNodeSet.Contains(source) || !serviceNodeSet.Contains(target)) continue;
-                dependencyMap[target.Id].Add(source.Id);
+                dependencyMap[source.Id].Add(target.Id);
             }
 
-            static Dictionary<NodeViewModel, Rect> CaptureNodeRects(IEnumerable<NodeViewModel> source)
+            static Dictionary<T, Rect> CaptureRects<T>(IEnumerable<T> items)
+                where T : ConnectableItemViewModel
             {
-                var result = new Dictionary<NodeViewModel, Rect>(ReferenceEqualityComparer.Instance);
-                foreach (NodeViewModel node in source)
-                    result[node] = new Rect(node.X, node.Y, node.Width, node.Height);
+                var result = new Dictionary<T, Rect>(ReferenceEqualityComparer.Instance);
+                foreach (T item in items)
+                    result[item] = new Rect(item.X, item.Y, item.Width, item.Height);
                 return result;
             }
 
-            static Dictionary<GroupViewModel, Rect> CaptureGroupRects(IEnumerable<GroupViewModel> source)
-            {
-                var result = new Dictionary<GroupViewModel, Rect>(ReferenceEqualityComparer.Instance);
-                foreach (GroupViewModel group in source)
-                    result[group] = new Rect(group.X, group.Y, group.Width, group.Height);
-                return result;
-            }
-
-            var beforeNodes = CaptureNodeRects(nodes);
-            var beforeGroups = CaptureGroupRects(groups);
+            var beforeNodes = CaptureRects(nodes);
+            var beforeGroups = CaptureRects(groups);
             double originX = nodes.Min(node => node.X);
             double originY = nodes.Min(node => node.Y);
 
@@ -518,8 +504,8 @@ namespace DockerDiagram.ViewModels
                 groups,
                 options);
 
-            var afterNodes = CaptureNodeRects(nodes);
-            var afterGroups = CaptureGroupRects(groups);
+            var afterNodes = CaptureRects(nodes);
+            var afterGroups = CaptureRects(groups);
 
             RecordComposeLayoutChange(
                 sheet,
@@ -554,13 +540,9 @@ namespace DockerDiagram.ViewModels
             }
 
             var deploymentService = new StackTemplateDeploymentService(sheet.DockerService, _dialogService);
-            StackTemplateApplication? application = null;
-            bool canceledByUser = false;
 
-            try
-            {
-                _dialogService.SetBusyCursor(false);
-                application = await _dialogService.RunStackTemplateDeploymentAsync(
+            Task<StackTemplateApplication> DeployAsync(Action onCanceled) =>
+                _dialogService.RunStackTemplateDeploymentAsync(
                     template.Name,
                     options.ProjectName,
                     (cancellationToken, progress, log, cleanupProgress) =>
@@ -574,11 +556,16 @@ namespace DockerDiagram.ViewModels
                             log,
                             cleanupProgress,
                             cancellationToken),
-                    () => canceledByUser = true,
+                    onCanceled,
                     LifetimeToken);
+
+            bool canceledByUser = false;
+            try
+            {
+                _dialogService.SetBusyCursor(false);
+                StackTemplateApplication historyApplication = await DeployAsync(() => canceledByUser = true);
                 IsModified = true;
 
-                var historyApplication = application;
                 History.RecordExecuted(new DelegateHistoryCommand(
                     $"Create stack template: {template.Name}",
                     affectsDocker: options.DeployToDocker,
@@ -613,22 +600,7 @@ namespace DockerDiagram.ViewModels
                         bool redoCanceledByUser = false;
                         try
                         {
-                            historyApplication = await _dialogService.RunStackTemplateDeploymentAsync(
-                                template.Name,
-                                options.ProjectName,
-                                (cancellationToken, progress, log, cleanupProgress) =>
-                                    deploymentService.ApplyAsync(
-                                        template,
-                                        options,
-                                        sheet,
-                                        x,
-                                        y,
-                                        progress,
-                                        log,
-                                        cleanupProgress,
-                                        cancellationToken),
-                                () => redoCanceledByUser = true,
-                                LifetimeToken);
+                            historyApplication = await DeployAsync(() => redoCanceledByUser = true);
                         }
                         catch (ResidualCleanupRequiredException cleanupException)
                             when (cleanupException.InnerException is OperationCanceledException &&

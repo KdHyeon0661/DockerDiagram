@@ -230,7 +230,7 @@ namespace DockerDiagram.Diagram
             }
 
             return new NormalizedGraph(
-                normalizedEdges.Distinct(LayoutEdgeComparer.Instance).ToArray(),
+                normalizedEdges.Distinct(ComposeLayoutEdgeComparer.Instance).ToArray(),
                 reversedEdges.ToArray(),
                 selfLoops.ToArray());
         }
@@ -632,25 +632,6 @@ namespace DockerDiagram.Diagram
             public IReadOnlyDictionary<string, LayerVertex> Vertices { get; }
             public IReadOnlyList<LayerSegment> Segments { get; }
             public int DummyVertexCount { get; }
-        }
-
-        private sealed class LayoutEdgeComparer : IEqualityComparer<ComposeLayoutEdge>
-        {
-            public static LayoutEdgeComparer Instance { get; } = new();
-
-            public bool Equals(ComposeLayoutEdge? left, ComposeLayoutEdge? right)
-            {
-                if (ReferenceEquals(left, right)) return true;
-                if (left is null || right is null) return false;
-                return
-                    string.Equals(left.SourceId, right.SourceId, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(left.TargetId, right.TargetId, StringComparison.OrdinalIgnoreCase);
-            }
-
-            public int GetHashCode(ComposeLayoutEdge edge) =>
-                HashCode.Combine(
-                    StringComparer.OrdinalIgnoreCase.GetHashCode(edge.SourceId),
-                    StringComparer.OrdinalIgnoreCase.GetHashCode(edge.TargetId));
         }
     }
 }

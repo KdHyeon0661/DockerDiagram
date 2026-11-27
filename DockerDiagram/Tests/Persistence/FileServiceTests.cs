@@ -171,7 +171,7 @@ public sealed class FileServiceTests
     }
 
     [Fact]
-    public void WriteValidatedFileAtomicallyRoundTripsWithoutLeavingBackupFile()
+    public void AtomicWriteReplacesValidFileAndPreservesItOnInvalidJson()
     {
         string directory = CreateTestDirectory();
         string path = Path.Combine(directory, "diagram.vdm");
@@ -256,30 +256,18 @@ public sealed class FileServiceTests
             Assert.Equal(480, restoredSheet.ViewportCenterX);
             Assert.Equal(360, restoredSheet.ViewportCenterY);
             Assert.False(File.Exists(path + ".bak"));
-        }
-        finally
-        {
-            Directory.Delete(directory, recursive: true);
-        }
-    }
 
-    [Fact]
-    public void WriteValidatedFileAtomicallyInvalidJsonPreservesExistingFile()
-    {
-        string directory = CreateTestDirectory();
-        string path = Path.Combine(directory, "diagram.vdm");
-        const string original = "original-content";
+            string[] originalContents = [File.ReadAllText(path), "original-content"];
+            Assert.All(originalContents, originalContent =>
+            {
+                File.WriteAllText(path, originalContent);
+                DiagramSaveResult result = FileService.WriteValidatedFileAtomically(path, "{ invalid json");
 
-        try
-        {
-            File.WriteAllText(path, original);
-
-            DiagramSaveResult result = FileService.WriteValidatedFileAtomically(path, "{ invalid json");
-
-            Assert.False(result.Success);
-            Assert.Equal(original, File.ReadAllText(path));
-            Assert.False(File.Exists(path + ".bak"));
-            Assert.Empty(Directory.EnumerateFiles(directory, "*.tmp"));
+                Assert.False(result.Success);
+                Assert.Equal(originalContent, File.ReadAllText(path));
+                Assert.False(File.Exists(path + ".bak"));
+                Assert.Empty(Directory.EnumerateFiles(directory, "*.tmp"));
+            });
         }
         finally
         {
@@ -326,11 +314,14 @@ public sealed class FileServiceTests
               "Version": "1.39",
               "Sheets": [
                 {
+                  "Title": "Reconstructed before the failure"
+                },
+                {
                   "Title": "Broken",
                   "RuntimeKind": 0,
                   "Nodes": [],
-                  "Groups": null,
-                  "Connections": []
+                  "Groups": [],
+                  "Connections": [null]
                 }
               ]
             }
@@ -342,6 +333,7 @@ public sealed class FileServiceTests
             DispatchProxy.Create<IDockerService, TrackingDockerServiceProxy>());
         using var main = new MainViewModel(dockerService, dialogService, factory);
         SheetViewModel originalSheet = main.ActiveSheet!;
+        ConnectionWorkspaceViewModel originalWorkspace = main.SheetManager.ActiveWorkspace!;
 
         try
         {
@@ -355,7 +347,8 @@ public sealed class FileServiceTests
 
             Assert.False(loaded);
             Assert.Same(originalSheet, main.ActiveSheet);
-            Assert.Contains(originalSheet, main.AllSheets);
+            Assert.Same(originalWorkspace, main.SheetManager.ActiveWorkspace);
+            Assert.Same(originalSheet, Assert.Single(main.AllSheets));
         }
         finally
         {
@@ -489,6 +482,7 @@ public sealed class FileServiceTests
                 new SheetData
                 {
                     Title = "Legacy",
+                    Groups = null!,
                     Nodes =
                     {
                         new NodeData
@@ -538,6 +532,7 @@ public sealed class FileServiceTests
                 dialogService);
 
             Assert.True(loaded);
+            Assert.Empty(main.ActiveSheet!.Groups);
             NodeViewModel hostPath = Assert.Single(main.ActiveSheet!.Nodes, node => node.Type == NodeType.HostPath);
             NodeViewModel container = Assert.Single(main.ActiveSheet.Nodes, node => node.Type == NodeType.Container);
             Assert.Equal("C:\\host\\data", hostPath.HostPath);

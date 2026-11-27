@@ -30,6 +30,7 @@ namespace DockerDiagram.ViewModels
         private ConnectionWorkspaceViewModel? _activeWorkspace;
         private bool _isWorkspaceLayer = true;
         private bool _suppressCreationSwitchPrompt;
+        private SheetViewModel? _sheetPendingDeletion;
         private bool _disposed;
 
         public bool IsWorkspaceLayer
@@ -387,7 +388,7 @@ namespace DockerDiagram.ViewModels
             }
         }
 
-        private static void MarkSheetRuntimeUnavailable(
+        internal static void MarkSheetRuntimeUnavailable(
             SheetViewModel sheet,
             string? statusMessage = null)
         {
@@ -498,8 +499,8 @@ namespace DockerDiagram.ViewModels
                 return sourceWorkspace;
             }
 
-            var profile = CloneProfile(sourceWorkspace.Profile);
-            profile.RuntimeKind = runtimeKind;
+            ConnectionProfile profile = sourceWorkspace.Profile.CopyForRuntime(
+                Guid.NewGuid().ToString(), runtimeKind);
 
             var workspace = AddWorkspace(
                 profile,
@@ -584,7 +585,47 @@ namespace DockerDiagram.ViewModels
             };
         }
 
-        public bool DeleteSheet(SheetViewModel sheet)
+        internal bool CanDeleteSheet(SheetViewModel sheet) =>
+            FindWorkspaceContaining(sheet) is { Sheets.Count: > 1 };
+
+        public bool DeleteSheet(SheetViewModel sheet) =>
+            _sheetPendingDeletion == null && DeleteSheetCore(sheet);
+
+        internal async Task<bool> DeleteSheetWithCleanupAsync(
+            SheetViewModel sheet,
+            Func<Task<bool>> cleanupAsync)
+        {
+            if (_sheetPendingDeletion != null || !CanDeleteSheet(sheet))
+                return false;
+
+            _sheetPendingDeletion = sheet;
+            try
+            {
+                if (ReferenceEquals(ActiveSheet, sheet) && HasActiveCreationTasks &&
+                    !ConfirmLeaveActiveCreationTasks("다른 시트로 이동하시겠습니까?"))
+                    return false;
+
+                if (!await cleanupAsync())
+                    return false;
+
+                bool wasPromptSuppressed = _suppressCreationSwitchPrompt;
+                _suppressCreationSwitchPrompt = true;
+                try
+                {
+                    return DeleteSheetCore(sheet);
+                }
+                finally
+                {
+                    _suppressCreationSwitchPrompt = wasPromptSuppressed;
+                }
+            }
+            finally
+            {
+                _sheetPendingDeletion = null;
+            }
+        }
+
+        private bool DeleteSheetCore(SheetViewModel sheet)
         {
             var workspace = FindWorkspaceContaining(sheet);
             if (workspace == null || workspace.Sheets.Count <= 1) return false;
@@ -624,8 +665,7 @@ namespace DockerDiagram.ViewModels
 
                 sheet.SyncParticipation = SheetSyncParticipation.Excluded;
                 _mainVm.Inspector?.ClearSelection();
-                if (ReferenceEquals(ActiveSheet, sheet))
-                    _mainVm.RefreshRuntimeSynchronizationForActiveSheet();
+                _mainVm.RefreshRuntimeSynchronizationForActiveSheet();
                 MarkAsModified();
                 return;
             }
@@ -634,9 +674,6 @@ namespace DockerDiagram.ViewModels
                 MarkAsModified();
         }
 
-        public void ToggleSheetSynchronization(SheetViewModel sheet) =>
-            _ = ToggleSheetSynchronizationAsync(sheet);
-
         public void EnterUnsynchronizedModeForUnavailableRuntime(SheetViewModel sheet)
         {
             if (!AllSheets.Contains(sheet) || !sheet.SupportsDockerSynchronization)
@@ -644,8 +681,7 @@ namespace DockerDiagram.ViewModels
 
             sheet.SyncParticipation = SheetSyncParticipation.Excluded;
             _mainVm.Inspector?.ClearSelection();
-            if (ReferenceEquals(ActiveSheet, sheet))
-                _mainVm.RefreshRuntimeSynchronizationForActiveSheet();
+            _mainVm.RefreshRuntimeSynchronizationForActiveSheet();
             MarkAsModified();
         }
 
@@ -911,6 +947,9 @@ namespace DockerDiagram.ViewModels
             if (workspace == null || Workspaces.Count <= 1)
                 return false;
 
+            if (_sheetPendingDeletion != null && workspace.Sheets.Contains(_sheetPendingDeletion))
+                return false;
+
             if (workspace.Profile.Type == EndpointType.Local &&
                 workspace.RuntimeKind == RuntimeKind.DockerEngine)
                 return false;
@@ -1093,30 +1132,6 @@ namespace DockerDiagram.ViewModels
                 profile.SshPort,
                 profile.SshUsername ?? "root",
                 profile.RemoteDockerSocketPath);
-        }
-
-        private static ConnectionProfile CloneProfile(ConnectionProfile source)
-        {
-            return new ConnectionProfile
-            {
-                ProfileId = Guid.NewGuid().ToString(),
-                Name = source.Name,
-                Type = source.Type,
-                RuntimeKind = source.RuntimeKind,
-                HostIp = source.HostIp,
-                SshUsername = source.SshUsername,
-                SshPort = source.SshPort,
-                LocalTunnelPort = source.LocalTunnelPort,
-                SshKeyFilePath = source.SshKeyFilePath,
-                RemoteDockerSocketPath = source.RemoteDockerSocketPath,
-                DockerContextName = source.DockerContextName,
-                DockerEndpoint = source.DockerEndpoint,
-                DockerTlsEnabled = source.DockerTlsEnabled,
-                DockerTlsSkipVerify = source.DockerTlsSkipVerify,
-                DockerTlsCaPath = source.DockerTlsCaPath,
-                DockerTlsCertPath = source.DockerTlsCertPath,
-                DockerTlsKeyPath = source.DockerTlsKeyPath
-            };
         }
 
         private static bool IsSameDockerContextConnection(ConnectionProfile left, ConnectionProfile right) =>

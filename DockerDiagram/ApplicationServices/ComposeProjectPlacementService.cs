@@ -44,14 +44,14 @@ namespace DockerDiagram.ApplicationServices
             string layoutInstanceId = Guid.NewGuid().ToString("N");
             var layoutNodes = new Dictionary<string, NodeViewModel>(StringComparer.OrdinalIgnoreCase);
             var containerEntries = new List<(DockerContainer Resource, NodeViewModel Node, string LayoutKey)>();
-            var volumeNodes = new Dictionary<string, NodeViewModel>(StringComparer.OrdinalIgnoreCase);
+            var volumeNodes = new Dictionary<string, NodeViewModel>(StringComparer.Ordinal);
             var networkGroups = new Dictionary<string, GroupViewModel>(StringComparer.OrdinalIgnoreCase);
 
             foreach (DockerVolume volume in project.Volumes.OrderBy(volume => volume.Name, StringComparer.OrdinalIgnoreCase))
             {
                 NodeViewModel? existingNode = sheet.Nodes.FirstOrDefault(node =>
                     node.Type == NodeType.Volume &&
-                    string.Equals(node.EffectiveVolumeName, volume.Name, StringComparison.OrdinalIgnoreCase));
+                    string.Equals(node.DockerVolumeIdentity, volume.Name, StringComparison.Ordinal));
                 NodeViewModel node = existingNode ?? CreateVolumeNode(sheet, volume.Name, volume.Id, originX, originY);
                 node.ComposeProjectName = project.Name;
                 node.ComposeProjectIdentity = projectIdentity;
@@ -61,19 +61,23 @@ namespace DockerDiagram.ApplicationServices
 
             foreach (DockerNetworkGroup network in project.Networks.OrderBy(network => network.Name, StringComparer.OrdinalIgnoreCase))
             {
+                if (string.IsNullOrWhiteSpace(network.Id))
+                {
+                    warnings.Add($"'{network.Name}' 네트워크의 Docker ID를 확인할 수 없습니다.");
+                    continue;
+                }
                 string title = string.IsNullOrWhiteSpace(network.ComposeResourceName)
                     ? network.Name
                     : network.ComposeResourceName;
                 GroupViewModel? existingGroup = sheet.Groups.FirstOrDefault(group =>
                     group.Type == GroupType.Network &&
-                    ((!string.IsNullOrWhiteSpace(network.Id) && string.Equals(group.Id, network.Id, StringComparison.OrdinalIgnoreCase)) ||
-                     string.Equals(group.DockerNetworkName, network.Name, StringComparison.OrdinalIgnoreCase)));
+                    string.Equals(group.DockerNetworkId, network.Id, StringComparison.OrdinalIgnoreCase));
                 GroupViewModel group = existingGroup ??
                     CreateNetworkGroup(sheet, title, network.Name, network.Id, network.Driver, originX, originY);
                 group.ComposeProjectName = project.Name;
                 group.ComposeProjectIdentity = projectIdentity;
                 group.ComposeLayoutInstanceId = layoutInstanceId;
-                networkGroups[network.Name] = group;
+                networkGroups[network.Id] = group;
             }
 
             foreach (DockerContainer container in project.Containers
@@ -85,13 +89,7 @@ namespace DockerDiagram.ApplicationServices
                     node.Type == NodeType.Container &&
                     !string.IsNullOrWhiteSpace(container.Id) &&
                     string.Equals(node.ContainerId, container.Id, StringComparison.OrdinalIgnoreCase));
-                if (existingNode == null)
-                {
-                    sheet.CreateNodeAt(container, originX, originY);
-                    existingNode = sheet.Nodes[^1];
-                }
-
-                NodeViewModel node = existingNode;
+                NodeViewModel node = existingNode ?? sheet.PlaceNodeAt(container, originX, originY);
                 node.ComposeProjectName = project.Name;
                 node.ComposeProjectIdentity = projectIdentity;
                 node.ComposeServiceName = container.ComposeServiceName;
@@ -172,16 +170,20 @@ namespace DockerDiagram.ApplicationServices
                     {
                         string networkName = networkEntry.Key;
                         if (IsBuiltInNetwork(networkName)) continue;
-
-                        if (!networkGroups.TryGetValue(networkName, out GroupViewModel? group))
+                        string networkId = networkEntry.Value?.NetworkID ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(networkId))
                         {
-                            string networkId = networkEntry.Value?.NetworkID ?? string.Empty;
+                            warnings.Add($"'{networkName}' 네트워크의 Docker ID를 확인할 수 없습니다.");
+                            continue;
+                        }
+
+                        if (!networkGroups.TryGetValue(networkId, out GroupViewModel? group))
+                        {
                             group = sheet.Groups.FirstOrDefault(candidate =>
                                 candidate.Type == GroupType.Network &&
-                                ((!string.IsNullOrWhiteSpace(networkId) && string.Equals(candidate.Id, networkId, StringComparison.OrdinalIgnoreCase)) ||
-                                 string.Equals(candidate.DockerNetworkName, networkName, StringComparison.OrdinalIgnoreCase)));
+                                string.Equals(candidate.DockerNetworkId, networkId, StringComparison.OrdinalIgnoreCase));
                             group ??= CreateNetworkGroup(sheet, networkName, networkName, networkId, "bridge", originX, originY);
-                            networkGroups[networkName] = group;
+                            networkGroups[networkId] = group;
                         }
 
                         await group.AddNodeAsync(entry.Node, isRestoring: true);
@@ -202,7 +204,7 @@ namespace DockerDiagram.ApplicationServices
                     {
                         volumeNode = sheet.Nodes.FirstOrDefault(node =>
                             node.Type == NodeType.Volume &&
-                            string.Equals(node.EffectiveVolumeName, volumeName, StringComparison.OrdinalIgnoreCase));
+                            string.Equals(node.DockerVolumeIdentity, volumeName, StringComparison.Ordinal));
                         volumeNode ??= CreateVolumeNode(sheet, volumeName, volumeName, originX, originY);
                         volumeNodes[volumeName] = volumeNode;
                     }
@@ -269,12 +271,11 @@ namespace DockerDiagram.ApplicationServices
             double x,
             double y)
         {
-            sheet.CreateNodeAt(new DockerVolume
+            return sheet.PlaceNodeAt(new DockerVolume
             {
                 Id = volumeId,
                 Name = volumeName
             }, x, y);
-            return sheet.Nodes[^1];
         }
 
         private GroupViewModel CreateNetworkGroup(

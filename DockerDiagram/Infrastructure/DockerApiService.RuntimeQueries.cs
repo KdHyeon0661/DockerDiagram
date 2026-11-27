@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.Http;
 using System.Threading;
 using Docker.DotNet.Models;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Models;
@@ -548,6 +549,11 @@ namespace DockerDiagram.Infrastructure
                     Name = c.Names?.FirstOrDefault()?.TrimStart('/') ?? c.ID,
                     Image = c.Image,
                     ImageDigest = c.ImageID,
+                    ObservedMounts = c.Mounts == null ? null : ContainerMountMapper.FromInspect(c.Mounts),
+                    ObservedNetworks = c.NetworkSettings?.Networks?
+                        .Select(network => new DockerNetworkAttachment(
+                            network.Value?.NetworkID ?? string.Empty, network.Key))
+                        .ToArray(),
                     State = c.State,
                     StateColor = GetContainerStateColor(c.State),
                     Ports = portStr,

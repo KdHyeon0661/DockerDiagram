@@ -835,7 +835,7 @@
                         <TextBlock Text="현재 Docker 연결값을 표시합니다. 고급 설정 변경은 적용할 때만 연결을 다시 생성합니다."
                                    Foreground="{StaticResource DialogMutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"/>
                         <Grid Margin="0,0,0,12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <ComboBox ItemsSource="{Binding Network.AvailableNetworks}" SelectedItem="{Binding Network.SelectedNetworkToConnect, Mode=TwoWay}" MinHeight="34" ToolTip="연결 가능한 사용자/bridge 네트워크"/>
+                            <ComboBox ItemsSource="{Binding Network.AvailableNetworks}" SelectedItem="{Binding Network.SelectedNetworkToConnect, Mode=TwoWay}" DisplayMemberPath="DisplayName" MinHeight="34" ToolTip="연결 가능한 사용자/bridge 네트워크"/>
                             <Button Grid.Column="1" Content="네트워크 연결" Command="{Binding Network.ConnectSelectedNetworkCommand}" Style="{StaticResource DialogPrimaryButtonStyle}" Margin="8,0,0,0" Padding="12,6"/>
                         </Grid>
                         <ItemsControl ItemsSource="{Binding Network.Details}">

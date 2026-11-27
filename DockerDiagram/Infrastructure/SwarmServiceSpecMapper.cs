@@ -195,7 +195,7 @@ namespace DockerDiagram.Infrastructure
                 return result;
             }));
 
-        private static JArray BuildReferences(
+        internal static JArray BuildReferences(
             IEnumerable<SwarmServiceResourceReferenceOptions> references,
             string prefix) =>
             new(references.Select(reference => new JObject
@@ -252,7 +252,7 @@ namespace DockerDiagram.Infrastructure
             if (value.HasValue) target[propertyName] = ToNanoseconds(value.Value);
         }
 
-        private static JObject GetOrCreateObject(JObject parent, string propertyName)
+        internal static JObject GetOrCreateObject(JObject parent, string propertyName)
         {
             if (parent[propertyName] is JObject existing) return existing;
             var created = new JObject();

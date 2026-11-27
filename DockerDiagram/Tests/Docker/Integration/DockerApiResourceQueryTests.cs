@@ -19,6 +19,8 @@ public sealed class DockerApiResourceQueryTests
                     "State":"running",
                     "Status":"Up 5 minutes",
                     "Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"}],
+                    "Mounts":[{"Type":"volume","Name":"demo_data","Source":"/var/lib/docker/volumes/demo_data/_data","Destination":"/data","RW":false}],
+                    "NetworkSettings":{"Networks":{"demo_backend":{"NetworkID":"network-1"}}},
                     "Labels":{
                       "com.docker.compose.project":"demo",
                       "com.docker.compose.service":"web",
@@ -33,7 +35,7 @@ public sealed class DockerApiResourceQueryTests
                   {"Id":"sha256:dangling","RepoTags":[],"Size":1024}
                 ]
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
 
         DockerContainer container = Assert.Single(await service.GetContainersAsync());
         List<DockerImage> images = await service.GetImagesAsync();
@@ -45,6 +47,9 @@ public sealed class DockerApiResourceQueryTests
         Assert.Equal("demo", container.ComposeProjectName);
         Assert.Equal("web", container.ComposeServiceName);
         Assert.Equal(2, container.ComposeContainerNumber);
+        ContainerMountSpec mount = Assert.Single(container.ObservedMounts!);
+        Assert.Equal(("demo_data", "/data", true), (mount.Source, mount.Target, mount.ReadOnly));
+        Assert.Equal(new DockerNetworkAttachment("network-1", "demo_backend"), Assert.Single(container.ObservedNetworks!));
         Assert.Equal(3, images.Count);
         Assert.Contains(images, image =>
             image.Repository == "registry.example:5000/team/api" && image.Tag == "2");
@@ -97,7 +102,7 @@ public sealed class DockerApiResourceQueryTests
                   }
                 ]
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
 
         List<DockerVolume> volumes = await service.GetVolumesAsync();
         DockerNetworkGroup network = Assert.Single(await service.GetNetworksAsync());
@@ -117,19 +122,61 @@ public sealed class DockerApiResourceQueryTests
         Assert.Equal("local", network.Scope);
         Assert.Equal("demo", network.ComposeProjectName);
         Assert.Equal("backend", network.ComposeResourceName);
-        Assert.Equal(("GET", "/volumes"), RequestIdentity(server.Requests[0]));
-        Assert.Equal(("GET", "/networks"), RequestIdentity(server.Requests[1]));
+        Assert.Equal(("GET", "/volumes"), server.Requests[0].MethodAndTarget);
+        Assert.Equal(("GET", "/networks"), server.Requests[1].MethodAndTarget);
     }
+}
 
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerEngine,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
+public sealed class DockerApiInspectionTests
+{
 
-    private static (string Method, string Target) RequestIdentity(
-        ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
+    [Fact]
+    public async Task ResourceInspectUsesIdentityAndMapsDockerResponses()
+    {
+        await using var server = new ScriptedDockerApiServer(
+            ScriptedDockerApiServer.Json("""
+                {
+                  "Id":"container-1",
+                  "Name":"/web",
+                  "Config":{"Image":"nginx:1.27"}
+                }
+                """),
+            ScriptedDockerApiServer.Json("""
+                {
+                  "Name":"data",
+                  "Driver":"local",
+                  "Mountpoint":"/var/lib/docker/volumes/data/_data",
+                  "Labels":{"owner":"diagram"}
+                }
+                """),
+            ScriptedDockerApiServer.Json("""
+                {
+                  "Id":"network-1",
+                  "Name":"backend",
+                  "Driver":"bridge",
+                  "Scope":"local",
+                  "IPAM":{"Driver":"default","Config":[]}
+                }
+                """));
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
+
+        var container = await service.InspectContainerAsync("container-1");
+        var volume = await service.InspectVolumeAsync("data");
+        var network = await service.InspectNetworkAsync("network-1");
+
+        Assert.Equal("container-1", container.ID);
+        Assert.Equal("/web", container.Name);
+        Assert.Equal("data", volume.Name);
+        Assert.Equal("local", volume.Driver);
+        Assert.Equal("network-1", network.ID);
+        Assert.Equal("backend", network.Name);
+        Assert.Equal(
+            new[]
+            {
+                ("GET", "/containers/container-1/json"),
+                ("GET", "/volumes/data"),
+                ("GET", "/networks/network-1")
+            },
+            server.Requests.Select(request => request.MethodAndTarget));
+    }
 }

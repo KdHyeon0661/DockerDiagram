@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using DockerDiagram.Models;
 using DockerDiagram.ViewModels;
 
@@ -179,7 +178,7 @@ namespace DockerDiagram.Diagram
                 .ToDictionary(
                     pair => pair.Value,
                     pair => pair.Key,
-                    ReferenceComparer<NodeViewModel>.Instance);
+                    (IEqualityComparer<NodeViewModel>)ReferenceEqualityComparer.Instance);
             var serviceOrder = orderedServiceIds
                 .Select((id, index) => (id, index))
                 .ToDictionary(item => item.id, item => item.index, StringComparer.OrdinalIgnoreCase);
@@ -379,11 +378,11 @@ namespace DockerDiagram.Diagram
             string fallbackPrefix)
             where T : class
         {
-            var result = new Dictionary<T, string>(ReferenceComparer<T>.Instance);
+            var result = new Dictionary<T, string>(ReferenceEqualityComparer.Instance);
             var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int fallbackIndex = 1;
 
-            foreach (T item in items.Distinct(ReferenceComparer<T>.Instance))
+            foreach (T item in items.Distinct<T>(ReferenceEqualityComparer.Instance))
             {
                 string baseId = preferredId(item)?.Trim() ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(baseId)) baseId = $"{fallbackPrefix}-{fallbackIndex++}";
@@ -395,16 +394,6 @@ namespace DockerDiagram.Diagram
             }
 
             return result;
-        }
-
-        private sealed class ReferenceComparer<T> : IEqualityComparer<T>
-            where T : class
-        {
-            public static ReferenceComparer<T> Instance { get; } = new();
-
-            public bool Equals(T? left, T? right) => ReferenceEquals(left, right);
-
-            public int GetHashCode(T item) => RuntimeHelpers.GetHashCode(item);
         }
     }
 }

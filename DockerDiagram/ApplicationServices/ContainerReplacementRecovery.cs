@@ -19,6 +19,80 @@ namespace DockerDiagram.ApplicationServices
     /// </summary>
     internal static class ContainerReplacementRecovery
     {
+        public static async Task<string> CaptureWritableLayerAsync(
+            IContainerService containerService,
+            string containerId,
+            ContainerInspectResponse inspect,
+            CancellationToken cancellationToken)
+        {
+            if (inspect.Config == null || inspect.HostConfig == null)
+                throw new InvalidOperationException("컨테이너 재생성에 필요한 inspect 설정이 없습니다.");
+            _ = DockerNetworkSafety.ResolveRecreationMode(inspect);
+
+            const string repository = "dockerdiagram-recreate-snapshot";
+            string tag = $"mount-{Guid.NewGuid():N}";
+            string imageId = await containerService.CommitContainerAsync(
+                containerId,
+                repository,
+                tag,
+                "DockerDiagram mount reconfiguration",
+                "DockerDiagram",
+                pause: true,
+                cancellationToken: cancellationToken);
+            if (string.IsNullOrWhiteSpace(imageId))
+                throw new InvalidOperationException("컨테이너의 변경 내용을 이미지로 보존하지 못했습니다.");
+
+            inspect.Config.Image = $"{repository}:{tag}";
+            return imageId;
+        }
+
+        public static async Task RemoveUnusedSnapshotAsync(
+            IContainerService containerService,
+            string originalContainerId,
+            string? imageId)
+        {
+            if (string.IsNullOrWhiteSpace(imageId) || containerService is not IImageService imageService)
+                return;
+
+            try
+            {
+                // 삭제 요청의 결과가 불확실하면 백업 이미지를 보존합니다.
+                await containerService.InspectContainerAsync(originalContainerId);
+                await imageService.DeleteImageAsync(imageId);
+            }
+            catch (Exception exception)
+            {
+                AppLog.Warning($"사용하지 않은 컨테이너 백업 이미지 정리 실패: {imageId}", exception);
+            }
+        }
+
+        public static void UpdateContainerIdentity(
+            NodeViewModel containerNode,
+            string originalContainerId,
+            string replacementId)
+        {
+            DateTime verifiedAt = DateTime.UtcNow;
+            SheetViewModel? sheet = containerNode.ParentSheet;
+            using IDisposable? tracking = sheet?.SuppressSynchronizationTracking();
+            containerNode.ContainerId = replacementId;
+            containerNode.RuntimeResourceId = replacementId;
+            containerNode.LastSyncVerifiedAtUtc = verifiedAt;
+
+            DiagramResourceBinding? binding = sheet?.ResourceBindings.FirstOrDefault(candidate =>
+                string.Equals(candidate.BindingId, containerNode.SyncBindingId, StringComparison.Ordinal));
+            if (binding == null)
+                return;
+
+            if (DiagramSynchronizationOwnership.IsExplicitlyClaimed(binding, originalContainerId))
+            {
+                string ownershipLabel = DiagramSynchronizationOwnership.CreateExplicitClaim(replacementId);
+                containerNode.OwnershipLabel = ownershipLabel;
+                binding.OwnershipLabel = ownershipLabel;
+            }
+            binding.RuntimeResourceId = replacementId;
+            binding.LastVerifiedAtUtc = verifiedAt;
+        }
+
         public static async Task<ContainerRecoveryResult> RecoverAsync(
             NodeViewModel containerNode,
             IContainerService containerService,
@@ -62,12 +136,18 @@ namespace DockerDiagram.ApplicationServices
                         inspect,
                         inspect.HostConfig?.Binds?.ToList() ?? [],
                         wasRunning);
-                    containerNode.ContainerId = restoredId;
                     if (refreshNodeDetails)
+                    {
+                        UpdateContainerIdentity(containerNode, originalContainerId, restoredId);
                         await containerNode.RefreshDetailsAsync();
+                    }
+                    else
+                    {
+                        containerNode.ContainerId = restoredId;
+                    }
                     return new ContainerRecoveryResult(
                         KeepBackup: false,
-                        UserMessage: "\n원본 컨테이너 설정은 복구했습니다.",
+                        UserMessage: "\n원본 컨테이너를 복구했습니다.",
                         CleanupOperation: cleanupOperation,
                         OriginalRestored: true);
                 }

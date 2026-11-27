@@ -49,47 +49,47 @@ public sealed class BuildxImageBuildBackendTests
     }
 
     [Fact]
-    public async Task BuildAsyncFailureIncludesBothChannelsAndOnlyRecentOutput()
+    public async Task BuildAsyncReportsFailureAndCancellationWithTheirOwnDetails()
     {
-        string errorOutput = string.Join(
-            Environment.NewLine,
-            Enumerable.Range(1, 20).Select(index => $"line-{index}"));
-        var runner = new StubBuildxCommandRunner
         {
-            Result = new BuildxCommandResult(
-                1,
-                "build step context from stdout",
-                errorOutput)
-        };
-        var backend = new BuildxImageBuildBackend(runner, CreateBuilderProvider());
-        var progress = new RecordingProgress<ImageBuildProgress>();
+            string errorOutput = string.Join(
+                Environment.NewLine,
+                Enumerable.Range(1, 20).Select(index => $"line-{index}"));
+            var runner = new StubBuildxCommandRunner
+            {
+                Result = new BuildxCommandResult(
+                    1,
+                    "build step context from stdout",
+                    errorOutput)
+            };
+            var backend = new BuildxImageBuildBackend(runner, CreateBuilderProvider());
+            var progress = new RecordingProgress<ImageBuildProgress>();
 
-        InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            backend.BuildAsync(CreateRequest(), progress));
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                backend.BuildAsync(CreateRequest(), progress));
 
-        Assert.Contains("stderr:", error.Message, StringComparison.Ordinal);
-        Assert.Contains("stdout:", error.Message, StringComparison.Ordinal);
-        Assert.Contains("build step context from stdout", error.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("line-8" + Environment.NewLine, error.Message, StringComparison.Ordinal);
-        Assert.Contains("line-9", error.Message, StringComparison.Ordinal);
-        Assert.Contains("line-20", error.Message, StringComparison.Ordinal);
-        Assert.Single(progress.Values, item => item.Phase == ImageBuildProgressPhase.Failed);
-    }
+            Assert.Contains("stderr:", error.Message, StringComparison.Ordinal);
+            Assert.Contains("stdout:", error.Message, StringComparison.Ordinal);
+            Assert.Contains("build step context from stdout", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("line-8" + Environment.NewLine, error.Message, StringComparison.Ordinal);
+            Assert.Contains("line-9", error.Message, StringComparison.Ordinal);
+            Assert.Contains("line-20", error.Message, StringComparison.Ordinal);
+            Assert.Single(progress.Values, item => item.Phase == ImageBuildProgressPhase.Failed);
+        }
 
-    [Fact]
-    public async Task BuildAsyncForwardsCancellationAndReportsCanceledPhase()
-    {
-        var runner = new StubBuildxCommandRunner();
-        using var cancellation = new CancellationTokenSource();
-        cancellation.Cancel();
-        runner.Handler = (_, _, token) => Task.FromCanceled<BuildxCommandResult>(token);
-        var backend = new BuildxImageBuildBackend(runner, CreateBuilderProvider());
-        var progress = new RecordingProgress<ImageBuildProgress>();
+        {
+            var runner = new StubBuildxCommandRunner();
+            using var cancellation = new CancellationTokenSource();
+            cancellation.Cancel();
+            runner.Handler = (_, _, token) => Task.FromCanceled<BuildxCommandResult>(token);
+            var backend = new BuildxImageBuildBackend(runner, CreateBuilderProvider());
+            var progress = new RecordingProgress<ImageBuildProgress>();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            backend.BuildAsync(CreateRequest(), progress, cancellation.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                backend.BuildAsync(CreateRequest(), progress, cancellation.Token));
 
-        Assert.Contains(progress.Values, item => item.Phase == ImageBuildProgressPhase.Canceled);
+            Assert.Contains(progress.Values, item => item.Phase == ImageBuildProgressPhase.Canceled);
+        }
     }
 
     [Fact]

@@ -256,13 +256,11 @@ namespace DockerDiagram.ViewModels
                     return;
                 }
 
-                creationSheet.CreateNodeAt(container, x, y);
-                NodeViewModel? placedNode = creationSheet.Nodes.LastOrDefault(node =>
-                    string.Equals(node.ContainerId, container.Id, StringComparison.OrdinalIgnoreCase));
+                NodeViewModel placedNode = creationSheet.PlaceNodeAt(container, x, y);
                 IsModified = true;
                 Explorer.RegisterTemplateUsage(container.Image);
 
-                if (container.IsSwarmService && placedNode != null)
+                if (container.IsSwarmService)
                 {
                     try
                     {
@@ -353,8 +351,7 @@ namespace DockerDiagram.ViewModels
             {
                 bool alreadyPlaced = creationSheet.Nodes.Any(node =>
                     node.Type == NodeType.Volume &&
-                    (string.Equals(node.RuntimeResourceId, volume.Name, StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(node.EffectiveVolumeName, volume.Name, StringComparison.OrdinalIgnoreCase)));
+                    string.Equals(node.DockerVolumeIdentity, volume.Name, StringComparison.Ordinal));
                 if (alreadyPlaced)
                 {
                     _dialogService.ShowInfo(
@@ -363,13 +360,13 @@ namespace DockerDiagram.ViewModels
                     return;
                 }
 
-                creationSheet.CreateNodeAt(volume, x, y);
+                creationSheet.PlaceNodeAt(volume, x, y);
                 IsModified = true;
             }
             // [CASE 3] 인터넷 (DockerInternet)
             else if (item is DockerInternet internet)
             {
-                creationSheet.CreateNodeAt(internet, x, y);
+                creationSheet.PlaceNodeAt(internet, x, y);
                 IsModified = true;
             }
             // [CASE 4] 네트워크 그룹 (DockerGroup)
@@ -800,8 +797,7 @@ namespace DockerDiagram.ViewModels
                         ? options.Name
                         : options.ComposeNetworkName.Trim();
                     List<DockerNetworkGroup> networks = await networkService.GetNetworksAsync();
-                    DockerNetworkGroup? existingNetwork = networks.FirstOrDefault(network =>
-                        string.Equals(network.Name, dockerNetworkName, StringComparison.OrdinalIgnoreCase));
+                    DockerNetworkGroup? existingNetwork = DockerNetworkSafety.ResolveSelection(networks, dockerNetworkName);
                     if (existingNetwork == null)
                     {
                         _dialogService.ShowError(
@@ -1116,17 +1112,38 @@ namespace DockerDiagram.ViewModels
             IContainerService containerService = containerNode.ParentSheet?.DockerService
                                                  ?? ActiveSheet?.DockerService
                                                  ?? _defaultDockerService;
+            var mount = new ContainerMountSpec
+            {
+                Source = volumeNode.MountVolumeName,
+                Target = mountPath
+            };
+            return await ChangeContainerMountAsync(
+                containerNode, containerService, mount, _dialogService, attach: true, owner: owner);
+        }
+
+        internal async Task<bool> ChangeContainerMountAsync(
+            NodeViewModel containerNode,
+            IContainerService containerService,
+            ContainerMountSpec mount,
+            IDialogService dialogService,
+            bool attach,
+            string owner = "")
+        {
+            using IDisposable? runtimeMutation = containerNode.ParentSheet?.BeginRuntimeMutation();
             string containerId = containerNode.ContainerId;
-            string volumeName = volumeNode.EffectiveVolumeName;
+            string mountPath = mount.Target;
+            bool changeOwner = attach && !string.IsNullOrWhiteSpace(owner);
 
             bool keepBackup = false;
             bool originalRemoved = false;
             bool wasRunning = false;
+            bool hasMountBackup = false;
+            string? snapshotImageId = null;
             string? replacementId = null;
             ContainerInspectResponse? inspect = null;
-            string tempHostPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "docker_backup_" + Guid.NewGuid());
+            string tempHostPath = Path.Combine(Path.GetTempPath(), "docker_backup_" + Guid.NewGuid());
 
-            _dialogService.SetBusyCursor(true);
+            dialogService.SetBusyCursor(true);
 
             try
             {
@@ -1134,16 +1151,17 @@ namespace DockerDiagram.ViewModels
                 if (inspect.HostConfig?.AutoRemove == true)
                 {
                     throw new InvalidOperationException(
-                        "--rm(AutoRemove) 컨테이너는 중지 시 즉시 삭제되므로 안전한 볼륨 연결을 지원하지 않습니다.");
+                        attach
+                            ? "--rm(AutoRemove) 컨테이너는 중지 시 즉시 삭제되므로 안전한 볼륨 연결을 지원하지 않습니다."
+                            : "--rm(AutoRemove) 컨테이너는 중지 시 즉시 삭제되므로 안전한 마운트 해제를 지원하지 않습니다.");
                 }
 
-                MountPoint? existingTarget = inspect.Mounts?.FirstOrDefault(mount =>
-                    string.Equals(mount.Destination, mountPath, StringComparison.Ordinal));
-                if (existingTarget != null)
+                if (attach && inspect.Mounts?.FirstOrDefault(existing =>
+                        string.Equals(existing.Destination, mountPath, StringComparison.Ordinal)) is { } existingTarget)
                 {
                     bool sameVolume = ContainerMountMapper.ParseKind(existingTarget.Type) == MountKind.Volume &&
-                                      (string.Equals(existingTarget.Name, volumeName, StringComparison.OrdinalIgnoreCase) ||
-                                       string.Equals(existingTarget.Source, volumeName, StringComparison.OrdinalIgnoreCase));
+                                      (string.Equals(existingTarget.Name, mount.Source, StringComparison.OrdinalIgnoreCase) ||
+                                       string.Equals(existingTarget.Source, mount.Source, StringComparison.OrdinalIgnoreCase));
                     if (sameVolume)
                         return true;
 
@@ -1152,13 +1170,20 @@ namespace DockerDiagram.ViewModels
                 }
 
                 wasRunning = inspect.State?.Running == true;
-                if (wasRunning)
+                if (!attach && inspect.Mounts?.Any(existing =>
+                        ContainerMountMapper.ParseKind(existing.Type) == mount.Kind &&
+                        string.Equals(existing.Destination, mountPath, StringComparison.Ordinal)) != true)
                 {
-                    await containerService.StopContainerAsync(containerId);
+                    dialogService.ShowError(
+                        $"컨테이너에서 '{mount.Source} → {mountPath}' 마운트를 찾을 수 없습니다.",
+                        "마운트 연결 해제");
+                    return false;
                 }
 
-                if (!System.IO.Directory.Exists(tempHostPath))
-                    System.IO.Directory.CreateDirectory(tempHostPath);
+                if (wasRunning)
+                    await containerService.StopContainerAsync(containerId);
+                if (!Directory.Exists(tempHostPath))
+                    Directory.CreateDirectory(tempHostPath);
 
                 try
                 {
@@ -1167,8 +1192,10 @@ namespace DockerDiagram.ViewModels
                         mountPath,
                         tempHostPath,
                         LifetimeToken);
+                    hasMountBackup = true;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (
+                    attach && (ex is not OperationCanceledException || !LifetimeToken.IsCancellationRequested))
                 {
                     if (DockerErrorClassifier.IsNotFound(ex))
                     {
@@ -1176,7 +1203,7 @@ namespace DockerDiagram.ViewModels
                     }
                     else
                     {
-                        bool proceed = _dialogService.ShowConfirm(
+                        bool proceed = dialogService.ShowConfirm(
                             $"기존 데이터 백업 중 예상치 못한 오류가 발생했습니다.\n" +
                             $"이대로 진행하면 컨테이너 내부의 기존 데이터가 유실될 위험이 있습니다.\n\n" +
                             $"[오류 내용]\n{ex.Message}\n\n" +
@@ -1193,40 +1220,47 @@ namespace DockerDiagram.ViewModels
                     }
                 }
 
-                var volumes = inspect.HostConfig?.Binds?.ToList() ?? [];
-                volumes.RemoveAll(bind => bind.StartsWith(volumeName + ":", StringComparison.OrdinalIgnoreCase));
-                volumes.Add($"{volumeName}:{mountPath}");
+                var binds = inspect.HostConfig?.Binds?.ToList() ?? [];
+                List<Mount>? mounts = null;
+                if (attach)
+                {
+                    binds.RemoveAll(bind => bind.StartsWith(mount.Source + ":", StringComparison.OrdinalIgnoreCase));
+                    binds.Add($"{mount.Source}:{mountPath}");
+                }
+                else
+                {
+                    binds.RemoveAll(bind => IsMatchingLegacyMount(bind, mount.Kind, mount.Source, mountPath));
+                    mounts = inspect.HostConfig?.Mounts?
+                        .Where(existing => !(ContainerMountMapper.ParseKind(existing.Type) == mount.Kind &&
+                                             string.Equals(existing.Target, mountPath, StringComparison.Ordinal)))
+                        .ToList();
+                }
 
+                snapshotImageId = await ContainerReplacementRecovery.CaptureWritableLayerAsync(
+                    containerService, containerId, inspect, LifetimeToken);
+                LifetimeToken.ThrowIfCancellationRequested();
                 await containerService.RemoveContainerAsync(containerId);
                 originalRemoved = true;
 
                 replacementId = await containerService.RecreateContainerFromInspectAsync(
                     inspect.Name,
                     inspect,
-                    volumes,
-                    startContainer: wasRunning || !string.IsNullOrWhiteSpace(owner));
+                    binds,
+                    startContainer: wasRunning || changeOwner,
+                    mounts: mounts);
 
-                string folderName = System.IO.Path.GetFileName(mountPath.TrimEnd('/'));
-                string actualSourcePath = System.IO.Path.Combine(tempHostPath, folderName);
-
-                if (System.IO.Directory.Exists(actualSourcePath))
+                if (hasMountBackup)
                 {
+                    string folderName = Path.GetFileName(mountPath.TrimEnd('/'));
+                    string actualSourcePath = Path.Combine(tempHostPath, folderName);
                     await containerService.CopyToContainerAsync(
                         replacementId,
-                        actualSourcePath,
-                        mountPath,
-                        LifetimeToken);
-                }
-                else
-                {
-                    await containerService.CopyToContainerAsync(
-                        replacementId,
-                        tempHostPath,
+                        Directory.Exists(actualSourcePath) ? actualSourcePath : tempHostPath,
                         mountPath,
                         LifetimeToken);
                 }
 
-                if (!string.IsNullOrWhiteSpace(owner))
+                if (changeOwner)
                 {
                     string quotedPath = "'" + mountPath.Replace("'", "'\"'\"'") + "'";
                     ExecCommandResult result = await containerService.ExecuteCommandWithOutputAsync(
@@ -1235,30 +1269,17 @@ namespace DockerDiagram.ViewModels
                         LifetimeToken);
                     if (result.ExitCode != 0)
                         throw new InvalidOperationException($"볼륨 소유권 변경 실패: {result.Stderr}");
+
+                    if (!wasRunning)
+                        await containerService.StopContainerAsync(replacementId);
                 }
 
-                if (!wasRunning && !string.IsNullOrWhiteSpace(owner))
-                    await containerService.StopContainerAsync(replacementId);
-
-                containerNode.ContainerId = replacementId;
-                containerNode.RuntimeResourceId = replacementId;
-                containerNode.LastSyncVerifiedAtUtc = DateTime.UtcNow;
-                if (containerNode.ParentSheet is SheetViewModel ownerSheet)
-                {
-                    using (ownerSheet.SuppressSynchronizationTracking())
-                    {
-                        DiagramResourceBinding? binding = ownerSheet.ResourceBindings.FirstOrDefault(candidate =>
-                            string.Equals(candidate.BindingId, containerNode.SyncBindingId, StringComparison.Ordinal));
-                        if (binding != null)
-                        {
-                            binding.RuntimeResourceId = replacementId;
-                            binding.LastVerifiedAtUtc = DateTime.UtcNow;
-                        }
-                    }
-                }
+                ContainerReplacementRecovery.UpdateContainerIdentity(containerNode, containerId, replacementId);
                 await containerNode.RefreshDetailsAsync();
 
-                _dialogService.ShowMessage("볼륨 연결 완료!");
+                dialogService.ShowMessage(attach
+                    ? "볼륨 연결 완료!"
+                    : "마운트 연결 해제 및 컨테이너 재생성이 완료되었습니다.");
                 return true;
             }
             catch (Exception ex)
@@ -1279,16 +1300,42 @@ namespace DockerDiagram.ViewModels
                         containerNode.ParentSheet);
                 }
 
-                string backupMessage = keepBackup ? $"\n\n백업: {tempHostPath}" : string.Empty;
-                _dialogService.ShowMessage(
-                    $"오류 발생: {ex.GetBaseException().Message}{recovery.UserMessage}{backupMessage}");
+                string backupMessage = keepBackup && Directory.Exists(tempHostPath)
+                    ? $"\n\n백업: {tempHostPath}"
+                    : string.Empty;
+                if (keepBackup && originalRemoved && snapshotImageId != null)
+                    backupMessage += $"\n컨테이너 백업 이미지: {snapshotImageId}";
+                string errorPrefix = attach ? "오류 발생" : "해제 중 오류 발생";
+                dialogService.ShowMessage(
+                    $"{errorPrefix}: {ex.GetBaseException().Message}{recovery.UserMessage}{backupMessage}");
                 return false;
             }
             finally
             {
-                _dialogService.SetBusyCursor(false);
+                if (!originalRemoved)
+                    await ContainerReplacementRecovery.RemoveUnusedSnapshotAsync(
+                        containerService, containerId, snapshotImageId);
+                dialogService.SetBusyCursor(false);
                 if (!keepBackup)
                     ContainerReplacementRecovery.DeleteTemporaryDirectory(tempHostPath);
+            }
+        }
+
+        private static bool IsMatchingLegacyMount(string value, MountKind kind, string source, string target)
+        {
+            try
+            {
+                ContainerMountSpec parsed = ContainerMountParser.ParseLegacy(value);
+                StringComparison sourceComparison = source.Length >= 2 && source[1] == ':'
+                    ? StringComparison.OrdinalIgnoreCase
+                    : StringComparison.Ordinal;
+                return parsed.Kind == kind &&
+                       string.Equals(parsed.Source, source, sourceComparison) &&
+                       string.Equals(parsed.Target, target, StringComparison.Ordinal);
+            }
+            catch (FormatException)
+            {
+                return false;
             }
         }
     }

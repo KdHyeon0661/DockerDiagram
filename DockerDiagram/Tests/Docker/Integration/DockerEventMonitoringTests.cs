@@ -14,7 +14,7 @@ public sealed class DockerEventMonitoringTests
             ScriptedDockerApiServer.Json("""
                 {"Type":"container","Action":"start","Actor":{"ID":"container-1","Attributes":{"name":"web"}},"time":1710000000,"timeNano":1710000000000000000}
                 """));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerEngine);
         var progress = new RecordingProgress<Message>();
 
         await service.MonitorDockerEventsAsync(progress, CancellationToken.None);
@@ -33,14 +33,6 @@ public sealed class DockerEventMonitoringTests
         Assert.Contains("network", decoded, StringComparison.Ordinal);
         Assert.Contains("image", decoded, StringComparison.Ordinal);
     }
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerEngine,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
 
     private sealed class RecordingProgress<T> : IProgress<T>
     {

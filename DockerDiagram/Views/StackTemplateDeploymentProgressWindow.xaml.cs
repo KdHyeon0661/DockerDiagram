@@ -120,7 +120,7 @@ namespace DockerDiagram.Views
                 TriggerMessage = _cleanupTriggerMessage,
                 Items = _cleanupItems.Values
                     .OrderBy(item => item.CleanupOrder)
-                    .Select(CloneCleanupItem)
+                    .Select(item => item.CreateSnapshot())
                     .ToList()
             };
         }
@@ -203,7 +203,7 @@ namespace DockerDiagram.Views
                 item.ItemId,
                 out StackTemplateCleanupItemResult? previous);
             bool wasFinal = existed && previous!.Outcome != StackTemplateCleanupOutcome.Pending;
-            StackTemplateCleanupItemResult snapshot = CloneCleanupItem(item);
+            StackTemplateCleanupItemResult snapshot = item.CreateSnapshot();
             _cleanupItems[item.ItemId] = snapshot;
 
             var row = new CleanupResultRow(snapshot);
@@ -515,21 +515,6 @@ namespace DockerDiagram.Views
                 StackTemplateDeploymentStage.Canceled => "취소",
                 StackTemplateDeploymentStage.Failed => "실패",
                 _ => stage.ToString()
-            };
-
-        private static StackTemplateCleanupItemResult CloneCleanupItem(StackTemplateCleanupItemResult item) =>
-            new()
-            {
-                ItemId = item.ItemId,
-                ResourceKind = item.ResourceKind,
-                ResourceId = item.ResourceId,
-                ResourceName = item.ResourceName,
-                OwnershipResourceKey = item.OwnershipResourceKey,
-                CleanupOrder = item.CleanupOrder,
-                Outcome = item.Outcome,
-                Message = item.Message,
-                AttemptedAtUtc = item.AttemptedAtUtc,
-                AttemptAutomatically = item.AttemptAutomatically
             };
 
         public sealed class DeploymentStageRow : INotifyPropertyChanged

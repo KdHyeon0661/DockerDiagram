@@ -51,6 +51,9 @@ namespace DockerDiagram.Models
     /// </summary>
     public class DockerContainer : DockerNodeBase // DockerResource 대신 DockerNodeBase 상속!
     {
+        internal IReadOnlyList<ContainerMountSpec>? ObservedMounts { get; set; }
+        internal IReadOnlyList<DockerNetworkAttachment>? ObservedNetworks { get; set; }
+
         private string _image = string.Empty;
         public string Image { get => _image; set => SetProperty(ref _image, value); } // 컨테이너를 생성한 기반 이미지명
 
@@ -85,6 +88,8 @@ namespace DockerDiagram.Models
 
         public override NodeType Type => NodeType.Container; // override로 구현
     }
+
+    internal readonly record struct DockerNetworkAttachment(string Id, string Name);
 
     /// <summary>
     /// 도커 볼륨의 정보를 담는 모델 클래스입니다.
@@ -138,14 +143,17 @@ namespace DockerDiagram.Models
     public sealed class DockerComposeProject : ViewModelBase
     {
         private bool _isDetailsExpanded;
+        private List<DockerContainer> _containers = [];
+        private List<DockerVolume> _volumes = [];
+        private List<DockerNetworkGroup> _networks = [];
 
         public string Name { get; init; } = string.Empty;
         public string WorkingDirectory { get; init; } = string.Empty;
         public string ConfigFiles { get; init; } = string.Empty;
         public string Source { get; init; } = "Compose";
-        public List<DockerContainer> Containers { get; init; } = [];
-        public List<DockerVolume> Volumes { get; init; } = [];
-        public List<DockerNetworkGroup> Networks { get; init; } = [];
+        public List<DockerContainer> Containers { get => _containers; init => _containers = value; }
+        public List<DockerVolume> Volumes { get => _volumes; init => _volumes = value; }
+        public List<DockerNetworkGroup> Networks { get => _networks; init => _networks = value; }
         public int ResourceCount => Containers.Count + Volumes.Count + Networks.Count;
         public string SourceLabel => string.IsNullOrWhiteSpace(Source) ? "Project" : Source;
         public string IdentityKey => CreateIdentityKey(Source, Name, WorkingDirectory, ConfigFiles);
@@ -153,6 +161,17 @@ namespace DockerDiagram.Models
         {
             get => _isDetailsExpanded;
             set => SetProperty(ref _isDetailsExpanded, value);
+        }
+
+        internal void UpdateResources(
+            List<DockerContainer> containers, List<DockerVolume> volumes, List<DockerNetworkGroup> networks)
+        {
+            int previousCount = ResourceCount;
+            SetProperty(ref _containers, containers, nameof(Containers));
+            SetProperty(ref _volumes, volumes, nameof(Volumes));
+            SetProperty(ref _networks, networks, nameof(Networks));
+            if (ResourceCount != previousCount)
+                OnPropertyChanged(nameof(ResourceCount));
         }
 
         public static string CreateIdentityKey(

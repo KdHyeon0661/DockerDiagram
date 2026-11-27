@@ -29,7 +29,6 @@ namespace DockerDiagram.Diagram
             ComposeLayoutOptions? layoutOptions = null)
         {
             using IDisposable layoutUpdate = sheet.BeginLayoutUpdate();
-            NormalizeDisplayDependencyConnectors(sheet, serviceNodes, dependsOnByService);
             ComposeLayoutOptions options = layoutOptions ?? new ComposeLayoutOptions();
             ComposeLayoutGraph layoutGraph = ComposeLayoutGraphAnalyzer.Analyze(
                 sheet,
@@ -256,32 +255,6 @@ namespace DockerDiagram.Diagram
             ArrangeEmptyGroups(groups, arrangedItems, originX, originY, isHorizontal);
             FinalizePlacement(sheet, arrangedItems, groups, isHorizontal);
             sheet.UpdateGroupLayering();
-        }
-
-        private static void NormalizeDisplayDependencyConnectors(
-            SheetViewModel sheet,
-            IReadOnlyDictionary<string, NodeViewModel> serviceNodes,
-            IReadOnlyDictionary<string, List<string>> dependsOnByService)
-        {
-            foreach ((string dependentId, List<string> dependencyIds) in dependsOnByService)
-            {
-                if (!serviceNodes.TryGetValue(dependentId, out NodeViewModel? dependent)) continue;
-                foreach (string dependencyId in dependencyIds)
-                {
-                    if (!serviceNodes.TryGetValue(dependencyId, out NodeViewModel? dependency)) continue;
-                    ConnectorViewModel? connector = sheet.Connectors.FirstOrDefault(item =>
-                        item.RelationType == RelationType.Dependency &&
-                        ((ReferenceEquals(item.Source, dependent) && ReferenceEquals(item.Target, dependency)) ||
-                         (ReferenceEquals(item.Source, dependency) && ReferenceEquals(item.Target, dependent))));
-                    if (connector is null || ReferenceEquals(connector.Source, dependent)) continue;
-
-                    connector.UpdateConnection(
-                        dependent,
-                        PortDirection.Right,
-                        dependency,
-                        PortDirection.Left);
-                }
-            }
         }
 
         private static Dictionary<string, IReadOnlySet<string>> BuildDescendantMap(

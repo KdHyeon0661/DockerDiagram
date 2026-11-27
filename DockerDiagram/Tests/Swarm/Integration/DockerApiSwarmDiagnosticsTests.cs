@@ -45,7 +45,7 @@ public sealed class DockerApiSwarmDiagnosticsTests
                 ]
                 """),
             ScriptedDockerApiServer.Json(ManagerInfo()));
-        using var service = CreateService(server);
+        using var service = server.CreateService(RuntimeKind.DockerSwarm);
 
         SwarmTaskDiagnosticReport report = await service.GetSwarmTaskDiagnosticsAsync("service-1");
 
@@ -59,23 +59,12 @@ public sealed class DockerApiSwarmDiagnosticsTests
         Assert.Equal(SwarmTaskFailureCategory.ImagePullFailure, task.Category);
         Assert.StartsWith("/tasks?filters=", server.Requests[0].Target, StringComparison.Ordinal);
         Assert.Contains("service-1", Uri.UnescapeDataString(server.Requests[0].Target), StringComparison.Ordinal);
-        Assert.Equal(("GET", "/services/service-1"), RequestIdentity(server.Requests[1]));
-        Assert.Equal(("GET", "/nodes"), RequestIdentity(server.Requests[2]));
-        Assert.Equal(("GET", "/info"), RequestIdentity(server.Requests[3]));
+        Assert.Equal(("GET", "/services/service-1"), server.Requests[1].MethodAndTarget);
+        Assert.Equal(("GET", "/nodes"), server.Requests[2].MethodAndTarget);
+        Assert.Equal(("GET", "/info"), server.Requests[3].MethodAndTarget);
     }
 
     private static string ManagerInfo() => """
         {"Swarm":{"LocalNodeState":"active","ControlAvailable":true,"NodeID":"manager-1","NodeAddr":"10.0.0.1","Error":""}}
         """;
-
-    private static DockerApiService CreateService(ScriptedDockerApiServer server) =>
-        new(new ConnectionProfile
-        {
-            Type = EndpointType.DockerContext,
-            RuntimeKind = RuntimeKind.DockerSwarm,
-            DockerEndpoint = server.DockerEndpoint.ToString()
-        });
-
-    private static (string Method, string Target) RequestIdentity(ScriptedDockerApiServer.Request request) =>
-        (request.Method, request.Target);
 }
