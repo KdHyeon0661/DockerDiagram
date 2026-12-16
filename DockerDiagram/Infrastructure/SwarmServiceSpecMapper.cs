@@ -44,7 +44,6 @@ namespace DockerDiagram.Infrastructure
                 ["Mode"] = BuildMode(options),
                 ["UpdateConfig"] = BuildUpdatePolicy(options.UpdatePolicy, allowRollback: true),
                 ["RollbackConfig"] = BuildUpdatePolicy(options.RollbackPolicy, allowRollback: false),
-                ["Networks"] = BuildNetworks(options.Networks),
                 ["EndpointSpec"] = new JObject
                 {
                     ["Ports"] = BuildPorts(options.PublishedPorts)
@@ -72,7 +71,8 @@ namespace DockerDiagram.Infrastructure
             merged["Mode"] = BuildMode(options);
             merged["UpdateConfig"] = BuildUpdatePolicy(options.UpdatePolicy, allowRollback: true);
             merged["RollbackConfig"] = BuildUpdatePolicy(options.RollbackPolicy, allowRollback: false);
-            merged["Networks"] = BuildNetworks(options.Networks);
+            merged.Remove("Networks");
+            taskTemplate["Networks"] = BuildNetworks(options.Networks);
 
             JObject endpointSpec = GetOrCreateObject(merged, "EndpointSpec");
             endpointSpec["Ports"] = BuildPorts(options.PublishedPorts);
@@ -86,7 +86,8 @@ namespace DockerDiagram.Infrastructure
             return new JObject
             {
                 ["ContainerSpec"] = containerSpec,
-                ["RestartPolicy"] = BuildRestartPolicy(options.RestartPolicy)
+                ["RestartPolicy"] = BuildRestartPolicy(options.RestartPolicy),
+                ["Networks"] = BuildNetworks(options.Networks)
             };
         }
 

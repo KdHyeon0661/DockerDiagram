@@ -15,7 +15,7 @@ namespace DockerDiagram.Infrastructure
 
         public static string Protect(string? value)
         {
-            if (string.IsNullOrEmpty(value) || value.StartsWith(Prefix, StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(value))
                 return value ?? string.Empty;
 
             byte[] plainBytes = Encoding.UTF8.GetBytes(value);

@@ -17,11 +17,15 @@ namespace DockerDiagram
     {
         private const int MaxLogLines = 500;
 
-        private readonly List<string> _rawLogLines = [];
+        private readonly Queue<string> _rawLogLines = [];
         private readonly ObservableCollection<string> _visibleLogLines = [];
+        private readonly object _logQueueLock = new();
+        private readonly Queue<string> _pendingLogLines = [];
+        private string? _pendingLogSnapshot;
+        private bool _logFlushScheduled;
         private readonly IDialogService _dialogService;
         private NodeViewModel? _nodeVm;
-        private bool _isClosed;
+        private volatile bool _isClosed;
         private readonly DispatcherTimer _detailRefreshTimer;
         private int _detailRefreshInProgress;
         private bool _isLogPaused;
@@ -48,6 +52,7 @@ namespace DockerDiagram
             if (DataContext is NodeViewModel vm)
             {
                 _nodeVm = vm;
+                vm.BeginContainerDetailEditing();
                 DetailTabControl.SelectedIndex = vm.IsSwarmService
                     ? 0
                     : vm.IsKubernetesPod
@@ -56,7 +61,8 @@ namespace DockerDiagram
                             ? 2
                             : 3;
                 _nodeVm.PropertyChanged += NodeVm_PropertyChanged;
-                ReplaceLogs(vm.ContainerLogs);
+                LoadLogSnapshot(vm.ContainerLogs);
+                RenderVisibleLogs(txtLogSearch.Text);
                 _isLogStreamActive = true;
                 UpdateLogStreamStatus();
 
@@ -70,7 +76,12 @@ namespace DockerDiagram
 
         private void ContainerDetailWindow_Closed(object? sender, EventArgs e)
         {
-            _isClosed = true;
+            lock (_logQueueLock)
+            {
+                _isClosed = true;
+                _pendingLogLines.Clear();
+                _pendingLogSnapshot = null;
+            }
             _isLogStreamActive = false;
             if (txtLogStreamStatus != null)
                 txtLogStreamStatus.Text = "연결 종료";
@@ -89,6 +100,7 @@ namespace DockerDiagram
             {
                 _nodeVm.PropertyChanged -= NodeVm_PropertyChanged;
                 _nodeVm.StopLogStream();
+                _nodeVm.EndContainerDetailEditing();
                 if (!_nodeVm.IsSelected)
                     _nodeVm.StopMonitoring();
                 _nodeVm = null;
@@ -150,45 +162,81 @@ namespace DockerDiagram
         {
             if (_isClosed) return;
 
-            if (e.PropertyName == nameof(NodeViewModel.ContainerLogs) && sender is NodeViewModel vm)
+            if (e.PropertyName != nameof(NodeViewModel.ContainerLogs) || sender is not NodeViewModel vm)
+                return;
+
+            lock (_logQueueLock)
             {
-                Dispatcher.InvokeAsync(() =>
-                {
-                    if (!_isClosed) ReplaceLogs(vm.ContainerLogs);
-                });
+                if (_isClosed) return;
+                _pendingLogSnapshot = vm.ContainerLogs ?? string.Empty;
+                _pendingLogLines.Clear();
+                ScheduleLogFlush();
             }
         }
 
         private void OnLogChunkReceived(string logChunk)
         {
             if (_isClosed) return;
+            string[] lines = logChunk.Split(separator, StringSplitOptions.RemoveEmptyEntries);
+            if (lines.Length == 0) return;
 
-            Dispatcher.InvokeAsync(() =>
+            lock (_logQueueLock)
             {
                 if (_isClosed) return;
-
-                string searchTerm = txtLogSearch.Text;
-                var lines = logChunk.Split(separator, StringSplitOptions.RemoveEmptyEntries);
-
-                foreach (var line in lines)
+                for (int index = Math.Max(0, lines.Length - MaxLogLines); index < lines.Length; index++)
                 {
-                    _rawLogLines.Add(line);
-                    if (!_isLogPaused && MatchesSearch(line, searchTerm))
-                        _visibleLogLines.Add(line);
+                    _pendingLogLines.Enqueue(lines[index]);
+                    if (_pendingLogLines.Count > MaxLogLines) _pendingLogLines.Dequeue();
                 }
+                ScheduleLogFlush();
+            }
+        }
 
-                while (_rawLogLines.Count > MaxLogLines)
-                {
-                    string removedLine = _rawLogLines[0];
-                    _rawLogLines.RemoveAt(0);
+        private void ScheduleLogFlush()
+        {
+            if (_logFlushScheduled) return;
+            _logFlushScheduled = true;
+            Dispatcher.InvokeAsync(FlushLogUpdates, DispatcherPriority.Background);
+        }
 
-                    if (!_isLogPaused && MatchesSearch(removedLine, searchTerm) && _visibleLogLines.Count > 0)
-                        _visibleLogLines.RemoveAt(0);
-                }
+        private void FlushLogUpdates()
+        {
+            string? snapshot;
+            string[] lines;
+            lock (_logQueueLock)
+            {
+                if (_isClosed) return;
+                snapshot = _pendingLogSnapshot;
+                _pendingLogSnapshot = null;
+                lines = _pendingLogLines.ToArray();
+                _pendingLogLines.Clear();
+                _logFlushScheduled = false;
+            }
 
-                if (!_isLogPaused && chkAutoScroll.IsChecked == true && _visibleLogLines.Count > 0)
-                    lstLogs.ScrollIntoView(_visibleLogLines[^1]);
-            });
+            string searchTerm = txtLogSearch.Text;
+            if (snapshot != null)
+            {
+                LoadLogSnapshot(snapshot);
+                if (_isLogPaused) RenderVisibleLogs(searchTerm);
+            }
+
+            bool appendVisible = !_isLogPaused && snapshot == null;
+            while (_rawLogLines.Count + lines.Length > MaxLogLines)
+            {
+                string removed = _rawLogLines.Dequeue();
+                if (appendVisible && MatchesSearch(removed, searchTerm) && _visibleLogLines.Count > 0)
+                    _visibleLogLines.RemoveAt(0);
+            }
+
+            foreach (string line in lines)
+            {
+                _rawLogLines.Enqueue(line);
+                if (appendVisible && MatchesSearch(line, searchTerm)) _visibleLogLines.Add(line);
+            }
+
+            if (_isLogPaused) return;
+            if (snapshot != null) RenderVisibleLogs(searchTerm);
+            else ScrollLogsToEnd();
         }
 
         private async System.Threading.Tasks.Task ObserveLogStreamAsync(NodeViewModel vm)
@@ -207,7 +255,7 @@ namespace DockerDiagram
 
         private static readonly char[] separator = new[] { '\r', '\n' };
 
-        private void ReplaceLogs(string? logs)
+        private void LoadLogSnapshot(string? logs)
         {
             _rawLogLines.Clear();
 
@@ -216,10 +264,8 @@ namespace DockerDiagram
                 var lines = logs.Split(separator, StringSplitOptions.RemoveEmptyEntries);
                 int first = Math.Max(0, lines.Length - MaxLogLines);
                 for (int index = first; index < lines.Length; index++)
-                    _rawLogLines.Add(lines[index]);
+                    _rawLogLines.Enqueue(lines[index]);
             }
-
-            RenderVisibleLogs(txtLogSearch.Text);
         }
 
         private void TxtLogSearch_TextChanged(object sender, TextChangedEventArgs e)
@@ -262,6 +308,11 @@ namespace DockerDiagram
                     _visibleLogLines.Add(line);
             }
 
+            ScrollLogsToEnd();
+        }
+
+        private void ScrollLogsToEnd()
+        {
             if (chkAutoScroll.IsChecked == true && _visibleLogLines.Count > 0)
                 lstLogs.ScrollIntoView(_visibleLogLines[^1]);
         }

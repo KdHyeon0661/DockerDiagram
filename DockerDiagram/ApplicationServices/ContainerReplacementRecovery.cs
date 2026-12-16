@@ -19,6 +19,30 @@ namespace DockerDiagram.ApplicationServices
     /// </summary>
     internal static class ContainerReplacementRecovery
     {
+        internal const string SnapshotRepository = "dockerdiagram-recreate-snapshot";
+        private const string SnapshotReferenceLabel = "com.dockerdiagram.snapshot-ref";
+        private const string SnapshotDesignImageLabel = "com.dockerdiagram.snapshot-design-image";
+
+        internal static string? FindManagedSnapshot(string? image, IEnumerable<KeyValuePair<string, string>>? labels) =>
+            image?.StartsWith(SnapshotRepository + ":", StringComparison.Ordinal) == true &&
+            labels?.Any(pair => pair.Key == SnapshotReferenceLabel && pair.Value == image) == true
+                ? image
+                : null;
+
+        internal static string GetDesignImage(string? runtimeImage, IEnumerable<KeyValuePair<string, string>>? labels)
+        {
+            string? designImage = FindManagedSnapshot(runtimeImage, labels) != null
+                ? labels?.FirstOrDefault(pair => pair.Key == SnapshotDesignImageLabel).Value
+                : null;
+            return string.IsNullOrWhiteSpace(designImage) ? runtimeImage ?? string.Empty : designImage;
+        }
+
+        internal static void SetSnapshotLabels(IDictionary<string, string> labels, string reference, string designImage)
+        {
+            labels[SnapshotReferenceLabel] = reference;
+            labels[SnapshotDesignImageLabel] = designImage;
+        }
+
         public static async Task<string> CaptureWritableLayerAsync(
             IContainerService containerService,
             string containerId,
@@ -29,11 +53,10 @@ namespace DockerDiagram.ApplicationServices
                 throw new InvalidOperationException("컨테이너 재생성에 필요한 inspect 설정이 없습니다.");
             _ = DockerNetworkSafety.ResolveRecreationMode(inspect);
 
-            const string repository = "dockerdiagram-recreate-snapshot";
             string tag = $"mount-{Guid.NewGuid():N}";
             string imageId = await containerService.CommitContainerAsync(
                 containerId,
-                repository,
+                SnapshotRepository,
                 tag,
                 "DockerDiagram mount reconfiguration",
                 "DockerDiagram",
@@ -42,7 +65,11 @@ namespace DockerDiagram.ApplicationServices
             if (string.IsNullOrWhiteSpace(imageId))
                 throw new InvalidOperationException("컨테이너의 변경 내용을 이미지로 보존하지 못했습니다.");
 
-            inspect.Config.Image = $"{repository}:{tag}";
+            string designImage = GetDesignImage(inspect.Config.Image, inspect.Config.Labels);
+            string reference = $"{SnapshotRepository}:{tag}";
+            inspect.Config.Labels ??= new Dictionary<string, string>();
+            SetSnapshotLabels(inspect.Config.Labels, reference, designImage);
+            inspect.Config.Image = reference;
             return imageId;
         }
 

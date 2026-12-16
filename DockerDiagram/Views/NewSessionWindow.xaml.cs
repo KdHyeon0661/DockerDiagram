@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using DockerDiagram.Contracts;
+using DockerDiagram.Infrastructure;
 using DockerDiagram.Models;
 using DockerDiagram.ViewModels;
 
@@ -21,7 +22,31 @@ namespace DockerDiagram.Views
         }
 
         private void OpenLocalDocker_Click(object sender, RoutedEventArgs e) => OpenLocalRuntime(RuntimeKind.DockerEngine);
-        private void OpenLocalKubernetes_Click(object sender, RoutedEventArgs e) => OpenLocalRuntime(RuntimeKind.Kubernetes);
+        private async void OpenLocalKubernetes_Click(object sender, RoutedEventArgs e)
+        {
+            IsEnabled = false;
+            try
+            {
+                ConnectionProfile profile = await DockerApiService.ReadCurrentKubernetesProfileAsync();
+                OpenKubernetesWorkspace(profile);
+            }
+            catch (Exception ex)
+            {
+                _dialogService.ShowError(ex.GetBaseException().Message, "Kubernetes");
+            }
+            finally { IsEnabled = true; }
+        }
+
+        private void OpenOfflineKubernetes_Click(object sender, RoutedEventArgs e) =>
+            OpenKubernetesWorkspace(new ConnectionProfile { Name = "Kubernetes 설계", RuntimeKind = RuntimeKind.Kubernetes });
+
+        private void OpenKubernetesWorkspace(ConnectionProfile profile)
+        {
+            var workspace = _mainVm.SheetManager.AddWorkspace(
+                profile, new DockerApiService(profile), activate: false);
+            _mainVm.SheetManager.EnterWorkspace(workspace);
+            DialogResult = true;
+        }
         private async void OpenLocalSwarm_Click(object sender, RoutedEventArgs e) => await OpenValidatedLocalSwarmAsync();
         private void ConfigureLocalSwarm_Click(object sender, RoutedEventArgs e) => OpenLocalSwarmSetup();
         private void OpenRemoteDocker_Click(object sender, RoutedEventArgs e) => OpenSshSession(RuntimeKind.DockerEngine);
@@ -36,7 +61,7 @@ namespace DockerDiagram.Views
                 return;
             }
 
-            var workspace = _mainVm.SheetManager.CreateRuntimeWorkspace(sourceWorkspace, runtimeKind, activate: true);
+            var workspace = _mainVm.SheetManager.CreateRuntimeWorkspace(sourceWorkspace, runtimeKind, activate: false);
             _mainVm.SheetManager.EnterWorkspace(workspace);
             DialogResult = true;
         }

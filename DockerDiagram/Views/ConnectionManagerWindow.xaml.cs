@@ -48,6 +48,56 @@ namespace DockerDiagram.Views
             ConnectionGrid.Items.Refresh();
         }
 
+        private async void ReconnectWorkspace_Click(object sender, RoutedEventArgs e)
+        {
+            if (SelectedWorkspace is not { CanReconnect: true } workspace)
+                return;
+
+            if (workspace.RequiresSshConnection)
+            {
+                var dialog = new SshConnectionDialog(_mainVm, _dialogService, workspace) { Owner = this };
+                dialog.ShowDialog();
+                SyncNameBox();
+                return;
+            }
+
+            ConnectionProfile target = workspace.Profile.CopyForRuntime(workspace.Profile.ProfileId, workspace.RuntimeKind);
+            target.RequiresRuntimeAttachment = false;
+            if (target.Type == EndpointType.DockerContext && target.DockerTlsEnabled)
+            {
+                string? folder = _dialogService.ShowOpenFolderDialog("Docker TLS 인증서 폴더 선택 (cert.pem, key.pem, ca.pem)");
+                if (string.IsNullOrWhiteSpace(folder)) return;
+
+                target.DockerTlsCertPath = System.IO.Path.Combine(folder, "cert.pem");
+                target.DockerTlsKeyPath = System.IO.Path.Combine(folder, "key.pem");
+                string caPath = System.IO.Path.Combine(folder, "ca.pem");
+                target.DockerTlsCaPath = System.IO.File.Exists(caPath) ? caPath : null;
+                target.DockerContextName = null;
+            }
+            else if (target.Type == EndpointType.DockerContext)
+            {
+                // API와 CLI 모두 저장된 주소에서 확인한 같은 Docker를 사용합니다.
+                target.DockerContextName = null;
+            }
+
+            if (!_dialogService.ShowConfirm(
+                    $"'{workspace.DisplayName}' 워크스페이스를 {target.DockerEndpoint ?? "로컬 Docker"}에 연결하시겠습니까?",
+                    "Docker 연결 확인"))
+                return;
+
+            try
+            {
+                using var verified = new DockerApiService(target);
+                await verified.VerifyConnectionAsync(_mainVm.LifetimeToken);
+                _mainVm.SheetManager.BindRestoredDockerConnection(workspace, verified);
+                await _mainVm.RefreshRuntimeResourcesAsync();
+            }
+            catch (Exception ex)
+            {
+                _dialogService.ShowError($"Docker에 다시 연결하지 못했습니다.\n{ex.GetBaseException().Message}", "연결 실패");
+            }
+        }
+
         private void Remove_Click(object sender, RoutedEventArgs e)
         {
             var workspace = SelectedWorkspace;
@@ -156,7 +206,16 @@ namespace DockerDiagram.Views
             }
         }
 
-        private async void OpenContextWorkspace_Click(object sender, RoutedEventArgs e)
+        private async void OpenContextWorkspace_Click(object sender, RoutedEventArgs e) =>
+            await OpenContextWorkspaceAsync(null);
+
+        private async void AttachContextWorkspace_Click(object sender, RoutedEventArgs e)
+        {
+            if (SelectedWorkspace is { CanAttachDockerContext: true } workspace)
+                await OpenContextWorkspaceAsync(workspace);
+        }
+
+        private async System.Threading.Tasks.Task OpenContextWorkspaceAsync(ConnectionWorkspaceViewModel? workspace)
         {
             var context = SelectedContext;
             if (context == null)
@@ -179,6 +238,17 @@ namespace DockerDiagram.Views
             {
                 DockerContextStatusText.Text = $"{context.Name} 작업 공간을 여는 중...";
                 profile = await CreateProfileFromContextAsync(context);
+                if (workspace != null)
+                {
+                    if (profile.Type != EndpointType.DockerContext)
+                        throw new InvalidOperationException("SSH 연결은 앱 연결 탭에서 직접 다시 연결해 주세요.");
+                    if (!_dialogService.ShowConfirm(
+                            $"'{workspace.DisplayName}' 워크스페이스를 '{context.Name}'의 Docker에 연결하시겠습니까?\n{profile.DockerEndpoint}",
+                            "Docker 연결 확인"))
+                        return;
+                    profile.RuntimeKind = workspace.RuntimeKind;
+                }
+
                 service = _mainVm.DockerServiceFactory.Create(profile);
 
                 if (!await service.PingAsync())
@@ -187,8 +257,20 @@ namespace DockerDiagram.Views
                     return;
                 }
 
-                _mainVm.SheetManager.AddWorkspace(profile, service, activate: true, createInitialSheet: true);
-                connectionHandled = true;
+                if (workspace != null)
+                {
+                    if (service is not DockerApiService verified)
+                        throw new InvalidOperationException("Docker 연결을 작업 공간에 인계받을 수 없습니다.");
+                    _mainVm.SheetManager.BindRestoredDockerConnection(workspace, verified);
+                    connectionHandled = true;
+                    if (!_mainVm.DockerServiceFactory.Release(verified))
+                        verified.Dispose();
+                }
+                else
+                {
+                    _mainVm.SheetManager.AddWorkspace(profile, service, activate: true, createInitialSheet: true);
+                    connectionHandled = true;
+                }
                 ConnectionGrid.Items.Refresh();
                 DockerContextStatusText.Text = $"작업 공간을 열었습니다: {context.Name}";
                 _dialogService.ShowInfo($"'{context.Name}' context를 앱 워크스페이스로 열었습니다.", "Docker Context");
@@ -249,14 +331,14 @@ namespace DockerDiagram.Views
                     throw new InvalidOperationException("SSH key file selection was cancelled.");
                 }
 
-                var username = string.IsNullOrWhiteSpace(endpointUri.UserInfo) ? "root" : endpointUri.UserInfo;
-                var host = endpointUri.Host;
-                var sshPort = endpointUri.Port > 0 ? endpointUri.Port : 22;
+                var (host, sshPort, username) = await SshTunnelManager.ResolveContextTargetAsync(
+                    endpointUri, _mainVm.LifetimeToken);
                 var remoteSocketPath = endpointUri.AbsolutePath.Length > 1
                     ? Uri.UnescapeDataString(endpointUri.AbsolutePath)
                     : SshTunnelManager.DefaultRemoteDockerSocketPath;
-                var localPort = await SshTunnelManager.GetOrStartTunnelAsync(
-                    host, sshPort, username, keyPath, remoteSocketPath, _dialogService);
+                remoteSocketPath = SshTunnelManager.NormalizeRemoteDockerSocketPath(remoteSocketPath);
+                var tunnel = await SshTunnelManager.GetOrStartTunnelAsync(
+                    host, sshPort, username, keyPath, remoteSocketPath, _dialogService, _mainVm.LifetimeToken);
 
                 return new ConnectionProfile
                 {
@@ -265,7 +347,7 @@ namespace DockerDiagram.Views
                     HostIp = host,
                     SshUsername = username,
                     SshPort = sshPort,
-                    LocalTunnelPort = localPort,
+                    SshTunnel = tunnel,
                     SshKeyFilePath = keyPath,
                     RemoteDockerSocketPath = remoteSocketPath
                 };
@@ -296,18 +378,14 @@ namespace DockerDiagram.Views
 
         private void CleanupFailedContextService(ConnectionProfile profile, IDockerService? service)
         {
-            if (profile.Type == EndpointType.SshRemote && !string.IsNullOrWhiteSpace(profile.HostIp))
+            try
             {
-                SshTunnelManager.ReleaseTunnel(
-                    profile.HostIp,
-                    profile.SshPort,
-                    profile.SshUsername ?? "root",
-                    profile.RemoteDockerSocketPath);
+                if (service != null && !_mainVm.DockerServiceFactory.Release(service))
+                    service.Dispose();
             }
-
-            if (service != null && !_mainVm.DockerServiceFactory.Release(service))
+            finally
             {
-                service.Dispose();
+                profile.SshTunnel?.Dispose();
             }
         }
 

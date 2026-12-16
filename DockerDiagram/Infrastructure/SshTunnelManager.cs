@@ -1,37 +1,27 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
+using DockerDiagram.Models;
 
 namespace DockerDiagram.Infrastructure
 {
-    public sealed class TunnelInfo
+    public static partial class SshTunnelManager
     {
-        private string _recentError = string.Empty;
-
-        public required Process Process { get; init; }
-        public int LocalPort { get; init; }
-        public int ReferenceCount { get; set; }
-        public string RecentError
-        {
-            get => Volatile.Read(ref _recentError);
-            set => Volatile.Write(ref _recentError, value ?? string.Empty);
-        }
-
-        internal Task? ErrorReaderTask { get; set; }
-    }
-
-    public static class SshTunnelManager
-    {
-        public const string DefaultRemoteDockerSocketPath = "/var/run/docker.sock";
-        private static readonly TimeSpan TunnelStartupPollInterval = TimeSpan.FromMilliseconds(100);
-        private static readonly ConcurrentDictionary<string, TunnelSlot> ActiveTunnels =
-            new(StringComparer.OrdinalIgnoreCase);
+        public const string DefaultRemoteDockerSocketPath = ConnectionProfile.DefaultRemoteDockerSocketPath;
+        private static readonly ConcurrentDictionary<ConnectionKey, TunnelSlot> ActiveTunnels = new();
         private static readonly CancellationTokenSource Shutdown = new();
+        private static readonly object PortLock = new();
+        private static readonly HashSet<int> AssignedPorts = [];
+        private static readonly string TrustedHostDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DockerDiagram", "ssh-known-hosts");
         private static int _closing;
 
         static SshTunnelManager()
@@ -39,158 +29,126 @@ namespace DockerDiagram.Infrastructure
             AppDomain.CurrentDomain.ProcessExit += (_, _) => CloseAllTunnels();
         }
 
-        public static async Task<int> GetOrStartTunnelAsync(
-            string hostIp,
-            int sshPort,
-            string username,
-            string keyFilePath,
-            string? remoteDockerSocketPath,
-            IDialogService dialogService,
-            CancellationToken cancellationToken = default)
+        internal sealed class TunnelLease : IDisposable
         {
-            ValidateConnectionArguments(hostIp, sshPort, username, keyFilePath);
-            ArgumentNullException.ThrowIfNull(dialogService);
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _closing) != 0, typeof(SshTunnelManager));
+            private Action? _release;
+            private readonly Tunnel _tunnel;
 
-            string socketPath = NormalizeRemoteDockerSocketPath(remoteDockerSocketPath);
-            string connectionKey = BuildConnectionKey(hostIp, sshPort, username, socketPath);
-            TunnelSlot slot = ActiveTunnels.GetOrAdd(connectionKey, _ => new TunnelSlot());
-
-            using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                Shutdown.Token);
-            CancellationToken token = linkedCancellation.Token;
-
-            await slot.Gate.WaitAsync(token).ConfigureAwait(false);
-            Process? processToCleanup = null;
-            try
+            internal TunnelLease(Tunnel tunnel, Action release)
             {
-                ObjectDisposedException.ThrowIf(Volatile.Read(ref _closing) != 0, typeof(SshTunnelManager));
+                _tunnel = tunnel;
+                _release = release;
+            }
 
-                if (slot.Tunnel is { } existingTunnel)
+            internal int LocalPort => _tunnel.LocalPort;
+            internal bool IsAlive => Volatile.Read(ref _release) != null && IsProcessAlive(_tunnel.Process);
+            internal string RecentError => _tunnel.RecentError;
+
+            public void Dispose() => Interlocked.Exchange(ref _release, null)?.Invoke();
+        }
+
+        internal sealed class Tunnel(Process process, int localPort)
+        {
+            internal Process Process { get; } = process;
+            internal int LocalPort { get; } = localPort;
+            internal int ReferenceCount { get; set; }
+            internal volatile string RecentError = string.Empty;
+        }
+
+        private readonly record struct ConnectionKey(string Host, int Port, string User, string KeyPath,
+            string SocketPath, string? ConfigPath, string TrustDirectory);
+
+        private sealed class UnknownHostKeyException(string fingerprint) : Exception
+        {
+            internal string Fingerprint { get; } = fingerprint;
+        }
+
+        private sealed class TunnelSlot
+        {
+            internal SemaphoreSlim Gate { get; } = new(1, 1);
+            internal Tunnel? Current { get; set; }
+        }
+
+        internal static async Task<TunnelLease> GetOrStartTunnelAsync(
+            string host, int port, string user, string keyPath, string? remoteSocketPath,
+            IDialogService dialogs, CancellationToken cancellationToken = default, string? sshConfigFile = null,
+            string? trustedHostDirectory = null)
+        {
+            keyPath = ConnectionProfile.NormalizeSshKeyPath(keyPath);
+            ValidateDestination(host, port, user);
+            if (!File.Exists(keyPath))
+                throw new ArgumentException("SSH 개인 키 파일을 찾을 수 없습니다.", nameof(keyPath));
+            ArgumentNullException.ThrowIfNull(dialogs);
+
+            string socketPath = NormalizeRemoteDockerSocketPath(remoteSocketPath);
+            string trustDirectory = Path.GetFullPath(trustedHostDirectory ?? TrustedHostDirectory);
+            var key = new ConnectionKey(host.ToUpperInvariant(), port, user, keyPath.ToUpperInvariant(), socketPath,
+                sshConfigFile == null ? null : Path.GetFullPath(sshConfigFile).ToUpperInvariant(),
+                trustDirectory.ToUpperInvariant());
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Shutdown.Token);
+            CancellationToken token = linked.Token;
+
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                TunnelSlot slot = ActiveTunnels.GetOrAdd(key, _ => new TunnelSlot());
+                await slot.Gate.WaitAsync(token).ConfigureAwait(false);
+                try
                 {
-                    if (IsProcessAlive(existingTunnel.Process))
+                    if (!ActiveTunnels.TryGetValue(key, out TunnelSlot? currentSlot) || !ReferenceEquals(slot, currentSlot))
+                        continue;
+
+                    token.ThrowIfCancellationRequested();
+                    if (slot.Current is { } previous && !IsProcessAlive(previous.Process))
                     {
-                        existingTunnel.ReferenceCount++;
-                        return existingTunnel.LocalPort;
+                        slot.Current = null;
+                        StopAndDispose(previous.Process);
                     }
 
-                    slot.Tunnel = null;
-                    StopAndDisposeSafely(existingTunnel.Process, "종료된 SSH 터널 정리 실패");
+                    slot.Current ??= await StartTunnelAsync(host, port, user, keyPath, socketPath, dialogs,
+                        sshConfigFile, trustDirectory, token).ConfigureAwait(false);
+                    Tunnel tunnel = slot.Current;
+                    if (token.IsCancellationRequested)
+                    {
+                        if (tunnel.ReferenceCount == 0)
+                        {
+                            slot.Current = null;
+                            StopAndDispose(tunnel.Process);
+                        }
+                        token.ThrowIfCancellationRequested();
+                    }
+
+                    tunnel.ReferenceCount++;
+                    return new TunnelLease(tunnel, () => _ = ReleaseAsync(key, slot, tunnel));
                 }
-
-                int localPort = GetAvailablePort(23750);
-                ProcessStartInfo startInfo = CreateStartInfo(
-                    hostIp,
-                    sshPort,
-                    username,
-                    keyFilePath,
-                    socketPath,
-                    localPort);
-
-                Process process = Process.Start(startInfo)
-                    ?? throw new InvalidOperationException("SSH 프로세스를 시작할 수 없습니다.");
-                processToCleanup = process;
-                slot.PendingProcess = process;
-
-                var startupFailure = new TaskCompletionSource(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-                var tunnel = new TunnelInfo
+                catch
                 {
-                    Process = process,
-                    LocalPort = localPort,
-                    ReferenceCount = 1
-                };
-                int isPrompting = 0;
-                tunnel.ErrorReaderTask = MonitorSshErrorsAsync(
-                    process,
-                    tunnel,
-                    startupFailure,
-                    dialogService,
-                    hostIp,
-                    () => Volatile.Write(ref isPrompting, 1),
-                    () => Volatile.Write(ref isPrompting, 0),
-                    token);
-
-                int elapsedMilliseconds = 0;
-                while (elapsedMilliseconds < 3000)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (startupFailure.Task.IsCompleted)
-                        await startupFailure.Task.ConfigureAwait(false);
-                    if (process.HasExited)
-                        throw new InvalidOperationException(BuildSshFailureMessage(tunnel.RecentError));
-
-                    await Task.Delay(TunnelStartupPollInterval, token).ConfigureAwait(false);
-                    if (Volatile.Read(ref isPrompting) == 0)
-                        elapsedMilliseconds += (int)TunnelStartupPollInterval.TotalMilliseconds;
+                    if (slot.Current == null)
+                        ActiveTunnels.TryRemove(new KeyValuePair<ConnectionKey, TunnelSlot>(key, slot));
+                    throw;
                 }
-
-                // 이후 stderr 감시 오류가 이미 반환된 시작 작업의 TCS에
-                // 관찰되지 않은 예외를 남기지 않도록 시작 단계를 닫습니다.
-                if (!startupFailure.TrySetResult())
-                    await startupFailure.Task.ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                ObjectDisposedException.ThrowIf(
-                    Volatile.Read(ref _closing) != 0,
-                    typeof(SshTunnelManager));
-                slot.Tunnel = tunnel;
-                slot.PendingProcess = null;
-                processToCleanup = null;
-                return localPort;
+                finally
+                {
+                    slot.Gate.Release();
+                }
             }
-            catch
+        }
+
+        private static async Task ReleaseAsync(ConnectionKey key, TunnelSlot slot, Tunnel tunnel)
+        {
+            await slot.Gate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                if (slot.Tunnel == null)
-                    TryRemoveSlot(connectionKey, slot);
-                throw;
+                if (!ReferenceEquals(slot.Current, tunnel) || --tunnel.ReferenceCount > 0)
+                    return;
+
+                slot.Current = null;
+                ActiveTunnels.TryRemove(new KeyValuePair<ConnectionKey, TunnelSlot>(key, slot));
+                StopAndDispose(tunnel.Process);
             }
             finally
             {
-                slot.PendingProcess = null;
-                if (processToCleanup != null)
-                    StopAndDisposeSafely(processToCleanup, "실패한 SSH 터널 프로세스 정리 실패");
                 slot.Gate.Release();
-            }
-        }
-
-        public static string GetRecentTunnelError(
-            string hostIp,
-            int sshPort,
-            string username,
-            string? remoteDockerSocketPath)
-        {
-            string socketPath = NormalizeRemoteDockerSocketPath(remoteDockerSocketPath);
-            string connectionKey = BuildConnectionKey(hostIp, sshPort, username, socketPath);
-            return ActiveTunnels.TryGetValue(connectionKey, out TunnelSlot? slot)
-                ? slot.Tunnel?.RecentError ?? string.Empty
-                : string.Empty;
-        }
-
-        /// <summary>
-        /// Releases a lease without synchronously waiting on the UI thread.
-        /// </summary>
-        public static void ReleaseTunnel(
-            string hostIp,
-            int sshPort,
-            string username,
-            string? remoteDockerSocketPath)
-        {
-            string socketPath = NormalizeRemoteDockerSocketPath(remoteDockerSocketPath);
-            string connectionKey = BuildConnectionKey(hostIp, sshPort, username, socketPath);
-            if (!ActiveTunnels.TryGetValue(connectionKey, out TunnelSlot? slot))
-                return;
-
-            Task releaseTask = ReleaseTunnelCoreAsync(connectionKey, slot);
-            if (!releaseTask.IsCompletedSuccessfully)
-            {
-                _ = releaseTask.ContinueWith(
-                    task => AppLog.Error(
-                        "SSH 터널 참조 해제 중 오류가 발생했습니다.",
-                        task.Exception?.GetBaseException() ?? new InvalidOperationException("알 수 없는 SSH 터널 해제 오류")),
-                    default,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
             }
         }
 
@@ -200,16 +158,74 @@ namespace DockerDiagram.Infrastructure
                 return;
 
             Shutdown.Cancel();
-            KeyValuePair<string, TunnelSlot>[] slots = ActiveTunnels.ToArray();
-            ActiveTunnels.Clear();
-
-            foreach ((_, TunnelSlot slot) in slots)
+            foreach ((ConnectionKey key, TunnelSlot slot) in ActiveTunnels.ToArray())
             {
-                Process? process = slot.Tunnel?.Process ?? slot.PendingProcess;
-                if (process != null)
-                    StopAndDisposeSafely(process, "애플리케이션 종료 중 SSH 터널 정리 실패");
-                slot.Tunnel = null;
-                slot.PendingProcess = null;
+                slot.Gate.Wait();
+                try
+                {
+                    ActiveTunnels.TryRemove(new KeyValuePair<ConnectionKey, TunnelSlot>(key, slot));
+                    if (slot.Current is { } tunnel)
+                    {
+                        slot.Current = null;
+                        StopAndDispose(tunnel.Process);
+                    }
+                }
+                finally
+                {
+                    slot.Gate.Release();
+                }
+            }
+        }
+
+        internal static async Task<(string Host, int Port, string User)> ResolveContextTargetAsync(
+            Uri endpoint, CancellationToken cancellationToken, string? sshConfigFile = null)
+        {
+            string host = endpoint.IdnHost;
+            string? user = string.IsNullOrEmpty(endpoint.UserInfo) ? null : Uri.UnescapeDataString(endpoint.UserInfo);
+            int? port = endpoint.Port == -1 ? null : endpoint.Port;
+            ValidateDestination(host, port, user);
+            if (port is int explicitPort && user != null)
+                return (host, explicitPort, user);
+
+            ProcessStartInfo startInfo = CreateStartInfo(sshConfigFile);
+            startInfo.RedirectStandardOutput = true;
+            startInfo.ArgumentList.Add("-G");
+            AddDestination(startInfo.ArgumentList, host, port, user);
+
+            using Process process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("OpenSSH 설정을 조회할 수 없습니다.");
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                Task<string> output = process.StandardOutput.ReadToEndAsync(timeout.Token);
+                Task<string> errors = process.StandardError.ReadToEndAsync(timeout.Token);
+                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                string configuration = await output.ConfigureAwait(false);
+                string detail = await errors.ConfigureAwait(false);
+                if (process.ExitCode != 0)
+                    throw new InvalidOperationException($"OpenSSH 설정을 조회할 수 없습니다.\n{detail.Trim()}");
+
+                foreach (string entry in configuration.Split('\n', StringSplitOptions.TrimEntries))
+                {
+                    if (user == null && entry.StartsWith("user ", StringComparison.Ordinal))
+                        user = entry[5..];
+                    if (port == null && entry.StartsWith("port ", StringComparison.Ordinal) &&
+                        int.TryParse(entry.AsSpan(5), NumberStyles.None, CultureInfo.InvariantCulture, out int configuredPort))
+                        port = configuredPort;
+                }
+                if (user == null || port == null)
+                    throw new InvalidOperationException("OpenSSH 설정에서 사용자 또는 포트를 확인할 수 없습니다.");
+                ValidateDestination(host, port, user);
+                return (host, port.Value, user);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("OpenSSH 설정 조회 시간이 초과되었습니다.");
+            }
+            finally
+            {
+                StopProcess(process);
             }
         }
 
@@ -227,270 +243,364 @@ namespace DockerDiagram.Infrastructure
             return socketPath;
         }
 
-        internal static bool IsProcessAlive(Process process)
-        {
-            try
-            {
-                return !process.HasExited;
-            }
-            catch (ObjectDisposedException)
-            {
-                return false;
-            }
-            catch (InvalidOperationException)
-            {
-                return false;
-            }
-        }
-
         internal static IReadOnlyList<string> BuildOpenSshArguments(
-            string hostIp,
-            int sshPort,
-            string username,
-            string keyFilePath,
-            string remoteDockerSocketPath,
-            int localPort) =>
-        [
-            "-i", keyFilePath,
-            "-p", sshPort.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "-N",
-            "-T",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=2",
-            "-L", $"{localPort}:{remoteDockerSocketPath}",
-            $"{username}@{hostIp}"
-        ];
-
-        private static async Task ReleaseTunnelCoreAsync(string connectionKey, TunnelSlot slot)
+            string host, int port, string user, string keyPath, string socketPath, int localPort)
         {
-            await slot.Gate.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                TunnelInfo? tunnel = slot.Tunnel;
-                if (tunnel == null)
-                    return;
-
-                tunnel.ReferenceCount--;
-                if (tunnel.ReferenceCount > 0)
-                    return;
-
-                slot.Tunnel = null;
-                TryRemoveSlot(connectionKey, slot);
-                StopAndDisposeSafely(tunnel.Process, "SSH 터널 프로세스 종료 실패");
-            }
-            finally
-            {
-                slot.Gate.Release();
-            }
+            List<string> arguments =
+            [
+                "-i", keyPath,
+                "-N", "-T",
+                "-o", "LogLevel=DEBUG1",
+                "-o", "FingerprintHash=sha256",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "IdentitiesOnly=yes",
+                "-o", "PreferredAuthentications=publickey",
+                "-o", "ControlPath=none",
+                "-o", "ForkAfterAuthentication=no",
+                "-o", "PermitLocalCommand=no",
+                "-o", "GatewayPorts=no",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=2",
+                "-L", $"127.0.0.1:{localPort}:{socketPath}"
+            ];
+            AddDestination(arguments, host, port, user);
+            return arguments;
         }
 
-        private static ProcessStartInfo CreateStartInfo(
-            string hostIp,
-            int sshPort,
-            string username,
-            string keyFilePath,
-            string socketPath,
-            int localPort)
+        private static void AddDestination(IList<string> arguments, string host, int? port, string? user)
         {
-            var startInfo = new ProcessStartInfo
+            if (port is int value)
             {
-                FileName = "ssh",
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                RedirectStandardInput = true,
-                RedirectStandardError = true,
-                RedirectStandardOutput = false
-            };
-
-            foreach (string argument in BuildOpenSshArguments(
-                         hostIp,
-                         sshPort,
-                         username,
-                         keyFilePath,
-                         socketPath,
-                         localPort))
-            {
-                startInfo.ArgumentList.Add(argument);
+                arguments.Add("-p");
+                arguments.Add(value.ToString(CultureInfo.InvariantCulture));
             }
-
-            return startInfo;
+            if (user != null)
+            {
+                arguments.Add("-l");
+                arguments.Add(user);
+            }
+            arguments.Add("--");
+            arguments.Add(host);
         }
 
-        private static async Task MonitorSshErrorsAsync(
-            Process process,
-            TunnelInfo tunnel,
-            TaskCompletionSource startupFailure,
-            IDialogService dialogService,
-            string hostIp,
-            Action promptStarted,
-            Action promptCompleted,
+        private static async Task<Tunnel> StartTunnelAsync(string host, int port, string user, string keyPath,
+            string socketPath, IDialogService dialogs, string? config, string trustedHostDirectory,
             CancellationToken cancellationToken)
         {
             try
             {
-                char[] buffer = new char[1024];
-                var captured = new StringBuilder();
-
-                while (true)
+                return await OpenTunnelAsync(host, port, user, keyPath, socketPath, config, null, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (UnknownHostKeyException unknown)
+            {
+                string hostId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{host.ToUpperInvariant()}:{port}")));
+                string trustedHostFile = Path.Combine(trustedHostDirectory, hostId);
+                if (!File.Exists(trustedHostFile))
                 {
-                    int count = await process.StandardError.ReadAsync(
-                        buffer.AsMemory(),
-                        cancellationToken).ConfigureAwait(false);
-                    if (count == 0)
-                        return;
+                    await TrustHostAsync(host, port, user, config, unknown.Fingerprint, trustedHostFile,
+                        dialogs, cancellationToken).ConfigureAwait(false);
+                }
 
-                    captured.Append(buffer, 0, count);
-                    string output = captured.ToString();
-                    tunnel.RecentError = output.Length > 4096 ? output[^4096..] : output;
-
-                    if (output.Contains("yes/no", StringComparison.OrdinalIgnoreCase) ||
-                        output.Contains("continue connecting", StringComparison.OrdinalIgnoreCase))
-                    {
-                        promptStarted();
-                        try
-                        {
-                            bool trusted = await dialogService.InvokeOnUiThreadAsync(() =>
-                                dialogService.ShowHostKeyConfirm(hostIp, output.Trim()));
-                            await process.StandardInput.WriteLineAsync(trusted ? "yes" : "no")
-                                .ConfigureAwait(false);
-                            await process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
-                            captured.Clear();
-
-                            if (!trusted)
-                            {
-                                StopProcess(process);
-                                startupFailure.TrySetException(
-                                    new InvalidOperationException("사용자가 안전하지 않은 서버 연결을 취소했습니다."));
-                                return;
-                            }
-                        }
-                        finally
-                        {
-                            promptCompleted();
-                        }
-                    }
-                    else if (output.Contains("password:", StringComparison.OrdinalIgnoreCase) ||
-                             output.Contains("passphrase", StringComparison.OrdinalIgnoreCase))
-                    {
-                        StopProcess(process);
-                        startupFailure.TrySetException(new InvalidOperationException(
-                            "키 파일 인증에 실패했습니다. 비밀번호 접속은 지원하지 않습니다."));
-                        return;
-                    }
+                try
+                {
+                    return await OpenTunnelAsync(host, port, user, keyPath, socketPath, config, trustedHostFile, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (UnknownHostKeyException)
+                {
+                    throw new InvalidOperationException("저장된 호스트 키와 접속 대상이 일치하지 않습니다. SSH 설정을 확인해 주세요.");
                 }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        }
+
+        private static async Task TrustHostAsync(string host, int port, string user, string? config,
+            string fingerprint, string trustedHostFile, IDialogService dialogs, CancellationToken cancellationToken)
+        {
+            string candidateFile = Path.GetTempFileName();
+            try
             {
-                startupFailure.TrySetCanceled(cancellationToken);
+                // 개인 키 인증 전에 OpenSSH가 실제로 받은 공개 호스트 키를 임시 파일에서 확인합니다.
+                ProcessStartInfo startInfo = CreateStartInfo(config);
+                string[] probeOptions =
+                [
+                    "-N", "-T",
+                    "-o", "BatchMode=yes",
+                    "-o", "PreferredAuthentications=none",
+                    "-o", "PubkeyAuthentication=no",
+                    "-o", "ControlPath=none",
+                    "-o", "ClearAllForwardings=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", "UpdateHostKeys=no",
+                    "-o", "CheckHostIP=no",
+                    "-o", "ConnectTimeout=10",
+                    "-o", KnownHostsOption(candidateFile)
+                ];
+                foreach (string option in probeOptions)
+                    startInfo.ArgumentList.Add(option);
+                AddDestination(startInfo.ArgumentList, host, port, user);
+
+                using Process probe = Process.Start(startInfo)
+                    ?? throw new InvalidOperationException("OpenSSH 호스트 키를 확인할 수 없습니다.");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(12));
+                try
+                {
+                    var diagnostics = probe.StandardError.ReadToEndAsync(timeout.Token);
+                    await probe.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                    await diagnostics.ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException("SSH 호스트 키 확인 시간이 초과되었습니다.");
+                }
+                finally
+                {
+                    StopProcess(probe);
+                }
+
+                string entry = (await File.ReadAllTextAsync(candidateFile, cancellationToken).ConfigureAwait(false)).Trim();
+                string[] parts = entry.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (entry.IndexOfAny(['\r', '\n']) >= 0 || parts.Length != 3 ||
+                    !MatchesFingerprint(parts[2], fingerprint))
+                {
+                    throw new InvalidOperationException("SSH 호스트 키를 확인하지 못했거나 확인 중 키가 바뀌었습니다.");
+                }
+
+                bool trusted = await dialogs.InvokeOnUiThreadAsync(() =>
+                    dialogs.ShowHostKeyConfirm($"{host}:{port}", $"{parts[1]} {fingerprint}"))
+                    .WaitAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!trusted)
+                    throw new InvalidOperationException("사용자가 SSH 호스트 키를 신뢰하지 않았습니다.");
+
+                Directory.CreateDirectory(Path.GetDirectoryName(trustedHostFile)!);
+                string newEntry = $"{trustedHostFile}.{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    await File.WriteAllTextAsync(newEntry, entry + "\n", cancellationToken).ConfigureAwait(false);
+                    File.Move(newEntry, trustedHostFile);
+                }
+                catch (IOException) when (File.Exists(trustedHostFile))
+                {
+                    // 다른 연결이 먼저 저장했으면 이번 연결도 OpenSSH의 엄격한 키 확인을 거칩니다.
+                }
+                finally
+                {
+                    File.Delete(newEntry);
+                }
+            }
+            finally
+            {
+                File.Delete(candidateFile);
+            }
+        }
+
+        private static bool MatchesFingerprint(string key, string fingerprint)
+        {
+            try
+            {
+                string hash = Convert.ToBase64String(SHA256.HashData(Convert.FromBase64String(key))).TrimEnd('=');
+                return string.Equals($"SHA256:{hash}", fingerprint, StringComparison.Ordinal);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
+        private static string KnownHostsOption(string path) => $"UserKnownHostsFile=\"{path.Replace('\\', '/')}\"";
+
+        private static async Task<Tunnel> OpenTunnelAsync(string host, int port, string user, string keyPath,
+            string socketPath, string? config, string? trustedHostFile, CancellationToken cancellationToken)
+        {
+            int localPort = GetUnusedPort();
+            ProcessStartInfo startInfo = CreateStartInfo(config);
+            if (trustedHostFile != null)
+            {
+                startInfo.ArgumentList.Add("-o");
+                startInfo.ArgumentList.Add(KnownHostsOption(trustedHostFile));
+                startInfo.ArgumentList.Add("-o");
+                startInfo.ArgumentList.Add("UpdateHostKeys=no");
+            }
+            foreach (string argument in BuildOpenSshArguments(host, port, user, keyPath, socketPath, localPort))
+                startInfo.ArgumentList.Add(argument);
+
+            Process process = Process.Start(startInfo)
+                ?? throw new InvalidOperationException("SSH 프로세스를 시작할 수 없습니다.");
+            var tunnel = new Tunnel(process, localPort);
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(25));
+            _ = MonitorSshAsync(tunnel, ready, keyPath);
+            try
+            {
+                await ready.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+                if (!IsProcessAlive(process))
+                    throw new InvalidOperationException(BuildSshFailureMessage(tunnel.RecentError));
+                return tunnel;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                StopAndDispose(process);
+                throw new TimeoutException($"SSH 인증 및 포트 연결 시간이 초과되었습니다.\n{tunnel.RecentError}");
+            }
+            catch
+            {
+                StopAndDispose(process);
+                throw;
+            }
+        }
+
+        private static async Task MonitorSshAsync(Tunnel tunnel, TaskCompletionSource ready, string keyPath)
+        {
+            bool selectedKeyAccepted = false;
+            bool authenticated = false;
+            string? hostFingerprint = null;
+            try
+            {
+                while (await tunnel.Process.StandardError.ReadLineAsync().ConfigureAwait(false) is { } line)
+                {
+                    if (!line.StartsWith("debug", StringComparison.Ordinal))
+                    {
+                        string recent = $"{tunnel.RecentError}\n{line}".Trim();
+                        tunnel.RecentError = recent.Length > 4096 ? recent[^4096..] : recent;
+                    }
+
+                    if (ready.Task.IsCompleted)
+                        continue;
+
+                    Match accepted = AcceptedKeyPattern().Match(line);
+                    if (accepted.Success)
+                    {
+                        string acceptedPath = accepted.Groups["path"].Value;
+                        selectedKeyAccepted =
+                            string.Equals(ConnectionProfile.NormalizeSshKeyPath(acceptedPath), keyPath, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(ConnectionProfile.NormalizeSshKeyPath(acceptedPath), keyPath + "-cert.pub", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if ((line.StartsWith("Authenticated to ", StringComparison.Ordinal) &&
+                        line.EndsWith("using \"publickey\".", StringComparison.Ordinal)) ||
+                        line == "debug1: Authentication succeeded (publickey).")
+                    {
+                        authenticated = true;
+                    }
+                    else if (line == "debug1: Entering interactive session." && authenticated)
+                    {
+                        if (selectedKeyAccepted)
+                            ready.TrySetResult();
+                        else
+                            ready.TrySetException(new InvalidOperationException(
+                                "SSH 서버가 선택한 키를 사용해 인증하지 않았습니다. 선택한 개인 키와 서버의 등록된 공개 키를 확인해 주세요."));
+                    }
+                    else if (line.StartsWith("debug1: Server host key: ", StringComparison.Ordinal))
+                    {
+                        int fingerprintStart = line.LastIndexOf(" SHA256:", StringComparison.Ordinal);
+                        if (fingerprintStart >= 0)
+                            hostFingerprint = line[(fingerprintStart + 1)..];
+                    }
+                    else if (hostFingerprint != null && line.StartsWith("No ", StringComparison.Ordinal) &&
+                        line.EndsWith("and you have requested strict checking.", StringComparison.Ordinal))
+                    {
+                        ready.TrySetException(new UnknownHostKeyException(hostFingerprint));
+                    }
+                }
+
+                ready.TrySetException(new InvalidOperationException(BuildSshFailureMessage(tunnel.RecentError)));
             }
             catch (Exception ex)
             {
-                if (!startupFailure.TrySetException(ex))
+                if (!ready.TrySetException(ex) && IsProcessAlive(tunnel.Process))
                     AppLog.Warning("실행 중인 SSH 터널의 오류 스트림 감시가 중단되었습니다.", ex);
             }
         }
 
-        private static void StopAndDisposeSafely(Process process, string diagnosticMessage)
+        [GeneratedRegex(@"^debug1: Server accepts key: (?<path>.+) [^ ]+ SHA256:[^ ]+(?: .*)?$", RegexOptions.CultureInvariant)]
+        private static partial Regex AcceptedKeyPattern();
+
+        private static ProcessStartInfo CreateStartInfo(string? config)
         {
-            try
+            var startInfo = new ProcessStartInfo("ssh")
             {
-                StopProcess(process);
-            }
-            catch (Exception ex)
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardError = true
+            };
+            if (config != null)
             {
-                AppLog.Warning(diagnosticMessage, ex);
+                startInfo.ArgumentList.Add("-F");
+                startInfo.ArgumentList.Add(config);
             }
-            finally
-            {
-                process.Dispose();
-            }
+            return startInfo;
+        }
+
+        private static bool IsProcessAlive(Process process)
+        {
+            try { return !process.HasExited; }
+            catch (InvalidOperationException) { return false; }
+        }
+
+        private static void StopAndDispose(Process process)
+        {
+            try { StopProcess(process); }
+            catch (Exception ex) { AppLog.Warning("SSH 프로세스 종료 실패", ex); }
+            finally { process.Dispose(); }
         }
 
         private static void StopProcess(Process process)
         {
-            if (process.HasExited)
-                return;
-
-            process.Kill(entireProcessTree: true);
-            process.WaitForExit(2000);
-        }
-
-        private static void ValidateConnectionArguments(
-            string hostIp,
-            int sshPort,
-            string username,
-            string keyFilePath)
-        {
-            if (string.IsNullOrWhiteSpace(hostIp))
-                throw new ArgumentException("SSH 호스트가 필요합니다.", nameof(hostIp));
-            if (hostIp.StartsWith('-') || hostIp.Any(char.IsWhiteSpace) ||
-                hostIp.IndexOfAny(['\r', '\n', '\0', '@']) >= 0)
-                throw new ArgumentException("SSH 호스트 형식이 올바르지 않습니다.", nameof(hostIp));
-            if (sshPort is < 1 or > 65535)
-                throw new ArgumentOutOfRangeException(nameof(sshPort), "SSH 포트는 1~65535 사이여야 합니다.");
-            if (string.IsNullOrWhiteSpace(username))
-                throw new ArgumentException("SSH 사용자 이름이 필요합니다.", nameof(username));
-            if (username.StartsWith('-') || username.Any(char.IsWhiteSpace) ||
-                username.IndexOfAny(['\r', '\n', '\0', '@']) >= 0)
+            if (!IsProcessAlive(process)) return;
+            try
             {
-                throw new ArgumentException("SSH 사용자 이름 형식이 올바르지 않습니다.", nameof(username));
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(2000);
             }
-            if (string.IsNullOrWhiteSpace(keyFilePath) || !File.Exists(keyFilePath))
-                throw new FileNotFoundException("SSH 키 파일을 찾을 수 없습니다.", keyFilePath);
+            catch (InvalidOperationException) when (!IsProcessAlive(process)) { }
         }
 
-        private static string BuildConnectionKey(
-            string hostIp,
-            int sshPort,
-            string username,
-            string socketPath) =>
-            $"{username.Trim()}@{hostIp.Trim()}:{sshPort}|{socketPath}";
-
-        private static bool TryRemoveSlot(string connectionKey, TunnelSlot slot) =>
-            ((ICollection<KeyValuePair<string, TunnelSlot>>)ActiveTunnels).Remove(
-                new KeyValuePair<string, TunnelSlot>(connectionKey, slot));
-
-        private static string BuildSshFailureMessage(string recentError)
+        private static void ValidateDestination(string host, int? port, string? user)
         {
-            if (recentError.Contains("Permission denied", StringComparison.OrdinalIgnoreCase))
-                return $"SSH 인증이 거부되었습니다. 계정과 키 파일 권한을 확인해 주세요.\n{recentError.Trim()}";
-            if (recentError.Contains("Could not resolve hostname", StringComparison.OrdinalIgnoreCase))
-                return $"SSH 호스트 주소를 찾을 수 없습니다.\n{recentError.Trim()}";
-            if (recentError.Contains("Connection refused", StringComparison.OrdinalIgnoreCase) ||
-                recentError.Contains("Connection timed out", StringComparison.OrdinalIgnoreCase))
-            {
-                return $"SSH 서버에 연결할 수 없습니다. 호스트와 포트를 확인해 주세요.\n{recentError.Trim()}";
-            }
-
-            return string.IsNullOrWhiteSpace(recentError)
-                ? "SSH 연결이 거부되었거나 터널 생성에 실패했습니다. 키 파일과 권한을 확인해 주세요."
-                : $"SSH 터널 생성에 실패했습니다.\n{recentError.Trim()}";
+            if (!IsValidDestinationPart(host) && !IPAddress.TryParse(host, out _))
+                throw new ArgumentException("SSH 호스트 형식이 올바르지 않습니다.", nameof(host));
+            if (port is < 1 or > 65535)
+                throw new ArgumentOutOfRangeException(nameof(port), "SSH 포트는 1~65535 사이여야 합니다.");
+            if (user != null && !IsValidDestinationPart(user))
+                throw new ArgumentException("SSH 사용자 이름 형식이 올바르지 않습니다.", nameof(user));
         }
 
-        private static int GetAvailablePort(int startingPort)
+        private static bool IsValidDestinationPart(string value) =>
+            !string.IsNullOrWhiteSpace(value) && !value.StartsWith('-') && !value.Any(char.IsWhiteSpace) &&
+            value.IndexOfAny(['\0', '@', '/', '\\', ':']) < 0;
+
+        private static int GetUnusedPort()
         {
-            for (int port = Math.Clamp(startingPort, 1, 65535); port <= 65535; port++)
+            lock (PortLock)
             {
-                try
+                // 이전 Docker 클라이언트가 살아 있어도 다른 터널로 요청이 가지 않게 합니다.
+                for (int port = 23750; port <= 65535; port++)
                 {
-                    using var listener = new TcpListener(IPAddress.Loopback, port);
-                    listener.Start();
-                    return port;
-                }
-                catch (SocketException)
-                {
+                    if (AssignedPorts.Contains(port))
+                        continue;
+                    try
+                    {
+                        using var listener = new TcpListener(IPAddress.Loopback, port);
+                        listener.Server.ExclusiveAddressUse = true;
+                        listener.Start();
+                        AssignedPorts.Add(port);
+                        return port;
+                    }
+                    catch (SocketException) { }
                 }
             }
 
-            throw new InvalidOperationException("SSH 터널에 사용할 수 있는 로컬 포트를 찾지 못했습니다.");
+            throw new InvalidOperationException("SSH 터널에 사용할 수 있는 로컬 포트가 없습니다.");
         }
 
-        private sealed class TunnelSlot
-        {
-            public SemaphoreSlim Gate { get; } = new(1, 1);
-            public TunnelInfo? Tunnel { get; set; }
-            public Process? PendingProcess { get; set; }
-        }
+        private static string BuildSshFailureMessage(string detail) =>
+            string.IsNullOrWhiteSpace(detail)
+                ? "SSH 연결이 종료되었습니다. 호스트, 포트 및 키 파일을 확인해 주세요."
+                : $"SSH 연결을 시작할 수 없습니다.\n{detail}";
     }
 }

@@ -129,21 +129,21 @@ namespace DockerDiagram.Diagram
 
             string[] serviceIds = orderedServiceIds
                 .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Distinct(StringComparer.Ordinal)
                 .ToArray();
             var serviceOrder = serviceIds
                 .Select((id, index) => (id, index))
                 .ToDictionary(
                     item => item.id,
                     item => item.index,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var serviceComponents = serviceIds.ToDictionary(
                 id => id,
                 id => componentByService is not null &&
                       componentByService.TryGetValue(id, out int component)
                     ? component
                     : 0,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             foreach (string serviceId in serviceIds)
             {
                 if (!rankByService.ContainsKey(serviceId))
@@ -156,7 +156,7 @@ namespace DockerDiagram.Diagram
 
             var volumes = inputVolumes
                 .Where(volume => !string.IsNullOrWhiteSpace(volume.Id))
-                .GroupBy(volume => volume.Id, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(volume => volume.Id, StringComparer.Ordinal)
                 .Select(group => group.First())
                 .ToDictionary(
                     volume => volume.Id,
@@ -166,17 +166,17 @@ namespace DockerDiagram.Diagram
                         Math.Max(1, volume.BreadthSize),
                         volume.OwnerIds
                             .Where(serviceOrder.ContainsKey)
-                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .Distinct(StringComparer.Ordinal)
                             .ToArray()),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var primaryOwnerByVolume =
-                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, string>(StringComparer.Ordinal);
             var anchorRankByVolume =
-                new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, int>(StringComparer.Ordinal);
             var volumeIdsByOwner = serviceIds.ToDictionary(
                 id => id,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             var orphanVolumeIds = new List<string>();
 
             foreach (ComposeVolumeLayoutItem volume in volumes.Values)
@@ -200,14 +200,14 @@ namespace DockerDiagram.Diagram
                 inlineVolumeIds ?? volumes.Values
                     .Where(volume => volume.OwnerIds.Count > 0)
                     .Select(volume => volume.Id),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             inlineIds.IntersectWith(primaryOwnerByVolume.Keys);
 
             double breadthGap = Math.Max(0, volumeBreadthGap);
             var reservedBreadth = serviceIds.ToDictionary(
                 id => id,
                 id => Math.Max(1, serviceBreadthSizes[id]),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             foreach (IGrouping<int, string> component in serviceIds.GroupBy(
                          id => serviceComponents[id]))
             {
@@ -215,7 +215,7 @@ namespace DockerDiagram.Diagram
                 string[] componentVolumeIds = primaryOwnerByVolume
                     .Where(pair =>
                         inlineIds.Contains(pair.Key) &&
-                        componentServiceIds.Contains(pair.Value, StringComparer.OrdinalIgnoreCase))
+                        componentServiceIds.Contains(pair.Value, StringComparer.Ordinal))
                     .Select(pair => pair.Key)
                     .ToArray();
                 if (componentVolumeIds.Length == 0) continue;
@@ -246,7 +246,7 @@ namespace DockerDiagram.Diagram
                 volumeIdsByOwner.ToDictionary(
                     pair => pair.Key,
                     pair => (IReadOnlyList<string>)pair.Value.ToArray(),
-                    StringComparer.OrdinalIgnoreCase),
+                    StringComparer.Ordinal),
                 orphanVolumeIds.ToArray(),
                 reservedBreadth,
                 inlineIds,
@@ -270,7 +270,7 @@ namespace DockerDiagram.Diagram
 
             var services = inputServices
                 .Where(service => !string.IsNullOrWhiteSpace(service.Id))
-                .GroupBy(service => service.Id, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(service => service.Id, StringComparer.Ordinal)
                 .Select(group => group.First())
                 .ToDictionary(
                     service => service.Id,
@@ -281,7 +281,7 @@ namespace DockerDiagram.Diagram
                         service.Breadth,
                         Math.Max(1, service.DepthSize),
                         Math.Max(1, service.BreadthSize)),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             foreach (string serviceId in plan.ReservedBreadthByService.Keys)
             {
                 if (!services.ContainsKey(serviceId))
@@ -352,7 +352,7 @@ namespace DockerDiagram.Diagram
             }
 
             var servicePositions =
-                new Dictionary<string, ComposeVolumeAxisPosition>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, ComposeVolumeAxisPosition>(StringComparer.Ordinal);
             foreach (ComposeVolumeServiceSlot service in services.Values)
             {
                 servicePositions[service.Id] = new ComposeVolumeAxisPosition(
@@ -408,8 +408,8 @@ namespace DockerDiagram.Diagram
             }
 
             var volumePositions =
-                new Dictionary<string, ComposeVolumeAxisPosition>(StringComparer.OrdinalIgnoreCase);
-            var laneByVolume = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, ComposeVolumeAxisPosition>(StringComparer.Ordinal);
+            var laneByVolume = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (IGrouping<(int Component, int Rank), VolumeCandidate> laneGroup in
                      placedCandidates.GroupBy(candidate => (
                          plan.ComponentByService[candidate.OwnerId],
@@ -461,8 +461,8 @@ namespace DockerDiagram.Diagram
                 depthShiftByRank,
                 requiredDepthGapByRank,
                 laneByVolume,
-                new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase),
+                new HashSet<string>(StringComparer.Ordinal),
+                new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal),
                 breadthStart,
                 breadthEnd);
         }
@@ -488,12 +488,12 @@ namespace DockerDiagram.Diagram
 
             var services = inputServices
                 .Where(service => !string.IsNullOrWhiteSpace(service.Id))
-                .GroupBy(service => service.Id, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(service => service.Id, StringComparer.Ordinal)
                 .Select(group => group.First())
                 .ToDictionary(
                     service => service.Id,
                     service => service,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var regions = inputRegions
                 .Where(region => !string.IsNullOrWhiteSpace(region.Id))
                 .Select(region => new ComposeVolumeNetworkRegion(
@@ -504,7 +504,7 @@ namespace DockerDiagram.Diagram
                     Math.Max(1, region.BreadthSize),
                     region.MemberIds
                         .Where(services.ContainsKey)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Distinct(StringComparer.Ordinal)
                         .ToArray()))
                 .Where(region => region.MemberIds.Count > 0)
                 .ToArray();
@@ -513,33 +513,37 @@ namespace DockerDiagram.Diagram
 
             var volumePositions = new Dictionary<string, ComposeVolumeAxisPosition>(
                 currentLayout.VolumePositions,
-                StringComparer.OrdinalIgnoreCase);
-            var externalVolumeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
+            var externalVolumeIds = new HashSet<string>(StringComparer.Ordinal);
+            var regionIndicesByService = regions
+                .SelectMany((region, index) => region.MemberIds.Select(member => (member, index)))
+                .ToLookup(entry => entry.member, entry => entry.index, StringComparer.Ordinal);
             var internalNetworkIdsByVolume =
-                new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             var relatedRegionIdsByExternalVolume =
-                new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
             foreach ((string volumeId, ComposeVolumeLayoutItem volume) in plan.Volumes)
             {
                 string[] ownerIds = volume.OwnerIds
                     .Where(services.ContainsKey)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Distinct(StringComparer.Ordinal)
                     .ToArray();
                 if (ownerIds.Length == 0)
                 {
                     continue;
                 }
 
-                ComposeVolumeNetworkRegion[] relatedOwnerRegions = regions
-                    .Where(region => ownerIds.Any(ownerId => region.MemberIds.Contains(
-                        ownerId,
-                        StringComparer.OrdinalIgnoreCase)))
+                ComposeVolumeNetworkRegion[] relatedOwnerRegions = ownerIds
+                    .SelectMany(ownerId => regionIndicesByService[ownerId])
+                    .Distinct()
+                    .Order()
+                    .Select(index => regions[index])
                     .ToArray();
                 if (relatedOwnerRegions.Length == 0) continue;
                 relatedRegionIdsByExternalVolume[volumeId] = relatedOwnerRegions
                     .Select(region => region.Id)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+                    .Distinct(StringComparer.Ordinal)
+                    .OrderBy(id => id, StringComparer.Ordinal)
                     .ToArray();
 
                 if (!plan.InlineVolumeIds.Contains(volumeId) ||
@@ -551,22 +555,19 @@ namespace DockerDiagram.Diagram
                 }
 
                 var requiredRegions = new Dictionary<string, ComposeVolumeNetworkRegion>(
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
                 bool everyNetworkOwnerHasSharedDescendantRegion = true;
                 foreach (string ownerId in ownerIds)
                 {
-                    ComposeVolumeNetworkRegion[] ownerRegions = relatedOwnerRegions
-                        .Where(region => region.MemberIds.Contains(
-                            ownerId,
-                            StringComparer.OrdinalIgnoreCase))
-                        .ToArray();
-                    if (ownerRegions.Length == 0) continue;
+                    IEnumerable<int> ownerRegions = regionIndicesByService[ownerId];
+                    if (!ownerRegions.Any()) continue;
 
                     IReadOnlySet<string> descendants =
                         descendantIdsByService.TryGetValue(ownerId, out IReadOnlySet<string>? found)
                             ? found
-                            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            : new HashSet<string>(StringComparer.Ordinal);
                     ComposeVolumeNetworkRegion[] sharedDescendantRegions = ownerRegions
+                        .Select(index => regions[index])
                         .Where(region => region.MemberIds.Any(descendants.Contains))
                         .ToArray();
                     if (sharedDescendantRegions.Length == 0)
@@ -590,7 +591,7 @@ namespace DockerDiagram.Diagram
                 }
 
                 internalNetworkIdsByVolume[volumeId] = requiredRegions.Keys
-                    .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(id => id, StringComparer.Ordinal)
                     .ToArray();
             }
 
@@ -639,10 +640,10 @@ namespace DockerDiagram.Diagram
             var occupiedShelves = new List<ComposeVolumeNetworkRegion>();
             var servicePositions = new Dictionary<string, ComposeVolumeAxisPosition>(
                 currentLayout.ServicePositions,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             var laneByVolume = new Dictionary<string, int>(
                 currentLayout.LaneByVolume,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             double safeExternalGap = Math.Max(0, externalGap);
             double corridorPadding = Math.Max(28, Math.Min(60, safeExternalGap * 0.30));
             double externalStairStep = Math.Max(30, Math.Min(55, safeExternalGap * 0.35));
@@ -650,13 +651,13 @@ namespace DockerDiagram.Diagram
             {
                 string[] shelfRegionIds = shelfGroup
                     .SelectMany(item => item.RegionIds)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Distinct(StringComparer.Ordinal)
                     .ToArray();
                 ComposeVolumeNetworkRegion shelfBounds = shelfRegionIds.Length == 0
                     ? UnionRegions(regions)
                     : UnionRegions(regions.Where(region => shelfRegionIds.Contains(
                         region.Id,
-                        StringComparer.OrdinalIgnoreCase)));
+                        StringComparer.Ordinal)));
                 var volumeGroups = shelfGroup
                     .GroupBy(item => item.AnchorRank)
                     .OrderBy(group => group.Key)
@@ -677,7 +678,7 @@ namespace DockerDiagram.Diagram
                                 .Select(ownerId => plan.ServiceOrder[ownerId])
                                 .DefaultIfEmpty(int.MaxValue)
                                 .Min())
-                            .ThenBy(id => id, StringComparer.OrdinalIgnoreCase)
+                            .ThenBy(id => id, StringComparer.Ordinal)
                             .ToArray();
                         double depthSize = volumeIds
                             .Select((id, index) =>
@@ -697,7 +698,7 @@ namespace DockerDiagram.Diagram
                 foreach (var volumeGroup in volumeGroups)
                 {
                     var groupDepthByVolume = new Dictionary<string, double>(
-                        StringComparer.OrdinalIgnoreCase);
+                        StringComparer.Ordinal);
                     for (int volumeIndex = 0;
                          volumeIndex < volumeGroup.VolumeIds.Length;
                          volumeIndex++)
@@ -858,7 +859,7 @@ namespace DockerDiagram.Diagram
             }
 
             var stableComponentByRoot = new Dictionary<int, int>();
-            var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var result = new Dictionary<string, int>(StringComparer.Ordinal);
             int nextComponent = 0;
             for (int index = 0; index < regions.Length; index++)
             {

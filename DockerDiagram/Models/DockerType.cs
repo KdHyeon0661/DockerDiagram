@@ -52,6 +52,7 @@ namespace DockerDiagram.Models
     public class DockerContainer : DockerNodeBase // DockerResource 대신 DockerNodeBase 상속!
     {
         internal IReadOnlyList<ContainerMountSpec>? ObservedMounts { get; set; }
+        internal IReadOnlyList<Docker.DotNet.Models.MountPoint>? ObservedVolumeMounts { get; init; }
         internal IReadOnlyList<DockerNetworkAttachment>? ObservedNetworks { get; set; }
 
         private string _image = string.Empty;
@@ -96,6 +97,7 @@ namespace DockerDiagram.Models
     /// </summary>
     public class DockerVolume : DockerNodeBase // DockerResource 대신 DockerNodeBase 상속!
     {
+        public string RuntimeVersion { get; init; } = string.Empty;
         private string _driver = "local";
         public string Driver { get => _driver; set => SetProperty(ref _driver, value); }
 
@@ -179,22 +181,54 @@ namespace DockerDiagram.Models
             string? name,
             string? workingDirectory,
             string? configFiles)
+            => CreateIdentityKey(source, name, workingDirectory, configFiles, preserveOrder: true, legacyCasing: false);
+
+        internal string LegacyIdentityKey => CreateIdentityKey(Source, Name, WorkingDirectory, ConfigFiles,
+            preserveOrder: false, legacyCasing: true);
+
+        internal string PreviousOrderedIdentityKey => CreateIdentityKey(Source, Name, WorkingDirectory, ConfigFiles,
+            preserveOrder: true, legacyCasing: true);
+
+        private static string CreateIdentityKey(
+            string? source,
+            string? name,
+            string? workingDirectory,
+            string? configFiles,
+            bool preserveOrder,
+            bool legacyCasing)
         {
-            static string Normalize(string? value) =>
+            static string NormalizeLegacy(string? value) =>
                 (value ?? string.Empty).Trim().Replace('\\', '/').TrimEnd('/').ToUpperInvariant();
 
-            string normalizedConfigs = string.Join(",",
-                (configFiles ?? string.Empty)
-                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                    .Select(Normalize)
-                    .OrderBy(value => value, StringComparer.Ordinal));
+            string directory = (workingDirectory ?? string.Empty).Trim();
+            string[] files = (configFiles ?? string.Empty)
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            bool windowsDirectory = IsWindowsPath(directory);
+            string NormalizePath(string path) => legacyCasing || IsWindowsPath(path) ||
+                (windowsDirectory && !path.StartsWith('/')) ? NormalizeLegacy(path) : path.TrimEnd('/');
+
+            string[] normalizedConfigs = files.Select(NormalizePath).ToArray();
+            if (!preserveOrder)
+                Array.Sort(normalizedConfigs, StringComparer.Ordinal);
+            string orderedConfigs = string.Join(",", normalizedConfigs);
+            if (preserveOrder && normalizedConfigs.Length > 1)
+                orderedConfigs = "\u001F" + orderedConfigs; // A saved unordered key cannot prove the file order.
+
+            // Give case-sensitive paths a separate namespace from older folded keys.
+            if (!legacyCasing && ((!windowsDirectory && directory.Length > 0) ||
+                files.Any(path => !IsWindowsPath(path) && (!windowsDirectory || path.StartsWith('/')))))
+                orderedConfigs = "case-sensitive\u001F" + orderedConfigs;
 
             return string.Join("\u001F",
-                Normalize(string.IsNullOrWhiteSpace(source) ? "Compose" : source),
-                Normalize(name),
-                Normalize(workingDirectory),
-                normalizedConfigs);
+                NormalizeLegacy(string.IsNullOrWhiteSpace(source) ? "Compose" : source),
+                NormalizeLegacy(name),
+                NormalizePath(directory),
+                orderedConfigs);
         }
+
+        private static bool IsWindowsPath(string path) =>
+            path.Length >= 2 && ((char.IsAsciiLetter(path[0]) && path[1] == ':') ||
+                path.StartsWith(@"\\", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal));
     }
 
     public sealed class DockerSwarmTask
@@ -211,6 +245,11 @@ namespace DockerDiagram.Models
         public string StatusColor { get; init; } = StatusColors.Unknown;
         public string ShortId => DockerIdFormatter.Shorten(Id);
         public string ShortContainerId => DockerIdFormatter.Shorten(ContainerId);
+
+        internal bool HasSameValues(DockerSwarmTask other) =>
+            Id == other.Id && Slot == other.Slot && NodeId == other.NodeId && NodeName == other.NodeName &&
+            DesiredState == other.DesiredState && CurrentState == other.CurrentState && Image == other.Image &&
+            Error == other.Error && ContainerId == other.ContainerId && StatusColor == other.StatusColor;
     }
 
     public sealed record SwarmServiceTaskSnapshot(
@@ -235,6 +274,11 @@ namespace DockerDiagram.Models
         public string NodeSummary => IsAssigned
             ? $"{NodeRole} · {NodeStatus}"
             : "scheduler assignment pending";
+
+        internal bool HasSameValues(SwarmTaskPlacement other) =>
+            NodeId == other.NodeId && NodeName == other.NodeName && NodeRole == other.NodeRole &&
+            NodeStatus == other.NodeStatus && IsAssigned == other.IsAssigned && Tasks.Count == other.Tasks.Count &&
+            Tasks.Zip(other.Tasks).All(pair => pair.First.HasSameValues(pair.Second));
     }
 
     public sealed class DockerSwarmNode : DockerResource

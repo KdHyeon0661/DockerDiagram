@@ -11,7 +11,7 @@ namespace DockerDiagram.Models
     /// </summary>
     public class DiagramFile
     {
-        public const string CurrentVersion = "1.54";
+        public const string CurrentVersion = "1.55";
 
         public string Version { get; set; } = CurrentVersion; // 파일 구조의 버전 (하위 호환성 체크용)
         public DateTime SavedAt { get; set; } = DateTime.Now; // 파일이 마지막으로 저장된 시간
@@ -19,7 +19,13 @@ namespace DockerDiagram.Models
         public int ActiveSheetIndex { get; set; } // 파일을 다시 열었을 때 포커스를 맞출 시트의 인덱스
 
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public DiagramEditRevision? EditRevision { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public DiagramRecoveryMetadata? Recovery { get; set; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<DiagramEditRevision>? RecoveredRevisions { get; set; }
 
         [JsonIgnore]
         public bool WasSynchronizationMetadataMigrated { get; set; }
@@ -29,7 +35,12 @@ namespace DockerDiagram.Models
     {
         public DateTime CapturedAtUtc { get; set; }
         public string OriginalFilePath { get; set; } = string.Empty;
+        public string? OriginalFileHash { get; set; }
+        public int? EditorProcessId { get; set; }
+        public DateTime? EditorProcessStartedAtUtc { get; set; }
     }
+
+    public sealed record DiagramEditRevision(Guid SessionId, long Revision);
 
     /// <summary>
     /// 개별 시트(도화지) 탭 하나의 모든 정보와 상태를 담는 데이터 모델입니다.
@@ -40,6 +51,7 @@ namespace DockerDiagram.Models
 
         public string Title { get; set; } = "Sheet"; // 시트의 이름
         public ConnectionProfile Profile { get; set; } = new ConnectionProfile(); // 해당 시트가 사용하던 도커 접속 정보
+        public string? WorkspaceId { get; set; }
         public RuntimeKind RuntimeKind { get; set; } = RuntimeKind.DockerEngine; // 시트가 바라보는 런타임 종류
 
         // --- Docker 동기화 상태 ---
@@ -63,6 +75,7 @@ namespace DockerDiagram.Models
         public double ViewportCenterX { get; set; } // 화면 중앙이 가리키던 캔버스 X 좌표
         public double ViewportCenterY { get; set; } // 화면 중앙이 가리키던 캔버스 Y 좌표
         public string ComposeRawYaml { get; set; } = string.Empty; // Compose import 원본 YAML
+        public string ComposeSourceDirectory { get; set; } = string.Empty;
 
         // --- 다이어그램 구성 요소 데이터 ---
         public List<NodeData> Nodes { get; set; } = []; // 시트 위에 배치된 모든 노드 목록
@@ -116,9 +129,12 @@ namespace DockerDiagram.Models
         public Dictionary<string, string> NetworkStaticIps { get; set; } = []; // 네트워크별 정적 IPv4
         public Dictionary<string, ContainerNetworkOptions> NetworkOptions { get; set; } = []; // 네트워크별 연결 옵션
         public string DockerVolumeName { get; set; } = string.Empty; // 실제 Docker 볼륨 이름
+        public string VolumeRuntimeVersion { get; set; } = string.Empty;
         public bool VolumeExternal { get; set; } // 앱이 생성하지 않고 참조하는 외부 볼륨
         public Dictionary<string, string> VolumeLabels { get; set; } = []; // 볼륨 라벨
         public Dictionary<string, string> VolumeDriverOptions { get; set; } = []; // 볼륨 드라이버 옵션
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool VolumeDriverOptionsProtected { get; set; }
         public string RestartPolicy { get; set; } = "no"; // 재시작 정책 (no, always 등)
         public string ComposeProjectName { get; set; } = string.Empty;
         public string ComposeProjectIdentity { get; set; } = string.Empty;
@@ -127,6 +143,8 @@ namespace DockerDiagram.Models
         public string ComposeLayoutInstanceId { get; set; } = string.Empty;
         public string ComposePlacementWarning { get; set; } = string.Empty;
         public string ComposeRawServiceYaml { get; set; } = string.Empty; // 원본 service YAML
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ComposeContainerFieldsInitialized { get; set; }
         public string ComposeRawVolumeYaml { get; set; } = string.Empty; // 원본 volume YAML
         public bool IsSwarmService { get; set; } // Docker Swarm service를 읽기 전용 노드로 표시
         public string SwarmMode { get; set; } = string.Empty;
@@ -155,6 +173,7 @@ namespace DockerDiagram.Models
         public string KubernetesPodDescribeText { get; set; } = string.Empty;
         public string KubernetesPodYamlText { get; set; } = string.Empty;
         public string KubernetesPodJsonText { get; set; } = string.Empty;
+        public string KubernetesDesignYaml { get; set; } = string.Empty;
     }
 
     /// <summary>
@@ -162,6 +181,7 @@ namespace DockerDiagram.Models
     /// </summary>
     public class ConnectionData
     {
+        public string? Id { get; set; }
         public string SourceNodeId { get; set; } = string.Empty; // 시작점 노드의 ID
         public string TargetNodeId { get; set; } = string.Empty; // 도착점 노드의 ID
         public PortDirection SourceDir { get; set; } // 시작점 노드에서 선이 빠져나온 방향 (Top, Bottom 등)

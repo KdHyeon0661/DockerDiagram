@@ -88,7 +88,7 @@ namespace DockerDiagram.Diagram
 
             var nodes = inputNodes
                 .Where(node => !string.IsNullOrWhiteSpace(node.Id))
-                .GroupBy(node => node.Id, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(node => node.Id, StringComparer.Ordinal)
                 .Select(group => group.First())
                 .ToDictionary(
                     node => node.Id,
@@ -98,17 +98,17 @@ namespace DockerDiagram.Diagram
                         node.Y,
                         Math.Max(1, node.Width),
                         Math.Max(1, node.Height)),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var groups = inputGroups
                 .Where(group => !string.IsNullOrWhiteSpace(group.Id))
-                .GroupBy(group => group.Id, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(group => group.Id, StringComparer.Ordinal)
                 .Select(group => group.First())
                 .Select(group => new ComposeNetworkLayoutGroup(
                     group.Id,
                     group.Name,
                     group.MemberIds
                         .Where(nodes.ContainsKey)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Distinct(StringComparer.Ordinal)
                         .ToArray()))
                 .ToArray();
             var activeGroups = groups
@@ -118,9 +118,9 @@ namespace DockerDiagram.Diagram
             {
                 return new ComposeNetworkLayoutResult(
                     new Dictionary<string, ComposeNetworkLayoutRect>(
-                        StringComparer.OrdinalIgnoreCase),
-                    new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
-                    new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
+                        StringComparer.Ordinal),
+                    new Dictionary<string, int>(StringComparer.Ordinal),
+                    new Dictionary<string, string?>(StringComparer.Ordinal),
                     BuildRelations(groups));
             }
 
@@ -129,7 +129,7 @@ namespace DockerDiagram.Diagram
                 .ToDictionary(
                     item => item.Id,
                     item => item.index,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var clusters = BuildIdenticalClusters(activeGroups, groupOrder);
             foreach (NetworkCluster cluster in clusters)
             {
@@ -151,9 +151,9 @@ namespace DockerDiagram.Diagram
             double safeMinimumWidth = Math.Max(1, minimumWidth);
             double safeMinimumHeight = Math.Max(1, minimumHeight);
             var boundsByNetwork =
-                new Dictionary<string, ComposeNetworkLayoutRect>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, ComposeNetworkLayoutRect>(StringComparer.Ordinal);
             var ringIndexByNetwork =
-                new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, int>(StringComparer.Ordinal);
 
             ComposeNetworkLayoutRect LayoutCluster(NetworkCluster cluster)
             {
@@ -215,7 +215,7 @@ namespace DockerDiagram.Diagram
                 safeBottomPadding,
                 safeRingGap);
             var parentNetworkByNetwork =
-                new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, string?>(StringComparer.Ordinal);
             foreach (NetworkCluster cluster in clusters)
             {
                 string? parentNetworkId = cluster.Parent?.Groups[0].Id;
@@ -239,7 +239,7 @@ namespace DockerDiagram.Diagram
             {
                 var members = new HashSet<string>(
                     group.MemberIds,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
                 NetworkCluster? cluster = clusters.FirstOrDefault(
                     candidate => candidate.Members.SetEquals(members));
                 if (cluster is null)
@@ -257,7 +257,7 @@ namespace DockerDiagram.Diagram
             {
                 cluster.Groups.Sort((left, right) =>
                 {
-                    int nameComparison = StringComparer.OrdinalIgnoreCase.Compare(
+                    int nameComparison = StringComparer.Ordinal.Compare(
                         left.Name,
                         right.Name);
                     return nameComparison != 0
@@ -277,19 +277,19 @@ namespace DockerDiagram.Diagram
             {
                 var leftMembers = new HashSet<string>(
                     groups[leftIndex].MemberIds,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
                 for (int rightIndex = leftIndex + 1; rightIndex < groups.Length; rightIndex++)
                 {
                     var rightMembers = new HashSet<string>(
                         groups[rightIndex].MemberIds,
-                        StringComparer.OrdinalIgnoreCase);
+                        StringComparer.Ordinal);
                     relations.Add(new ComposeNetworkLayoutRelation(
                         groups[leftIndex].Id,
                         groups[rightIndex].Id,
                         Classify(leftMembers, rightMembers),
                         leftMembers
-                            .Intersect(rightMembers, StringComparer.OrdinalIgnoreCase)
-                            .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+                            .Intersect(rightMembers, StringComparer.Ordinal)
+                            .OrderBy(id => id, StringComparer.Ordinal)
                             .ToArray()));
                 }
             }

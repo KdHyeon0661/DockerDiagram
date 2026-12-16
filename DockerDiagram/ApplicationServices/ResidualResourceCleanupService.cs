@@ -340,16 +340,9 @@ namespace DockerDiagram.ApplicationServices
                         break;
 
                     case ResidualCleanupResourceKind.Volume:
-                        Docker.DotNet.Models.VolumeResponse volume =
-                            await dockerService.InspectVolumeAsync(identifier, cancellationToken);
                         if (string.IsNullOrWhiteSpace(target.OwnershipLabelKey))
                         {
                             MarkBlocked(target, "이름이 재사용될 수 있는 볼륨의 소유권 라벨이 없어 자동 삭제하지 않았습니다.");
-                            return;
-                        }
-                        if (!HasExpectedOwnership(volume.Labels, target))
-                        {
-                            MarkBlocked(target, CreateOwnershipMismatchMessage(target));
                             return;
                         }
                         List<string> users = await dockerService.GetContainersUsingVolumeAsync(
@@ -360,6 +353,20 @@ namespace DockerDiagram.ApplicationServices
                             MarkBlocked(
                                 target,
                                 "다른 컨테이너가 이 볼륨을 사용하고 있습니다: " + string.Join(", ", users));
+                            return;
+                        }
+                        Docker.DotNet.Models.VolumeResponse volume =
+                            await dockerService.InspectVolumeAsync(identifier, cancellationToken);
+                        if (!HasExpectedOwnership(volume.Labels, target))
+                        {
+                            MarkBlocked(target, CreateOwnershipMismatchMessage(target));
+                            return;
+                        }
+                        if ((target.OwnershipLabelKey == "com.dockerdiagram.binding" ||
+                             !string.IsNullOrWhiteSpace(target.VolumeRuntimeVersion)) &&
+                            !DiagramSynchronizationOwnership.MatchesVolumeCreationVersion(volume, identifier, target.VolumeRuntimeVersion))
+                        {
+                            MarkBlocked(target, "볼륨이 교체되었거나 원래 볼륨의 생성 정보를 확인할 수 없어 삭제를 중단했습니다.");
                             return;
                         }
                         cancellationToken.ThrowIfCancellationRequested();
@@ -737,7 +744,7 @@ namespace DockerDiagram.ApplicationServices
         private static string TargetDeduplicationKey(ResidualCleanupTarget target) =>
             $"{target.Action}:{target.ResourceKind}:{TargetIdentifier(target).Trim()}:" +
             $"{target.RelatedResourceId}:{target.OwnershipLabelKey}:" +
-            $"{target.OwnershipLabelValue}:{target.OwnershipResourceKey}";
+            $"{target.OwnershipLabelValue}:{target.OwnershipResourceKey}:{target.VolumeRuntimeVersion}";
 
         private static string FirstNonEmpty(string? first, string? second) =>
             !string.IsNullOrWhiteSpace(first)

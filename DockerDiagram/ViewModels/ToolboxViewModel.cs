@@ -61,13 +61,9 @@ namespace DockerDiagram.ViewModels
                 );
             });
 
-            RearrangeComposeCommand = new AsyncRelayCommand(async _ =>
+            RearrangeComposeCommand = new AsyncRelayCommand(async () =>
             {
-                if (!_mainVm.HasSelectedComposeLayout())
-                {
-                    _dialogService.ShowInfo("Compose로 배치된 노드나 네트워크를 먼저 선택해 주세요.", "Compose 재정렬");
-                    return;
-                }
+                if (!_mainVm.TryGetSelectedComposeLayoutId(out _)) return;
 
                 if (!_dialogService.TryShowComposeLayoutDialog(_composeLayoutOptions, out ComposeLayoutOptions options)) return;
                 _composeLayoutOptions = options.Clone();
@@ -264,6 +260,7 @@ namespace DockerDiagram.ViewModels
             {
                 try
                 {
+                    await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(service, volume.Name, volume.RuntimeVersion);
                     await service.RemoveVolumeAsync(volume.Name, force: false);
                     deleted.Add(volume.Name);
                 }
@@ -294,7 +291,7 @@ namespace DockerDiagram.ViewModels
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var deletedVolumeNames = result.VolumesDeleted
                 .Where(value => !string.IsNullOrWhiteSpace(value))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                .ToHashSet(StringComparer.Ordinal);
             var deletedNetworkIdentifiers = result.NetworksDeleted
                 .Where(value => !string.IsNullOrWhiteSpace(value))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -304,6 +301,20 @@ namespace DockerDiagram.ViewModels
                 deletedNetworkIdentifiers.Count == 0)
             {
                 return;
+            }
+
+            HashSet<string>? remainingNetworkIds = null;
+            if (deletedNetworkIdentifiers.Count > 0)
+            {
+                try
+                {
+                    remainingNetworkIds = (await dockerService.GetNetworksAsync())
+                        .Select(network => network.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warning("네트워크 정리 후 삭제된 Docker ID 확인 실패", ex);
+                }
             }
 
             bool diagramChanged = false;
@@ -317,8 +328,7 @@ namespace DockerDiagram.ViewModels
                         (node.Type == NodeType.Container &&
                          MatchesDockerIdentifier(deletedContainerIds, node.ContainerId)) ||
                         (node.Type == NodeType.Volume &&
-                         (deletedVolumeNames.Contains(node.EffectiveVolumeName) ||
-                          deletedVolumeNames.Contains(node.Name))))
+                         deletedVolumeNames.Contains(node.DockerVolumeIdentity)))
                     .ToList();
 
                 foreach (NodeViewModel node in nodesToRemove)
@@ -361,9 +371,11 @@ namespace DockerDiagram.ViewModels
                 List<GroupViewModel> groupsToRemove = sheet.Groups
                     .Where(group =>
                         group.Type == GroupType.Network &&
-                        (MatchesDockerIdentifier(deletedNetworkIdentifiers, group.Id) ||
-                         deletedNetworkIdentifiers.Contains(group.Title) ||
-                         deletedNetworkIdentifiers.Contains(group.DockerNetworkName)))
+                        remainingNetworkIds != null &&
+                        !string.IsNullOrWhiteSpace(group.DockerNetworkId) &&
+                        !remainingNetworkIds.Contains(group.DockerNetworkId) &&
+                        (MatchesDockerIdentifier(deletedNetworkIdentifiers, group.DockerNetworkId) ||
+                         result.NetworksDeleted.Contains(group.DockerNetworkName, StringComparer.Ordinal)))
                     .ToList();
 
                 foreach (GroupViewModel group in groupsToRemove)

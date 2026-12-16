@@ -158,6 +158,10 @@
                                     Command="{Binding Explorer.RefreshRuntimeResourcesCommand}"
                                     ToolTip="Docker 리소스 목록 새로 고침"/>
                         </Grid>
+                        <Button x:Name="DockerDesktopConnectionButton" Content="Docker Desktop 연결..."
+                                Click="DockerDesktopConnection_Click" HorizontalAlignment="Left"
+                                Padding="7,4" Margin="2,0,2,6"
+                                Visibility="{Binding SheetManager.ActiveWorkspace.CanOpenDockerDesktopConnection, Converter={StaticResource BooleanToVisibilityConverter}}"/>
 
                         <Expander IsExpanded="True" Style="{StaticResource SidebarExpanderStyle}"
                                   Visibility="{Binding Explorer.IsDockerRuntime, Converter={StaticResource BooleanToVisibilityConverter}}">
@@ -562,6 +566,7 @@
                                         <DataTemplate>
                                             <DockPanel LastChildFill="True">
                                                 <Button DockPanel.Dock="Right" Content="×"
+                                            IsEnabled="{Binding DataContext.SheetManager.ActiveSheet.IsRuntimeAvailable, RelativeSource={RelativeSource AncestorType=Window}}"
                                             Command="{Binding DataContext.Explorer.DeleteContainerItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}">
                                                     <Button.Style>
@@ -630,6 +635,7 @@
                                         <DataTemplate>
                                             <DockPanel LastChildFill="True">
                                                 <Button DockPanel.Dock="Right" Content="×" Style="{StaticResource ResourceDeleteButtonStyle}"
+                                            IsEnabled="{Binding DataContext.SheetManager.ActiveSheet.IsRuntimeAvailable, RelativeSource={RelativeSource AncestorType=Window}}"
                                             Command="{Binding DataContext.Explorer.DeleteVolumeItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}"/>
 
@@ -670,6 +676,7 @@
                                         <DataTemplate>
                                             <DockPanel LastChildFill="True">
                                                 <Button DockPanel.Dock="Right" Content="×"
+                                            IsEnabled="{Binding DataContext.SheetManager.ActiveSheet.IsRuntimeAvailable, RelativeSource={RelativeSource AncestorType=Window}}"
                                             Command="{Binding DataContext.Explorer.DeleteNetworkItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}">
                                                     <Button.Style>
@@ -824,10 +831,12 @@
                                 </Border>
                             </Grid>
                         </Expander.Header>
-                        <ItemsControl ItemsSource="{Binding Explorer.ExistingContainers}">
-                            <ItemsControl.ItemTemplate><DataTemplate>
+                        <ListBox ItemsSource="{Binding Explorer.ExistingContainers}" MaxHeight="250"
+                                 Style="{StaticResource SwarmResourceListStyle}">
+                            <ListBox.ItemTemplate><DataTemplate>
                                 <DockPanel LastChildFill="True">
                                     <Button DockPanel.Dock="Right" Content="×" Style="{StaticResource ResourceDeleteButtonStyle}"
+                                            IsEnabled="{Binding DataContext.SheetManager.ActiveSheet.IsRuntimeAvailable, RelativeSource={RelativeSource AncestorType=Window}}"
                                             Command="{Binding DataContext.Explorer.DeleteContainerItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}" ToolTip="Swarm Service 삭제"/>
                                     <Border Padding="6,4" Cursor="Hand" PreviewMouseLeftButtonDown="ExistingItem_PreviewMouseDown" PreviewMouseLeftButtonUp="ExistingItem_PreviewMouseUp" MouseMove="ExistingItem_MouseMove">
@@ -837,8 +846,8 @@
                                         </StackPanel>
                                     </Border>
                                 </DockPanel>
-                            </DataTemplate></ItemsControl.ItemTemplate>
-                        </ItemsControl>
+                            </DataTemplate></ListBox.ItemTemplate>
+                        </ListBox>
                     </Expander>
                     <Expander IsExpanded="False" Style="{StaticResource SidebarExpanderStyle}">
                         <Expander.Header>
@@ -859,6 +868,7 @@
                             <ItemsControl.ItemTemplate><DataTemplate>
                                 <DockPanel LastChildFill="True">
                                     <Button DockPanel.Dock="Right" Content="×" Style="{StaticResource ResourceDeleteButtonStyle}"
+                                            IsEnabled="{Binding DataContext.SheetManager.ActiveSheet.IsRuntimeAvailable, RelativeSource={RelativeSource AncestorType=Window}}"
                                             Command="{Binding DataContext.Explorer.DeleteSwarmDataResourceItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}" ToolTip="Swarm Secret 삭제"/>
                                     <Border Padding="6,4" Cursor="Hand" PreviewMouseLeftButtonDown="ExistingItem_PreviewMouseDown" PreviewMouseLeftButtonUp="ExistingItem_PreviewMouseUp" MouseMove="ExistingItem_MouseMove">
@@ -890,6 +900,7 @@
                             <ItemsControl.ItemTemplate><DataTemplate>
                                 <DockPanel LastChildFill="True">
                                     <Button DockPanel.Dock="Right" Content="×" Style="{StaticResource ResourceDeleteButtonStyle}"
+                                            IsEnabled="{Binding DataContext.SheetManager.ActiveSheet.IsRuntimeAvailable, RelativeSource={RelativeSource AncestorType=Window}}"
                                             Command="{Binding DataContext.Explorer.DeleteSwarmDataResourceItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}" ToolTip="Swarm Config 삭제"/>
                                     <Border Padding="6,4" Cursor="Hand" PreviewMouseLeftButtonDown="ExistingItem_PreviewMouseDown" PreviewMouseLeftButtonUp="ExistingItem_PreviewMouseUp" MouseMove="ExistingItem_MouseMove">
@@ -917,10 +928,12 @@
                                 </Border>
                             </Grid>
                         </Expander.Header>
-                        <ItemsControl ItemsSource="{Binding Explorer.ExistingNetworks}">
-                            <ItemsControl.ItemTemplate><DataTemplate>
+                        <ListBox ItemsSource="{Binding Explorer.ExistingNetworks}" MaxHeight="200"
+                                 Style="{StaticResource SwarmResourceListStyle}">
+                            <ListBox.ItemTemplate><DataTemplate>
                                 <DockPanel LastChildFill="True">
                                     <Button DockPanel.Dock="Right" Content="×" Style="{StaticResource ResourceDeleteButtonStyle}"
+                                            IsEnabled="{Binding DataContext.SheetManager.ActiveSheet.IsRuntimeAvailable, RelativeSource={RelativeSource AncestorType=Window}}"
                                             Command="{Binding DataContext.Explorer.DeleteNetworkItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                             CommandParameter="{Binding}" ToolTip="Overlay Network 삭제"/>
                                     <Border Padding="6,4" Cursor="Hand" PreviewMouseLeftButtonDown="ExistingItem_PreviewMouseDown" PreviewMouseLeftButtonUp="ExistingItem_PreviewMouseUp" MouseMove="ExistingItem_MouseMove">
@@ -933,8 +946,8 @@
                                         </StackPanel>
                                     </Border>
                                 </DockPanel>
-                            </DataTemplate></ItemsControl.ItemTemplate>
-                        </ItemsControl>
+                            </DataTemplate></ListBox.ItemTemplate>
+                        </ListBox>
                     </Expander>
                     <Expander IsExpanded="False" Style="{StaticResource SidebarExpanderStyle}">
                         <Expander.Header>
@@ -954,16 +967,17 @@
                         <StackPanel>
                             <TextBlock Text="현재 Manager 호스트의 로컬 볼륨입니다. 다른 Swarm 노드의 데이터는 포함하지 않습니다."
                                        Margin="6,2,6,4" FontSize="11" Foreground="#6C7782" TextWrapping="Wrap"/>
-                            <ItemsControl ItemsSource="{Binding Explorer.ExistingVolumes}">
-                                <ItemsControl.ItemTemplate><DataTemplate>
+                            <ListBox ItemsSource="{Binding Explorer.ExistingVolumes}" MaxHeight="200"
+                                     Style="{StaticResource SwarmResourceListStyle}">
+                                <ListBox.ItemTemplate><DataTemplate>
                                     <Border Padding="6,4" Cursor="Hand" PreviewMouseLeftButtonDown="ExistingItem_PreviewMouseDown" PreviewMouseLeftButtonUp="ExistingItem_PreviewMouseUp" MouseMove="ExistingItem_MouseMove">
                                         <StackPanel Orientation="Horizontal">
                                             <Path Data="{StaticResource DatabaseIcon}" Fill="#E67E22" Width="14" Height="14" Stretch="Uniform" Margin="0,0,8,0"/>
                                             <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Border>
-                                </DataTemplate></ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                                </DataTemplate></ListBox.ItemTemplate>
+                            </ListBox>
                         </StackPanel>
                     </Expander>
                 </StackPanel>
@@ -993,7 +1007,7 @@
                     Height="{Binding ActualHeight, RelativeSource={RelativeSource AncestorType=Grid}}"
                     SizeChanged="ViewportCanvas_SizeChanged">
 
-                <Grid x:Name="ZoomPanGrid">
+                <Grid x:Name="ZoomPanGrid" LostMouseCapture="ConnectorDrag_LostMouseCapture">
                     <Grid.RenderTransform>
                         <TransformGroup>
                             <ScaleTransform x:Name="MapScale" ScaleX="{Binding SheetManager.ActiveSheet.Scale, Mode=TwoWay}" ScaleY="{Binding SheetManager.ActiveSheet.Scale, Mode=TwoWay}"/>
@@ -1690,7 +1704,7 @@
                         </ItemsControl>
 
                         <!-- 7번째 계층: 선택된 연결선의 끝점 조작 핸들 -->
-                        <ItemsControl ItemsSource="{Binding SheetManager.ActiveSheet.Connectors}"
+                        <ItemsControl ItemsSource="{Binding SheetManager.ActiveSheet.SelectedConnectors}"
                                       Panel.ZIndex="1000">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
@@ -1705,14 +1719,12 @@
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <Canvas>
-                                        <Canvas Visibility="{Binding IsSelected, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                            <Ellipse Style="{StaticResource ConnectorGripStyle}" Fill="White" Stroke="#007ACC" StrokeThickness="2"
-                                                 Canvas.Left="{Binding SourcePos.X}" Canvas.Top="{Binding SourcePos.Y}" Margin="-5,-5,0,0"
-                                                 Tag="Source" MouseLeftButtonDown="ConnectorGrip_MouseDown"/>
-                                            <Ellipse Style="{StaticResource ConnectorGripStyle}" Fill="#007ACC" Stroke="White" StrokeThickness="2"
-                                                 Canvas.Left="{Binding TargetPos.X}" Canvas.Top="{Binding TargetPos.Y}" Margin="-5,-5,0,0"
-                                                 Tag="Target" MouseLeftButtonDown="ConnectorGrip_MouseDown"/>
-                                        </Canvas>
+                                        <Ellipse Style="{StaticResource ConnectorGripStyle}" Fill="White" Stroke="#007ACC" StrokeThickness="2"
+                                             Canvas.Left="{Binding SourcePos.X}" Canvas.Top="{Binding SourcePos.Y}" Margin="-5,-5,0,0"
+                                             Tag="Source" MouseLeftButtonDown="ConnectorGrip_MouseDown"/>
+                                        <Ellipse Style="{StaticResource ConnectorGripStyle}" Fill="#007ACC" Stroke="White" StrokeThickness="2"
+                                             Canvas.Left="{Binding TargetPos.X}" Canvas.Top="{Binding TargetPos.Y}" Margin="-5,-5,0,0"
+                                             Tag="Target" MouseLeftButtonDown="ConnectorGrip_MouseDown"/>
                                     </Canvas>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
@@ -1727,6 +1739,18 @@
                         </Canvas>
                     </Grid>
                 </Grid>
+                <Canvas x:Name="ConnectorTargetPreview" IsHitTestVisible="False" Visibility="Collapsed">
+                    <Canvas.RenderTransform>
+                        <TransformGroup>
+                            <ScaleTransform ScaleX="{Binding ScaleX, ElementName=MapScale}" ScaleY="{Binding ScaleY, ElementName=MapScale}"/>
+                            <TranslateTransform X="{Binding X, ElementName=MapTranslate}" Y="{Binding Y, ElementName=MapTranslate}"/>
+                        </TransformGroup>
+                    </Canvas.RenderTransform>
+                    <Border x:Name="ConnectorTargetOutline" BorderBrush="#007ACC" BorderThickness="3" CornerRadius="8"/>
+                    <Border x:Name="ConnectorTargetBadge" Background="#00558C" CornerRadius="4" Padding="7,3" MaxWidth="220">
+                        <TextBlock x:Name="ConnectorTargetLabel" Foreground="White" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                    </Border>
+                </Canvas>
             </Canvas>
 
             <Border Panel.ZIndex="2000" Background="#01FFFFFF"
@@ -1846,6 +1870,9 @@
                 <Popup x:Name="OptionPopup" StaysOpen="False" Placement="Right" PlacementTarget="{Binding ElementName=BtnOption}" VerticalOffset="0" HorizontalOffset="4">
                     <Border Style="{StaticResource PopupPanelStyle}">
                         <StackPanel Width="220" Background="White">
+                            <Button Content="Kubernetes 배포 설계..." Click="KubernetesDesign_Click"
+                                    Style="{StaticResource MenuItemStyle}"
+                                    Visibility="{Binding Explorer.IsKubernetesRuntime, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                             <TextBlock Text="프로젝트 파일" Margin="12,9,8,3" FontSize="11" FontWeight="SemiBold" Foreground="#6C7782"/>
                             <Button Command="{Binding SheetManager.LoadCommand}" Style="{StaticResource MenuItemStyle}" ToolTip="파일 불러오기">
                                 <Button.ContentTemplate>
@@ -1868,6 +1895,11 @@
                                     </DataTemplate>
                                 </Button.ContentTemplate>
                             </Button>
+                            <Separator Margin="0,2,0,2" Background="#DDDDDD"/>
+                            <Button Content="암호화 프로젝트 내보내기..." Click="ExportPortableProject_Click"
+                                    Style="{StaticResource MenuItemStyle}"/>
+                            <Button Content="암호화 프로젝트 가져오기..." Click="ImportPortableProject_Click"
+                                    Style="{StaticResource MenuItemStyle}"/>
                             <Separator Margin="0,2,0,2" Background="#DDDDDD"/>
                             <TextBlock Text="기록" Margin="12,6,8,3" FontSize="11" FontWeight="SemiBold" Foreground="#6C7782"/>
                             <Button Click="ShowLatestStackTemplateLog_Click" Style="{StaticResource MenuItemStyle}" ToolTip="가장 최근 Stack 템플릿 생성 로그를 엽니다.">
@@ -1997,6 +2029,15 @@
                     <TextBlock Text="{Binding SheetManager.ActiveSheet.RuntimeStatusMessage}" Foreground="#6A5A2A" TextWrapping="Wrap"/>
                 </StackPanel>
             </Border>
+
+            <Border HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,52,0,0"
+                    Background="#FFF2F9FF" BorderBrush="#A6C6DF" BorderThickness="1" CornerRadius="4" Padding="12,7"
+                    Visibility="{Binding SheetManager.ActiveSheet.ShowDockerSynchronizationReview, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="Docker 동기화 확인 필요" Foreground="#245E91" VerticalAlignment="Center"/>
+                    <Button Content="변경 비교" Click="ReviewDockerSynchronization_Click" Margin="12,0,0,0" Padding="9,3"/>
+                </StackPanel>
+            </Border>
         </Grid>
 
         <Border Grid.Column="1" Grid.Row="0" Width="300"
@@ -2061,7 +2102,10 @@
                             Visibility="{Binding Inspector.IsSelectedRuntimeDisconnected, Converter={StaticResource BooleanToVisibilityConverter}}">
                         <StackPanel>
                             <TextBlock Text="Docker 연결 끊김" FontWeight="Bold" Foreground="#B71C1C"/>
-                            <TextBlock Text="다시 연결하거나 이 다이어그램 항목을 삭제하세요." FontSize="11" Foreground="#7F1D1D" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                            <TextBlock Text="다시 연결하거나 다이어그램의 변경을 계속할 수 있습니다." FontSize="11" Foreground="#7F1D1D" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                            <Button Content="로컬 설계 편집" Command="{Binding Inspector.SelectedOfflineContainerEditCommand}"
+                                    HorizontalAlignment="Left" Margin="0,7,0,0" Padding="8,4"
+                                    Visibility="{Binding Inspector.CanEditSelectedOfflineContainer, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                         </StackPanel>
                     </Border>
 
@@ -2238,6 +2282,12 @@
                                                         <DataTrigger Binding="{Binding RelationType}" Value="VolumeMount">
                                                             <Setter Property="Visibility" Value="Visible"/>
                                                         </DataTrigger>
+                                                        <DataTrigger Binding="{Binding RelationType}" Value="ContainerToGroup">
+                                                            <Setter Property="Visibility" Value="Visible"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding RelationType}" Value="GroupVolumeMount">
+                                                            <Setter Property="Visibility" Value="Visible"/>
+                                                        </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
                                             </StackPanel.Style>
@@ -2247,10 +2297,10 @@
                                                 <StackPanel>
                                                     <TextBlock Text="마운트 종류" Foreground="#7C4A21"/>
                                                     <TextBlock Text="{Binding MountKindDisplayName}" FontWeight="SemiBold" Margin="0,3,0,9"/>
-                                                    <TextBlock Text="컨테이너 경로 *" Foreground="#555"/>
+                                                    <TextBlock Text="{Binding MountPathLabel}" Foreground="#555"/>
                                                     <TextBox Text="{Binding MountPath, UpdateSourceTrigger=PropertyChanged}"
                                                              Padding="6,4" Margin="0,3,0,8" BorderBrush="#CCC"
-                                                             ToolTip="예: /var/lib/mysql"/>
+                                                             ToolTip="예: /volumes 또는 /var/lib/mysql"/>
                                                     <CheckBox Content="읽기 전용 (ro)" IsChecked="{Binding MountReadOnly, UpdateSourceTrigger=PropertyChanged}"
                                                               Margin="0,2,0,8" ToolTip="선택하지 않으면 읽기/쓰기(rw)로 마운트합니다."/>
                                                     <TextBlock Text="{Binding MountAccessModeDisplayName}" FontSize="10" Foreground="#777" Margin="20,-6,0,8"/>
@@ -3236,7 +3286,12 @@
                                             <Border Background="#EFF6FF" BorderBrush="#93C5FD" BorderThickness="1" CornerRadius="4" Padding="10">
                                                 <StackPanel>
                                                     <TextBlock Text="호스트 경로" Foreground="#64748B" FontSize="10"/>
-                                                    <TextBlock Text="{Binding HostPath}" FontFamily="Consolas" TextWrapping="Wrap" Foreground="#1E3A8A" ToolTip="{Binding HostPath}"/>
+                                                    <TextBox x:Name="HostPathInput" Text="{Binding HostPath, Mode=OneWay}"
+                                                             FontFamily="Consolas" TextWrapping="Wrap"
+                                                             IsEnabled="{Binding IsDraft}" AutomationProperties.Name="Docker 호스트 경로"/>
+                                                    <Button Content="경로 적용" HorizontalAlignment="Left" Margin="0,6,0,0"
+                                                            Tag="{Binding ElementName=HostPathInput}" IsEnabled="{Binding IsDraft}"
+                                                            Click="ApplyDraftHostPath_Click"/>
                                                     <TextBlock Text="이 노드는 Bind Mount가 참조하는 위치만 나타냅니다. 시트에서 제거해도 실제 호스트 파일은 삭제되지 않습니다." Margin="0,9,0,0" Foreground="#64748B" FontSize="10" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                             </Border>
@@ -3418,7 +3473,7 @@
                             Style="{StaticResource InspectorPrimaryButtonStyle}"
                             HorizontalAlignment="Stretch"
                             Command="{Binding Inspector.ReconnectCommand}"
-                            Visibility="{Binding Inspector.IsSelectedDockerDisconnected, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                            Visibility="{Binding Inspector.CanReconnectSelectedResource, Converter={StaticResource BooleanToVisibilityConverter}}"/>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
@@ -3558,19 +3613,33 @@
                         <Button Click="AddContextButton_Click" ToolTip="새 세션 또는 시트 추가" Style="{StaticResource NavButtonStyle}">
                             <Path Data="{StaticResource PlusIcon}" Fill="#555" Width="12" Height="12" Stretch="Uniform"/>
                         </Button>
-                        <Button Click="SheetMenuButton_Click" ToolTip="시트 목록" Style="{StaticResource NavButtonStyle}">
+                        <Button x:Name="SheetMenuButton" Click="SheetMenuButton_Click" ToolTip="전체 시트 검색" Style="{StaticResource NavButtonStyle}">
                             <Path Data="{StaticResource MenuIcon}" Fill="#555" Width="12" Height="12" Stretch="Uniform"/>
                         </Button>
                         <Button Click="ConnectionManagerButton_Click" ToolTip="연결 관리" Style="{StaticResource NavButtonStyle}">
                             <Path Data="{StaticResource GlobeIcon}" Fill="#555" Width="12" Height="12" Stretch="Uniform"/>
                         </Button>
-                        <Popup x:Name="SheetMenuPopup" StaysOpen="False" Placement="Top">
-                            <Border Style="{StaticResource PopupPanelStyle}" MaxHeight="300" MinWidth="240">
-                                <ListBox ItemsSource="{Binding SheetManager.Sheets}" SelectedItem="{Binding SheetManager.ActiveSheet}" 
-                                     BorderThickness="0"
-                                     SelectionChanged="SheetMenuList_SelectionChanged"
-                                     MaxHeight="300"
-                                     ScrollViewer.VerticalScrollBarVisibility="Auto">
+                        <Popup x:Name="SheetMenuPopup" StaysOpen="False" Placement="Top"
+                               PlacementTarget="{Binding ElementName=SheetMenuButton}">
+                            <Border Style="{StaticResource PopupPanelStyle}" Width="360" PreviewKeyDown="SheetSearch_PreviewKeyDown">
+                                <StackPanel>
+                                    <Label Content="시트 또는 워크스페이스 검색" Target="{Binding ElementName=SheetSearchBox}" Padding="2,0,2,4"/>
+                                    <TextBox x:Name="SheetSearchBox" TextChanged="SheetSearch_TextChanged" Padding="7,5" Margin="0,0,0,6"/>
+                                    <TextBlock Text="일치하는 시트가 없습니다." Padding="6">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Items.Count, ElementName=SheetSearchResults}" Value="0">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                    <ListBox x:Name="SheetSearchResults" BorderThickness="0" MaxHeight="260"
+                                             PreviewMouseLeftButtonUp="SheetSearchResults_MouseLeftButtonUp"
+                                             ScrollViewer.VerticalScrollBarVisibility="Auto">
                                     <ListBox.ItemTemplate>
                                         <DataTemplate>
                                             <Grid MinWidth="215" Margin="3,2">
@@ -3578,17 +3647,21 @@
                                                     <ColumnDefinition Width="*"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
-                                                <TextBlock Text="{Binding Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="2,0,12,0"/>
-                                                <Border Grid.Column="1" Background="{Binding SyncDisplayBackground}" CornerRadius="8" Padding="7,2"
-                                                        ToolTip="{Binding SyncStatusToolTip}"
-                                                        Visibility="{Binding ShowSynchronizationBadge, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                                    <TextBlock Text="{Binding SyncDisplayWithConnectionText}" FontSize="10" FontWeight="SemiBold"
-                                                               Foreground="{Binding SyncDisplayForeground}"/>
+                                                <StackPanel Margin="2,0,12,0">
+                                                    <TextBlock Text="{Binding Sheet.Title}" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding WorkspaceName}" Foreground="#596A79" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                                                </StackPanel>
+                                                <Border Grid.Column="1" Background="{Binding Sheet.SyncDisplayBackground}" CornerRadius="8" Padding="7,2"
+                                                        ToolTip="{Binding Sheet.SyncStatusToolTip}" VerticalAlignment="Center"
+                                                        Visibility="{Binding Sheet.ShowSynchronizationBadge, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                                    <TextBlock Text="{Binding Sheet.SyncDisplayWithConnectionText}" FontSize="10" FontWeight="SemiBold"
+                                                               Foreground="{Binding Sheet.SyncDisplayForeground}"/>
                                                 </Border>
                                             </Grid>
                                         </DataTemplate>
                                     </ListBox.ItemTemplate>
-                                </ListBox>
+                                    </ListBox>
+                                </StackPanel>
                             </Border>
                         </Popup>
                     </StackPanel>
@@ -3600,9 +3673,10 @@
                     <Grid>
                         <ListBox x:Name="WorkspaceListBox"
                          ItemsSource="{Binding SheetManager.Workspaces}"
-                         SelectedItem="{Binding SheetManager.ActiveWorkspace, Mode=TwoWay}"
+                         SelectedItem="{Binding SheetManager.ActiveWorkspace, Mode=OneWay}"
                          Visibility="{Binding SheetManager.IsWorkspaceLayer, Converter={StaticResource BooleanToVisibilityConverter}}"
                          PreviewMouseLeftButtonUp="WorkspaceListBox_MouseLeftButtonUp"
+                         PreviewKeyDown="WorkspaceListBox_PreviewKeyDown"
                          Background="Transparent" BorderThickness="0"
                          ScrollViewer.CanContentScroll="False">
                             <ListBox.ItemsPanel>
@@ -3680,10 +3754,12 @@
                                 </StackPanel>
                             </Button>
 
-                            <ListBox x:Name="SheetListBox" ItemsSource="{Binding SheetManager.Sheets}" SelectedItem="{Binding SheetManager.ActiveSheet}"
+                            <ListBox x:Name="SheetListBox" ItemsSource="{Binding SheetManager.Sheets}" SelectedItem="{Binding SheetManager.ActiveSheet, Mode=OneWay}"
                              Background="Transparent" BorderThickness="0"
                              ScrollViewer.CanContentScroll="False"
                              PreviewMouseLeftButtonDown="SheetTab_PreviewMouseLeftButtonDown"
+                             PreviewMouseLeftButtonUp="SheetTab_PreviewMouseLeftButtonUp"
+                             PreviewKeyDown="SheetListBox_PreviewKeyDown"
                              Drop="SheetTab_Drop" AllowDrop="True"
                              SelectionChanged="SheetListBox_SelectionChanged">
                         <ListBox.ItemsPanel>
@@ -3706,16 +3782,18 @@
                                             <Border x:Name="TabBorder" Background="Transparent" BorderBrush="#D5D9DE" BorderThickness="0,0,1,0" Padding="15,5" MinWidth="100" Cursor="Hand"
                                                     ContextMenuOpening="SheetTab_ContextMenuOpening">
                                                 <Border.ContextMenu>
-                                                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}"
-                                                                 IsEnabled="{Binding IsDiagramEditingEnabled}">
+                                                    <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
                                                         <MenuItem Header="이름 바꾸기" Click="RenameSheet_Click"/>
-                                                        <MenuItem Header="시트 비우기" Click="ClearSheet_Click">
+                                                        <MenuItem Header="시트 복제" Click="DuplicateSheet_Click"/>
+                                                        <MenuItem Header="시트 비우기" Click="ClearSheet_Click" IsEnabled="{Binding IsDiagramEditingEnabled}">
                                                             <MenuItem.Icon>
                                                                 <Path Data="{StaticResource TrashIcon}" Fill="#687A8B" Width="13" Height="13" Stretch="Uniform"/>
                                                             </MenuItem.Icon>
                                                         </MenuItem>
                                                         <Separator/>
-                                                        <MenuItem Header="{Binding LocalDeleteActionText}" Click="DeleteSheet_Click" Foreground="#dc3545"/>
+                                                        <MenuItem Header="시트만 삭제" Click="DeleteSheet_Click" Foreground="#dc3545"/>
+                                                        <MenuItem Header="시트 및 관리 리소스 삭제" Click="DeleteSheetAndResources_Click" Foreground="#dc3545"
+                                                                  IsEnabled="{Binding CanCleanupDockerResources}"/>
                                                     </ContextMenu>
                                                 </Border.ContextMenu>
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">

@@ -44,11 +44,7 @@ namespace DockerDiagram.Infrastructure
             }
             finally
             {
-                SshTunnelManager.ReleaseTunnel(
-                    Options.Host,
-                    Options.SshPort,
-                    Options.Username,
-                    Profile.RemoteDockerSocketPath);
+                Profile.SshTunnel?.Dispose();
             }
         }
     }

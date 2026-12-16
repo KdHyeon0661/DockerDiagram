@@ -41,6 +41,7 @@ namespace DockerDiagram.ApplicationServices
             bool sheetTransferred = false;
             try
             {
+                selectedFileName = Path.GetFullPath(selectedFileName);
                 string yamlContent = await File.ReadAllTextAsync(selectedFileName, cancellationToken);
 
                 // YamlDotNet을 사용하여 YAML 문자열을 C# 객체(ComposeFileModel)로 역직렬화(Deserialize)
@@ -78,19 +79,21 @@ namespace DockerDiagram.ApplicationServices
                     targetDockerService = (IDockerService)containerService; // 주입받은 기본 로컬 서비스
                 }
 
+                string composeWorkingDirectory = Path.GetDirectoryName(selectedFileName) ?? string.Empty;
                 pendingSheet = new SheetViewModel(sheetName, targetProfile, targetDockerService, dialogService)
                 {
                     ComposeRawYaml = yamlContent,
+                    ComposeSourceDirectory = composeWorkingDirectory,
+                    FitItemsOnFirstView = true,
                     IsRuntimeUnavailable = mainVm.ActiveSheet?.IsRuntimeUnavailable ?? false,
                     RuntimeStatusMessage = mainVm.ActiveSheet?.RuntimeStatusMessage ?? string.Empty
                 };
                 SheetViewModel newSheet = pendingSheet;
                 string layoutInstanceId = Guid.NewGuid().ToString("N");
-                string composeWorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(selectedFileName)) ?? string.Empty;
                 string designProjectName = composeData.Name?.Trim() ?? string.Empty;
                 string designIdentity = designProjectName.Length == 0 ? string.Empty :
                     DockerComposeProject.CreateIdentityKey(
-                        "Compose", designProjectName, composeWorkingDirectory, Path.GetFullPath(selectedFileName));
+                        "Compose", designProjectName, composeWorkingDirectory, selectedFileName);
                 // =================================================================
 
                 var currentContainerSvc = (IContainerService)targetDockerService;
@@ -138,6 +141,7 @@ namespace DockerDiagram.ApplicationServices
                 {
                     var portBindings = ComposeYamlHelper.ToPortBindingList(svc.Value.Ports);
                     var envVars = ComposeYamlHelper.ToEnvironmentList(svc.Value.Environment);
+                    var rawService = ComposeYamlHelper.GetServiceMap(rawComposeRoot, svc.Key);
 
                     nodeMap[svc.Key] = AddOwnedNode(
                         newSheet,
@@ -159,6 +163,10 @@ namespace DockerDiagram.ApplicationServices
                             node.RestartPolicy = svc.Value.Restart ?? "no";
                             node.PortBindings = portBindings;
                             node.EnvironmentVariables = envVars;
+                            node.ContainerCommand = ComposeYamlHelper.ReadContainerCommand(svc.Value.Command);
+                            node.ContainerTty = ComposeYamlHelper.ReadContainerTty(rawService);
+                            node.ContainerNetworkMode = ComposeYamlHelper.GetValue(rawService, "network_mode")?.ToString()
+                                ?? string.Empty;
                             node.ComposeProjectName = designProjectName;
                             node.ComposeProjectIdentity = designIdentity;
                             node.ComposeLayoutInstanceId = layoutInstanceId;
@@ -172,7 +180,7 @@ namespace DockerDiagram.ApplicationServices
                 // 2단계: 네트워크 분류 및 의존성/볼륨 선 긋기 로직
                 // =================================================================
                 var visualGroupMap = new Dictionary<string, List<NodeViewModel>>();
-                var dependencyMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var dependencyMap = new Dictionary<string, List<string>>(StringComparer.Ordinal);
 
                 if (composeData.Networks != null)
                 {
@@ -200,7 +208,7 @@ namespace DockerDiagram.ApplicationServices
                                 sourceContainer.NetworkIpMap[netName] = networkOptions.StaticIPv4;
                         }
                     }
-                    else
+                    else if (string.IsNullOrWhiteSpace(sourceContainer.ContainerNetworkMode))
                     {
                         const string defaultNetworkName = "default";
                         if (!visualGroupMap.ContainsKey(defaultNetworkName))
@@ -231,7 +239,7 @@ namespace DockerDiagram.ApplicationServices
                     {
                         foreach (var dep in dependsOn)
                         {
-                            if (nodeMap.TryGetValue(dep, out var targetContainer))
+                            if (nodeMap.TryGetValue(dep, out var targetContainer) && targetContainer.Type == NodeType.Container)
                             {
                                 newSheet.Connectors.Add(new ConnectorViewModel(sourceContainer, targetContainer, PortDirection.Right, PortDirection.Left, dialogService)
                                 {
@@ -275,7 +283,7 @@ namespace DockerDiagram.ApplicationServices
                 var serviceNodeMap = composeData.Services.Keys.ToDictionary(
                     serviceName => serviceName,
                     serviceName => nodeMap[serviceName],
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
                 ComposeDiagramLayoutService.Arrange(newSheet, serviceNodeMap, dependencyMap, 50, 50);
 
                 // =================================================================
@@ -302,9 +310,57 @@ namespace DockerDiagram.ApplicationServices
 
                     try
                     {
+                        string composeProjectName = await composeService.ResolveProjectNameAsync(
+                            selectedFileName, targetProfile, cancellationToken);
+                        var containersBeforeDeployment = currentContainerSvc.GetContainersAsync(cancellationToken);
+                        var volumesBeforeDeployment = currentVolumeSvc.GetVolumesAsync(cancellationToken);
+                        var networksBeforeDeployment = currentNetworkSvc.GetNetworksAsync(cancellationToken);
+                        await Task.WhenAll(containersBeforeDeployment, volumesBeforeDeployment, networksBeforeDeployment);
+                        var existingContainers = containersBeforeDeployment.Result
+                            .Where(container => container.ComposeProjectName == composeProjectName).ToArray();
+                        bool updateExisting = existingContainers.Length != 0 &&
+                            existingContainers.All(container => IsSameComposeSource(container, selectedFileName));
+                        if (updateExisting)
+                        {
+                            if (!dialogService.ShowConfirm(
+                                    $"기존 Compose 프로젝트 '{composeProjectName}'을(를) 이 파일의 설정으로 갱신하시겠습니까?\n설정이 달라진 서비스의 컨테이너는 중지되고 다시 생성될 수 있습니다.",
+                                    "기존 Compose 프로젝트 갱신"))
+                            {
+                                foreach (var node in containerNodes) node.EndCreating();
+                                mainVm.SheetManager.AddExistingSheet(newSheet);
+                                mainVm.SheetManager.MarkAsModified();
+                                sheetTransferred = true;
+                                return;
+                            }
+
+                            var confirmedIds = existingContainers.Select(container => container.Id)
+                                .ToHashSet(StringComparer.Ordinal);
+                            var currentProject = (await currentContainerSvc.GetContainersAsync(cancellationToken))
+                                .Where(container => container.ComposeProjectName == composeProjectName).ToArray();
+                            if (!confirmedIds.SetEquals(currentProject.Select(container => container.Id)) ||
+                                currentProject.Any(container => !IsSameComposeSource(container, selectedFileName)))
+                            {
+                                throw new InvalidOperationException(
+                                    $"'{composeProjectName}' 프로젝트가 갱신 확인 중 변경되었습니다. Compose 파일을 다시 가져오세요.");
+                            }
+                        }
+                        else if (existingContainers.Length != 0 ||
+                                 volumesBeforeDeployment.Result.Any(volume => volume.ComposeProjectName == composeProjectName) ||
+                                 networksBeforeDeployment.Result.Any(network => network.ComposeProjectName == composeProjectName))
+                        {
+                            throw new InvalidOperationException(
+                                $"Docker에 '{composeProjectName}' 이름을 이미 사용 중인 리소스가 있습니다. 이 Compose 파일의 프로젝트로 확인할 수 없어 배포를 중단했습니다.");
+                        }
+
+                        if (!string.Equals(yamlContent, await File.ReadAllTextAsync(selectedFileName, cancellationToken),
+                                StringComparison.Ordinal))
+                            throw new InvalidOperationException("Compose 파일이 확인 중 변경되었습니다. 파일을 다시 가져오세요.");
+
                         var composeResult = await composeService.UpAsync(
                             selectedFileName,
+                            composeProjectName,
                             targetProfile,
+                            updateExisting,
                             cancellationToken);
 
                         foreach (var node in containerNodes) node.EndCreating();
@@ -312,7 +368,7 @@ namespace DockerDiagram.ApplicationServices
                         if (composeResult.Success)
                         {
                             ComposeCommandResult projectList = await composeService.ListContainerIdsAsync(
-                                selectedFileName, targetProfile, cancellationToken);
+                                selectedFileName, composeProjectName, targetProfile, cancellationToken);
                             if (!projectList.Success)
                                 throw new InvalidOperationException(
                                     $"Compose 프로젝트의 컨테이너 목록을 확인하지 못했습니다 (종료 코드 {projectList.ExitCode}).");
@@ -325,14 +381,12 @@ namespace DockerDiagram.ApplicationServices
                             var projectContainers = allContainers
                                 .Where(container => projectIds.Contains(container.Id) &&
                                     container.IsComposeManaged && !container.IsComposeOneOff &&
+                                    container.ComposeProjectName == composeProjectName &&
                                     ComposeConfigContainsFile(container, selectedFileName))
                                 .ToList();
-                            string[] projectNames = projectContainers.Select(container => container.ComposeProjectName)
-                                .Distinct(StringComparer.Ordinal).Take(2).ToArray();
-                            if (projectNames.Length != 1)
+                            if (projectContainers.Count == 0)
                                 throw new InvalidOperationException(
                                     "배포는 완료되었지만 Compose 설정 파일과 일치하는 Docker 프로젝트를 확인하지 못했습니다.");
-                            string composeProjectName = projectNames[0];
                             DockerContainer runtimeProject = projectContainers[0];
                             var allVolumes = await currentVolumeSvc.GetVolumesAsync(cancellationToken);
                             var allNetworks = await currentNetworkSvc.GetNetworksAsync(cancellationToken);
@@ -348,7 +402,7 @@ namespace DockerDiagram.ApplicationServices
 
                             if (newSheet.Groups.FirstOrDefault(group =>
                                     group.Type == GroupType.Network &&
-                                    string.Equals(group.Title, "default", StringComparison.OrdinalIgnoreCase)) is GroupViewModel defaultNetwork)
+                                    string.Equals(group.Title, "default", StringComparison.Ordinal)) is GroupViewModel defaultNetwork)
                             {
                                 defaultNetwork.ComposeNetworkName = $"{composeProjectName}_default";
                             }
@@ -401,6 +455,7 @@ namespace DockerDiagram.ApplicationServices
                                 }
 
                                 volumeNode.DockerVolumeName = matched.Name;
+                                volumeNode.VolumeRuntimeVersion = matched.RuntimeVersion;
                                 volumeNode.Driver = string.IsNullOrWhiteSpace(matched.Driver) ? "local" : matched.Driver;
                                 volumeNode.VolumeLabels = new Dictionary<string, string>(matched.Labels, StringComparer.OrdinalIgnoreCase);
                                 volumeNode.RuntimeResourceId = matched.Name;
@@ -428,7 +483,6 @@ namespace DockerDiagram.ApplicationServices
                                     continue;
                                 }
 
-                                networkGroup.Id = matched.Id;
                                 networkGroup.ComposeNetworkName = matched.Name;
                                 networkGroup.Driver = string.IsNullOrWhiteSpace(matched.Driver) ? "bridge" : matched.Driver;
                                 networkGroup.RuntimeResourceId = matched.Id;
@@ -477,6 +531,7 @@ namespace DockerDiagram.ApplicationServices
                     dialogService.ShowInfo("도커 배포를 취소했습니다. 화면에서 시각적 구성만 확인하실 수 있습니다.", "불러오기 완료");
                 }
                 mainVm.SheetManager.AddExistingSheet(newSheet);
+                mainVm.SheetManager.MarkAsModified();
                 sheetTransferred = true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -512,6 +567,13 @@ namespace DockerDiagram.ApplicationServices
             {
                 pendingNode?.Dispose();
             }
+        }
+
+        private static bool IsSameComposeSource(DockerContainer container, string composeFilePath)
+        {
+            // 가져오기는 단일 -f 파일을 배포하므로 여러 설정 파일을 겹친 프로젝트와 구별합니다.
+            return container.IsComposeManaged && !container.ComposeConfigFiles.Contains(',') &&
+                   ComposeConfigContainsFile(container, composeFilePath);
         }
 
         private static bool ComposeConfigContainsFile(DockerContainer container, string composeFilePath)

@@ -33,7 +33,12 @@
         SwarmConfigReference, // Service -> Config 참조
         KubernetesOwner,     // Kubernetes ownerReferences 기반 관계 (Deployment/ReplicaSet/Pod 등)
         KubernetesSelector,  // Service selector가 Pod label을 선택하는 관계
-        KubernetesVolumeClaim // Pod가 PersistentVolumeClaim을 사용하는 관계
+        KubernetesVolumeClaim, // 워크로드가 PersistentVolumeClaim을 사용하는 관계
+        KubernetesConfigReference,
+        KubernetesSecretReference,
+        DiagramFlow,
+        ContainerToGroup,
+        GroupVolumeMount
     }
 
     /// <summary>

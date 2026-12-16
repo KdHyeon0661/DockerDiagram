@@ -854,8 +854,8 @@ namespace DockerDiagram.ApplicationServices
                 .GroupBy(node => node.ContainerId, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Name, StringComparer.OrdinalIgnoreCase);
             Dictionary<string, string> networkNamesById = application.Groups
-                .Where(group => !string.IsNullOrWhiteSpace(group.Id))
-                .GroupBy(group => group.Id, StringComparer.OrdinalIgnoreCase)
+                .Where(group => !string.IsNullOrWhiteSpace(group.DockerNetworkId))
+                .GroupBy(group => group.DockerNetworkId, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(
                     group => group.Key,
                     group => group.First().DockerNetworkName,

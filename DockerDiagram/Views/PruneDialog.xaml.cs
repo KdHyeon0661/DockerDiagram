@@ -29,6 +29,11 @@ namespace DockerDiagram.Views
             }
         }
 
+        private bool NeedsVolumeScope => chkVolumesTarget.IsChecked == true &&
+            chkAnonymousVolumes.IsChecked != true && chkNamedVolumes.IsChecked != true;
+
+        private bool CanRunPrune => SelectedResources != DockerPruneResource.None && !NeedsVolumeScope;
+
         public DockerPruneOptions PruneOptions => new()
         {
             Target = DockerPruneTarget.System,
@@ -64,21 +69,8 @@ namespace DockerDiagram.Views
 
         private void PruneOption_Changed(object sender, RoutedEventArgs e)
         {
-            if (!IsLoaded)
-                return;
-
-            // 볼륨 카드가 선택된 동안에는 삭제 범위가 비어 있지 않도록 유지한다.
-            if (chkVolumesTarget.IsChecked == true &&
-                chkAnonymousVolumes.IsChecked != true &&
-                chkNamedVolumes.IsChecked != true)
-            {
-                if (ReferenceEquals(sender, chkAnonymousVolumes))
-                    chkNamedVolumes.IsChecked = true;
-                else
-                    chkAnonymousVolumes.IsChecked = true;
-            }
-
-            UpdateScopeSummary();
+            if (IsLoaded)
+                UpdateScopeSummary();
         }
 
         private void SelectAll_Click(object sender, RoutedEventArgs e)
@@ -98,7 +90,6 @@ namespace DockerDiagram.Views
             chkVolumesTarget.IsChecked = false;
             chkNetworks.IsChecked = false;
             chkBuildCache.IsChecked = false;
-            chkRunningContainers.IsChecked = false;
             UpdateOptionState();
         }
 
@@ -115,20 +106,20 @@ namespace DockerDiagram.Views
             VolumeOptionsCard.Opacity = volumesSelected ? 1 : 0.45;
             chkRunningContainers.IsEnabled = containersSelected;
 
+            if (!imagesSelected)
+                chkAllImages.IsChecked = false;
+            if (!volumesSelected)
+            {
+                chkAnonymousVolumes.IsChecked = false;
+                chkNamedVolumes.IsChecked = false;
+            }
             if (!containersSelected)
                 chkRunningContainers.IsChecked = false;
 
             int selectedCount = CountSelectedResources(SelectedResources);
-            ExecuteButton.IsEnabled = selectedCount > 0;
             TargetHelpText.Text = selectedCount == 0
                 ? "정리할 항목을 하나 이상 선택하세요."
                 : $"{selectedCount}개 항목을 함께 정리합니다. 선택된 카드는 파란색으로 표시됩니다.";
-            ScopeTitleText.Text = chkRunningContainers.IsChecked == true
-                ? "위험 작업 포함"
-                : "삭제 예정 범위";
-            ExecuteButton.Content = chkRunningContainers.IsChecked == true
-                ? "확인 후 정리"
-                : "정리 실행";
 
             UpdateScopeSummary();
         }
@@ -152,7 +143,7 @@ namespace DockerDiagram.Views
                     : "dangling 이미지");
             }
 
-            if (resources.HasFlag(DockerPruneResource.Volumes))
+            if (resources.HasFlag(DockerPruneResource.Volumes) && !NeedsVolumeScope)
             {
                 string volumeScope =
                     chkAnonymousVolumes.IsChecked == true && chkNamedVolumes.IsChecked == true
@@ -168,12 +159,16 @@ namespace DockerDiagram.Views
             if (resources.HasFlag(DockerPruneResource.BuildCache))
                 scopes.Add("미사용 빌드 캐시");
 
-            ScopeSummaryText.Text = scopes.Count == 0
-                ? "선택된 정리 대상이 없습니다."
-                : string.Join(", ", scopes) +
-                  "를 정리합니다. 기본 네트워크와 bind mount의 호스트 파일은 삭제하지 않습니다.";
+            string summary = scopes.Count == 0
+                ? string.Empty
+                : string.Join(", ", scopes) + "를 정리합니다.";
+            ScopeSummaryText.Text = NeedsVolumeScope
+                ? ("볼륨 범위에서 익명 볼륨 또는 이름 있는 볼륨을 선택하세요. " + summary).TrimEnd()
+                : scopes.Count == 0
+                    ? "선택된 정리 대상이 없습니다."
+                    : summary + " 기본 네트워크와 bind mount의 호스트 파일은 삭제하지 않습니다.";
 
-            ExecuteButton.IsEnabled = scopes.Count > 0;
+            ExecuteButton.IsEnabled = CanRunPrune;
             ScopeTitleText.Text = chkRunningContainers.IsChecked == true
                 ? "위험 작업 포함"
                 : "삭제 예정 범위";
@@ -203,7 +198,7 @@ namespace DockerDiagram.Views
 
         private void BtnRun_Click(object sender, RoutedEventArgs e)
         {
-            if (SelectedResources == DockerPruneResource.None)
+            if (!CanRunPrune)
                 return;
 
             DialogResult = true;

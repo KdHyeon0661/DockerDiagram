@@ -30,6 +30,7 @@ namespace DockerDiagram.Models
         public string ActualFingerprint { get; init; } = string.Empty;
         public string RuntimeVersionToken { get; init; } = string.Empty;
         public bool RuntimeResourceMissing { get; init; }
+        internal string? LegacyNetworkBaselineDetails { get; init; }
 
         public bool RequiresApply => Action is
             DiagramSyncPlanAction.Create or
@@ -79,18 +80,7 @@ namespace DockerDiagram.Models
             _ => "로컬 전용"
         };
 
-        public string ResourceKindText => ResourceKind switch
-        {
-            RuntimeResourceKind.DockerContainer => "컨테이너",
-            RuntimeResourceKind.DockerVolume => "볼륨",
-            RuntimeResourceKind.DockerNetwork => "네트워크",
-            RuntimeResourceKind.SwarmService => "Swarm 서비스",
-            RuntimeResourceKind.SwarmVolume => "Swarm 볼륨",
-            RuntimeResourceKind.SwarmOverlayNetwork => "Overlay 네트워크",
-            RuntimeResourceKind.SwarmSecret => "Swarm Secret",
-            RuntimeResourceKind.SwarmConfig => "Swarm Config",
-            _ => ResourceKind.ToString()
-        };
+        public string ResourceKindText => DiagramSyncResourceLabels.GetLabel(ResourceKind);
     }
 
     public sealed class DiagramSyncPlan
@@ -109,17 +99,37 @@ namespace DockerDiagram.Models
         public int CreateCount => Items.Count(item => item.Action == DiagramSyncPlanAction.Create);
         public int UpdateCount => Items.Count(item => item.Action == DiagramSyncPlanAction.Update);
         public int DeleteCount => Items.Count(item => item.Action == DiagramSyncPlanAction.Delete);
-        public int ImagePreparationCount => Items.Count(item =>
-            item.ResourceKind == RuntimeResourceKind.DockerContainer &&
-            item.Action is DiagramSyncPlanAction.Create or DiagramSyncPlanAction.Update);
+        public int ImagePreparationCount => Items.Count(NeedsImagePreparation);
         public int ConflictCount => Items.Count(item => item.IsBlocking);
         public int NoChangeCount => Items.Count(item => item.Action == DiagramSyncPlanAction.NoChange);
         public bool HasChanges => Items.Any(item => item.RequiresApply);
         public bool HasBlockingItems => IsStale || Items.Any(item => item.IsBlocking);
         public bool CanApply => IsConnectionAvailable && !HasBlockingItems;
         public DateTime GeneratedAtLocal => GeneratedAtUtc.ToLocalTime();
-        public string SummaryText =>
-            $"생성 {CreateCount} · 수정 {UpdateCount} · 삭제 {DeleteCount} · 이미지 준비 {ImagePreparationCount} · 충돌/확인 {ConflictCount} · 변경 없음 {NoChangeCount}";
+        public string SummaryText
+        {
+            get
+            {
+                int created = 0, updated = 0, deleted = 0, images = 0, conflicts = 0, unchanged = 0;
+                foreach (DiagramSyncPlanItem item in Items)
+                {
+                    switch (item.Action)
+                    {
+                        case DiagramSyncPlanAction.Create: created++; break;
+                        case DiagramSyncPlanAction.Update: updated++; break;
+                        case DiagramSyncPlanAction.Delete: deleted++; break;
+                        case DiagramSyncPlanAction.NoChange: unchanged++; break;
+                    }
+                    if (NeedsImagePreparation(item)) images++;
+                    if (item.IsBlocking) conflicts++;
+                }
+                return $"생성 {created} · 수정 {updated} · 삭제 {deleted} · 이미지 준비 {images} · 충돌/확인 {conflicts} · 변경 없음 {unchanged}";
+            }
+        }
+
+        private static bool NeedsImagePreparation(DiagramSyncPlanItem item) =>
+            item.ResourceKind == RuntimeResourceKind.DockerContainer &&
+            item.Action is DiagramSyncPlanAction.Create or DiagramSyncPlanAction.Update;
     }
 
     public enum DiagramSyncExecutionStatus
@@ -179,18 +189,7 @@ namespace DockerDiagram.Models
             _ => "확인"
         };
 
-        public string ResourceKindText => ResourceKind switch
-        {
-            RuntimeResourceKind.DockerContainer => "컨테이너",
-            RuntimeResourceKind.DockerVolume => "볼륨",
-            RuntimeResourceKind.DockerNetwork => "네트워크",
-            RuntimeResourceKind.SwarmService => "Swarm 서비스",
-            RuntimeResourceKind.SwarmVolume => "Swarm 볼륨",
-            RuntimeResourceKind.SwarmOverlayNetwork => "Overlay 네트워크",
-            RuntimeResourceKind.SwarmSecret => "Swarm Secret",
-            RuntimeResourceKind.SwarmConfig => "Swarm Config",
-            _ => ResourceKind.ToString()
-        };
+        public string ResourceKindText => DiagramSyncResourceLabels.GetLabel(ResourceKind);
     }
 
     public sealed record DiagramSyncExecutionProgress(
@@ -222,8 +221,42 @@ namespace DockerDiagram.Models
         public int CancelledCount => Items.Count(item => item.Status == DiagramSyncExecutionStatus.Cancelled);
         public int RejectedCount => Items.Count(item => item.Status == DiagramSyncExecutionStatus.Rejected);
         public bool IsSuccessful => FailedCount == 0 && CancelledCount == 0 && RejectedCount == 0;
-        public string SummaryText =>
-            $"성공 {SucceededCount} · 정리 {RolledBackCount} · 실패 {FailedCount} · 미실행 {SkippedCount} · 취소/중단 {CancelledCount + RejectedCount}";
+        public string SummaryText
+        {
+            get
+            {
+                int succeeded = 0, rolledBack = 0, failed = 0, skipped = 0, cancelled = 0;
+                foreach (DiagramSyncExecutionItemResult item in Items)
+                {
+                    switch (item.Status)
+                    {
+                        case DiagramSyncExecutionStatus.Succeeded: succeeded++; break;
+                        case DiagramSyncExecutionStatus.RolledBack: rolledBack++; break;
+                        case DiagramSyncExecutionStatus.Failed: failed++; break;
+                        case DiagramSyncExecutionStatus.Skipped: skipped++; break;
+                        case DiagramSyncExecutionStatus.Cancelled:
+                        case DiagramSyncExecutionStatus.Rejected: cancelled++; break;
+                    }
+                }
+                return $"성공 {succeeded} · 정리 {rolledBack} · 실패 {failed} · 미실행 {skipped} · 취소/중단 {cancelled}";
+            }
+        }
         public DateTime FinishedAtLocal => FinishedAtUtc.ToLocalTime();
+    }
+
+    internal static class DiagramSyncResourceLabels
+    {
+        internal static string GetLabel(RuntimeResourceKind kind) => kind switch
+        {
+            RuntimeResourceKind.DockerContainer => "컨테이너",
+            RuntimeResourceKind.DockerVolume => "볼륨",
+            RuntimeResourceKind.DockerNetwork => "네트워크",
+            RuntimeResourceKind.SwarmService => "Swarm 서비스",
+            RuntimeResourceKind.SwarmVolume => "Swarm 볼륨",
+            RuntimeResourceKind.SwarmOverlayNetwork => "Overlay 네트워크",
+            RuntimeResourceKind.SwarmSecret => "Swarm Secret",
+            RuntimeResourceKind.SwarmConfig => "Swarm Config",
+            _ => kind.ToString()
+        };
     }
 }

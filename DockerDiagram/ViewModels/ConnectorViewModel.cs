@@ -17,6 +17,8 @@ namespace DockerDiagram.ViewModels
     /// </summary>
     public class ConnectorViewModel : ViewModelBase
     {
+        public string Id { get; internal set; } = Guid.NewGuid().ToString("N");
+
         #region Fields & Services
         private readonly IDialogService _dialogService;
 
@@ -27,6 +29,7 @@ namespace DockerDiagram.ViewModels
         private bool _isSelected;
         private bool _isBidirectional;
         private bool _isAttached;
+        private bool _applyingConnectionEdit;
         private string _sourceDataLabel = string.Empty;
         private string _targetDataLabel = string.Empty;
 
@@ -51,6 +54,7 @@ namespace DockerDiagram.ViewModels
         /// 데이터가 변경되었음을 부모(시트)에게 알려 도화지 상단에 "수정됨(*)" 표시를 띄우기 위한 이벤트입니다.
         /// </summary>
         public event EventHandler? OnModified;
+        internal event EventHandler? EndpointsChanged;
         #endregion
 
         #region Connection Properties
@@ -119,7 +123,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(SourceLabelY));
                     OnPropertyChanged(nameof(TargetLabelX));
                     OnPropertyChanged(nameof(TargetLabelY));
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -147,9 +151,10 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(CanChangeDirectionMode));
                     OnPropertyChanged(nameof(RelationTypeDisplayName));
                     OnPropertyChanged(nameof(CanEditDataLabels));
+                    OnPropertyChanged(nameof(MountPathLabel));
                     NotifyPublishedPortValidationChanged();
                     NotifySwarmReferenceValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -163,7 +168,7 @@ namespace DockerDiagram.ViewModels
                 {
                     OnPropertyChanged(nameof(TargetDisplayLabel));
                     OnPropertyChanged(nameof(HasTargetDisplayLabel));
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -179,7 +184,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(HasSourceDisplayLabel));
                     OnPropertyChanged(nameof(StrokeColor));
                     OnPropertyChanged(nameof(MountKindDisplayName));
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -194,7 +199,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(SourceDisplayLabel));
                     OnPropertyChanged(nameof(HasSourceDisplayLabel));
                     OnPropertyChanged(nameof(MountAccessModeDisplayName));
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -207,7 +212,7 @@ namespace DockerDiagram.ViewModels
                 if (SetProperty(ref _mountOptions, value ?? string.Empty))
                 {
                     OnPropertyChanged(nameof(MountAdditionalOptions));
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -233,7 +238,7 @@ namespace DockerDiagram.ViewModels
             get => _ipAddress;
             set
             {
-                if (SetProperty(ref _ipAddress, value)) OnModified?.Invoke(this, EventArgs.Empty);
+                if (SetProperty(ref _ipAddress, value)) NotifyModified();
             }
         }
 
@@ -248,7 +253,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(HasSourceDisplayLabel));
                     OnPropertyChanged(nameof(SourceLabelX));
                     OnPropertyChanged(nameof(SourceLabelY));
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -264,7 +269,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(HasTargetDisplayLabel));
                     OnPropertyChanged(nameof(TargetLabelX));
                     OnPropertyChanged(nameof(TargetLabelY));
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -281,7 +286,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(SourceLabelX));
                     OnPropertyChanged(nameof(SourceLabelY));
                     NotifyPublishedPortValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -298,7 +303,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(TargetLabelX));
                     OnPropertyChanged(nameof(TargetLabelY));
                     NotifyPublishedPortValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -315,7 +320,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(TargetLabelX));
                     OnPropertyChanged(nameof(TargetLabelY));
                     NotifyPublishedPortValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -332,7 +337,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(SourceLabelX));
                     OnPropertyChanged(nameof(SourceLabelY));
                     NotifyPublishedPortValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -371,7 +376,7 @@ namespace DockerDiagram.ViewModels
                     OnPropertyChanged(nameof(SourceLabelX));
                     OnPropertyChanged(nameof(SourceLabelY));
                     NotifySwarmReferenceValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -384,7 +389,7 @@ namespace DockerDiagram.ViewModels
                 if (SetProperty(ref _swarmReferenceUid, value ?? string.Empty))
                 {
                     NotifySwarmReferenceValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -397,7 +402,7 @@ namespace DockerDiagram.ViewModels
                 if (SetProperty(ref _swarmReferenceGid, value ?? string.Empty))
                 {
                     NotifySwarmReferenceValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -410,7 +415,7 @@ namespace DockerDiagram.ViewModels
                 if (SetProperty(ref _swarmReferenceMode, value ?? string.Empty))
                 {
                     NotifySwarmReferenceValidationChanged();
-                    OnModified?.Invoke(this, EventArgs.Empty);
+                    NotifyModified();
                 }
             }
         }
@@ -472,22 +477,36 @@ namespace DockerDiagram.ViewModels
             and not RelationType.SwarmConfigReference
             and not RelationType.KubernetesOwner
             and not RelationType.KubernetesSelector
-            and not RelationType.KubernetesVolumeClaim;
+            and not RelationType.KubernetesVolumeClaim
+            and not RelationType.KubernetesConfigReference
+            and not RelationType.KubernetesSecretReference
+            and not RelationType.ContainerToGroup
+            and not RelationType.GroupVolumeMount;
         public bool CanChangeDirectionMode => CanReverseDirection;
         public bool CanEditDataLabels =>
-            RelationType is RelationType.Dependency or RelationType.NetworkAttach;
+            RelationType is RelationType.Dependency or RelationType.NetworkAttach or RelationType.DiagramFlow
+                or RelationType.ContainerToGroup or RelationType.GroupVolumeMount;
+
+        public string MountPathLabel => RelationType == RelationType.ContainerToGroup
+            ? "볼륨 기본 디렉터리"
+            : "컨테이너 경로";
 
         public string RelationTypeDisplayName => RelationType switch
         {
             RelationType.Dependency => "실행 의존성",
             RelationType.VolumeMount => "스토리지 마운트",
             RelationType.NetworkAttach => "네트워크 연결",
+            RelationType.DiagramFlow => "설명용 연결",
+            RelationType.ContainerToGroup => "그룹 구성원 의존성 및 마운트",
+            RelationType.GroupVolumeMount => "그룹 컨테이너 볼륨 마운트",
             RelationType.SwarmPublishedPort => "Swarm 공개 포트",
             RelationType.SwarmSecretReference => "Swarm Secret 참조",
             RelationType.SwarmConfigReference => "Swarm Config 참조",
             RelationType.KubernetesOwner => "Kubernetes 소유 관계",
             RelationType.KubernetesSelector => "Kubernetes Selector",
             RelationType.KubernetesVolumeClaim => "Kubernetes PVC 마운트",
+            RelationType.KubernetesConfigReference => "Kubernetes ConfigMap 참조",
+            RelationType.KubernetesSecretReference => "Kubernetes Secret 참조",
             _ => RelationType.ToString()
         };
 
@@ -521,6 +540,8 @@ namespace DockerDiagram.ViewModels
             RelationType.SwarmConfigReference => "#4D7C6F",
             RelationType.KubernetesOwner => "#326CE5",
             RelationType.KubernetesSelector => "#0B8043",
+            RelationType.KubernetesConfigReference => "#4D7C6F",
+            RelationType.KubernetesSecretReference => "#C08A00",
             _ => "#111111"
         };
         #endregion
@@ -553,6 +574,8 @@ namespace DockerDiagram.ViewModels
         /// </summary>
         public void UpdateConnection(IConnectableItem newSource, PortDirection newSDir, IConnectableItem newTarget, PortDirection newTDir)
         {
+            bool endpointsChanged = !ReferenceEquals(Source, newSource) || !ReferenceEquals(Target, newTarget);
+
             // 기존 대상의 이벤트 구독을 해제합니다.
             // 이렇게 하지 않으면 옛날 노드가 움직일 때마다 이 선이 불필요하게 다시 계산되는 "좀비(Zombie)" 현상이 발생합니다.
             Detach();
@@ -562,6 +585,7 @@ namespace DockerDiagram.ViewModels
             Target = newTarget;
             SourceDir = newSDir;
             TargetDir = newTDir;
+            if (endpointsChanged) EndpointsChanged?.Invoke(this, EventArgs.Empty);
 
             OnPropertyChanged(nameof(Source));
             OnPropertyChanged(nameof(Target));
@@ -572,7 +596,44 @@ namespace DockerDiagram.ViewModels
             Attach();
 
             CalculateRoute(); // 교체된 타겟을 기준으로 경로 재계산
-            OnModified?.Invoke(this, EventArgs.Empty);
+            NotifyModified();
+        }
+
+        private void NotifyModified()
+        {
+            if (!_applyingConnectionEdit)
+                OnModified?.Invoke(this, EventArgs.Empty);
+        }
+
+        internal readonly record struct ConnectionEdit(
+            IConnectableItem Source, PortDirection SourceDir, IConnectableItem Target, PortDirection TargetDir,
+            RelationType Relation, string? MountPath, MountKind MountKind, bool MountReadOnly, string MountOptions,
+            bool IsBidirectional, string SourceLabel, string TargetLabel);
+
+        internal ConnectionEdit CaptureConnectionEdit() =>
+            new(Source, SourceDir, Target, TargetDir, RelationType, MountPath, MountKind, MountReadOnly, MountOptions,
+                IsBidirectional, SourceDataLabel, TargetDataLabel);
+
+        internal void ApplyConnectionEdit(ConnectionEdit edit)
+        {
+            _applyingConnectionEdit = true;
+            try
+            {
+                RelationType = edit.Relation;
+                MountPath = edit.MountPath;
+                MountKind = edit.MountKind;
+                MountReadOnly = edit.MountReadOnly;
+                MountOptions = edit.MountOptions;
+                IsBidirectional = edit.IsBidirectional;
+                SourceDataLabel = edit.SourceLabel;
+                TargetDataLabel = edit.TargetLabel;
+                UpdateConnection(edit.Source, edit.SourceDir, edit.Target, edit.TargetDir);
+            }
+            finally
+            {
+                _applyingConnectionEdit = false;
+            }
+            NotifyModified();
         }
 
         public void ReverseDirection()

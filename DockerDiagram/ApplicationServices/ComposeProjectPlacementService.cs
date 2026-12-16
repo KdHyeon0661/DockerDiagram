@@ -42,24 +42,24 @@ namespace DockerDiagram.ApplicationServices
             var warnings = new List<string>();
             string projectIdentity = project.IdentityKey;
             string layoutInstanceId = Guid.NewGuid().ToString("N");
-            var layoutNodes = new Dictionary<string, NodeViewModel>(StringComparer.OrdinalIgnoreCase);
+            var layoutNodes = new Dictionary<string, NodeViewModel>(StringComparer.Ordinal);
             var containerEntries = new List<(DockerContainer Resource, NodeViewModel Node, string LayoutKey)>();
             var volumeNodes = new Dictionary<string, NodeViewModel>(StringComparer.Ordinal);
-            var networkGroups = new Dictionary<string, GroupViewModel>(StringComparer.OrdinalIgnoreCase);
+            var networkGroups = new Dictionary<string, GroupViewModel>(StringComparer.Ordinal);
 
-            foreach (DockerVolume volume in project.Volumes.OrderBy(volume => volume.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (DockerVolume volume in project.Volumes.OrderBy(volume => volume.Name, StringComparer.Ordinal))
             {
                 NodeViewModel? existingNode = sheet.Nodes.FirstOrDefault(node =>
                     node.Type == NodeType.Volume &&
                     string.Equals(node.DockerVolumeIdentity, volume.Name, StringComparison.Ordinal));
-                NodeViewModel node = existingNode ?? CreateVolumeNode(sheet, volume.Name, volume.Id, originX, originY);
+                NodeViewModel node = existingNode ?? sheet.PlaceNodeAt(volume, originX, originY);
                 node.ComposeProjectName = project.Name;
                 node.ComposeProjectIdentity = projectIdentity;
                 node.ComposeLayoutInstanceId = layoutInstanceId;
                 volumeNodes[volume.Name] = node;
             }
 
-            foreach (DockerNetworkGroup network in project.Networks.OrderBy(network => network.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (DockerNetworkGroup network in project.Networks.OrderBy(network => network.Name, StringComparer.Ordinal))
             {
                 if (string.IsNullOrWhiteSpace(network.Id))
                 {
@@ -81,9 +81,9 @@ namespace DockerDiagram.ApplicationServices
             }
 
             foreach (DockerContainer container in project.Containers
-                         .OrderBy(container => container.ComposeServiceName, StringComparer.OrdinalIgnoreCase)
+                         .OrderBy(container => container.ComposeServiceName, StringComparer.Ordinal)
                          .ThenBy(container => container.ComposeContainerNumber)
-                         .ThenBy(container => container.Name, StringComparer.OrdinalIgnoreCase))
+                         .ThenBy(container => container.Name, StringComparer.Ordinal))
             {
                 NodeViewModel? existingNode = sheet.Nodes.FirstOrDefault(node =>
                     node.Type == NodeType.Container &&
@@ -103,15 +103,15 @@ namespace DockerDiagram.ApplicationServices
 
             var representativeByService = containerEntries
                 .Where(entry => !string.IsNullOrWhiteSpace(entry.Resource.ComposeServiceName))
-                .GroupBy(entry => entry.Resource.ComposeServiceName, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(entry => entry.Resource.ComposeServiceName, StringComparer.Ordinal)
                 .ToDictionary(
                     group => group.Key,
                     group => group.OrderBy(entry => entry.Resource.ComposeContainerNumber).First().LayoutKey,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var dependencyMap = layoutNodes.Keys.ToDictionary(
                 key => key,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
 
             foreach (var entry in containerEntries)
             {
@@ -289,7 +289,6 @@ namespace DockerDiagram.ApplicationServices
         {
             var group = new GroupViewModel(x, y, 220, 150, _dockerService, _dialogService, title, GroupType.Network)
             {
-                Id = networkId,
                 Driver = string.IsNullOrWhiteSpace(driver) ? "bridge" : driver,
                 ComposeNetworkName = dockerNetworkName,
                 ParentSheet = sheet,
@@ -341,7 +340,7 @@ namespace DockerDiagram.ApplicationServices
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Select(item => item.Split(':', 2, StringSplitOptions.TrimEntries)[0])
                 .Where(item => !string.IsNullOrWhiteSpace(item))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Distinct(StringComparer.Ordinal)
                 .ToList();
         }
 

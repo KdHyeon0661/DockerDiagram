@@ -109,6 +109,7 @@ namespace DockerDiagram.Models
         public string OwnershipLabelValue { get; set; } = string.Empty;
         public string OwnershipResourceKey { get; set; } = string.Empty;
         public bool RequiresOwnershipVerification { get; set; }
+        public string VolumeRuntimeVersion { get; set; } = string.Empty;
 
         public ResidualCleanupState State { get; set; } = ResidualCleanupState.Pending;
         public int AttemptCount { get; set; }

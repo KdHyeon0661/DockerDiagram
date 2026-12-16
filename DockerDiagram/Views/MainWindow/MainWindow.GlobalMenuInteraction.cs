@@ -24,6 +24,61 @@ namespace DockerDiagram
             OptionPopup.IsOpen = true;
         }
 
+        private async void ExportPortableProject_Click(object sender, RoutedEventArgs e)
+        {
+            CloseAllOptionPopups();
+            await ViewModel.SheetManager.ExportPortableProjectAsync(() => RequestProjectPassword(exporting: true));
+        }
+
+        private async void ImportPortableProject_Click(object sender, RoutedEventArgs e)
+        {
+            CloseAllOptionPopups();
+            await ViewModel.SheetManager.ImportPortableProjectAsync(() => RequestProjectPassword(exporting: false));
+        }
+
+        private string? RequestProjectPassword(bool exporting)
+        {
+            var dialog = new Views.ProjectPasswordDialog(exporting) { Owner = this };
+            return dialog.ShowDialog() == true ? dialog.ProjectPassword : null;
+        }
+
+        private void ApplyDraftHostPath_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is not System.Windows.Controls.Button
+                {
+                    DataContext: NodeViewModel { Type: NodeType.HostPath, IsDraft: true } pathNode,
+                    Tag: System.Windows.Controls.TextBox input
+                } || pathNode.ParentSheet is not { } sheet)
+                return;
+
+            string path = input.Text.Trim();
+            if (!ContainerMountParser.IsBindSource(path))
+            {
+                _dialogService.ShowMessage("Docker 호스트의 유효한 경로를 입력해 주세요.");
+                return;
+            }
+
+            string previous = pathNode.HostPath;
+            if (path == previous) return;
+
+            foreach (ConnectorViewModel connector in sheet.Connectors.Where(connector =>
+                connector.RelationType == RelationType.VolumeMount &&
+                (ReferenceEquals(connector.Source, pathNode) || ReferenceEquals(connector.Target, pathNode))))
+            {
+                if ((ReferenceEquals(connector.Source, pathNode) ? connector.Target : connector.Source) is not NodeViewModel container)
+                    continue;
+
+                var mounts = container.MountSpecifications.Select(mount => mount.Clone()).ToList();
+                foreach (ContainerMountSpec mount in mounts.Where(mount =>
+                    mount.Kind == MountKind.Bind && mount.Source == previous && mount.Target == connector.MountPath))
+                    mount.Source = path;
+                container.SetMountSpecifications(mounts);
+            }
+
+            pathNode.HostPath = path;
+            ViewModel.SheetManager.MarkAsModified();
+        }
+
         private void ImageDockerButton_Click(object sender, RoutedEventArgs e)
         {
             CloseAllOptionPopups();
@@ -81,15 +136,15 @@ namespace DockerDiagram
             if (ViewModel.ActiveSheet is not SheetViewModel sheet)
                 return;
 
-            Rect? bounds = CalculateSheetItemBounds(sheet.Nodes.Cast<ConnectableItemViewModel>()
-                .Concat(sheet.Groups));
+            Rect? bounds = CalculateSheetItemBounds(sheet);
             if (bounds == null)
             {
                 _dialogService.ShowInfo("현재 시트에 배치된 항목이 없습니다.", "시트 탐색");
                 return;
             }
 
-            FitSheetBounds(sheet, bounds.Value);
+            if (TryGetViewportSize(out double viewportWidth, out double viewportHeight))
+                FitSheetBounds(sheet, bounds.Value, viewportWidth, viewportHeight);
         }
 
         private void FocusSheetSelection_Click(object sender, RoutedEventArgs e)
@@ -149,11 +204,9 @@ namespace DockerDiagram
                 viewportHeight);
         }
 
-        private void FitSheetBounds(SheetViewModel sheet, Rect bounds)
+        private void FitSheetBounds(SheetViewModel sheet, Rect bounds,
+            double viewportWidth, double viewportHeight, bool markModified = true)
         {
-            if (!TryGetViewportSize(out double viewportWidth, out double viewportHeight))
-                return;
-
             const double padding = 72.0;
             const double minimumScale = 0.05;
             double requiredWidth = Math.Max(1.0, bounds.Width + (padding * 2));
@@ -168,7 +221,8 @@ namespace DockerDiagram
                 bounds.Left + (bounds.Width / 2.0),
                 bounds.Top + (bounds.Height / 2.0),
                 viewportWidth,
-                viewportHeight);
+                viewportHeight,
+                markModified);
         }
 
         private void ApplySheetView(
@@ -177,15 +231,19 @@ namespace DockerDiagram
             double centerX,
             double centerY,
             double viewportWidth,
-            double viewportHeight)
+            double viewportHeight,
+            bool markModified = true)
         {
             sheet.Scale = Math.Clamp(scale, 0.05, SheetViewModel.MaximumScale);
             sheet.OffsetX = (viewportWidth / 2.0) - (centerX * sheet.Scale);
             sheet.OffsetY = (viewportHeight / 2.0) - (centerY * sheet.Scale);
             sheet.IsViewportInitialized = true;
             sheet.CaptureViewportCenter(viewportWidth, viewportHeight);
-            ViewModel.SheetManager.MarkAsModified();
-            SheetNavigationPopup.IsOpen = false;
+            if (markModified)
+            {
+                ViewModel.SheetManager.MarkAsModified();
+                SheetNavigationPopup.IsOpen = false;
+            }
         }
 
         private bool TryGetViewportSize(out double width, out double height)
@@ -194,6 +252,9 @@ namespace DockerDiagram
             height = ViewportCanvas.ActualHeight;
             return double.IsFinite(width) && double.IsFinite(height) && width > 0 && height > 0;
         }
+
+        private static Rect? CalculateSheetItemBounds(SheetViewModel sheet) =>
+            CalculateSheetItemBounds(sheet.Nodes.Cast<ConnectableItemViewModel>().Concat(sheet.Groups));
 
         private static Rect? CalculateSheetItemBounds(IEnumerable<ConnectableItemViewModel> items)
         {

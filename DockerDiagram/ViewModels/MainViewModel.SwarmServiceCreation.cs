@@ -10,7 +10,8 @@ namespace DockerDiagram.ViewModels
         public async Task CreateSwarmServiceNodeAsync(
             SwarmServiceCreateOptions options,
             double x,
-            double y)
+            double y,
+            bool stageOnly = false)
         {
             ArgumentNullException.ThrowIfNull(options);
             options.Validate();
@@ -23,8 +24,9 @@ namespace DockerDiagram.ViewModels
             }
             if (creationSheet.IsDiagramInteractionLocked)
                 return;
-            if (creationSheet.IsRuntimeUnavailable ||
-                creationSheet.DockerService is not ISwarmServiceMutationService mutationService)
+            bool deferDockerMutation = stageOnly || ShouldDeferDiagramResourceMutation(creationSheet);
+            var mutationService = creationSheet.DockerService as ISwarmServiceMutationService;
+            if (!deferDockerMutation && mutationService == null)
             {
                 _dialogService.ShowError(
                     "현재 Swarm Manager 연결에서는 서비스 생성 기능을 사용할 수 없습니다.",
@@ -33,7 +35,14 @@ namespace DockerDiagram.ViewModels
             }
 
             SwarmServiceSpecOptions spec = options.Spec;
-            if (SwarmIngressNetworkSupport.RequiresIngress(spec) &&
+            if (deferDockerMutation && creationSheet.Nodes.Any(node => node.IsSwarmService &&
+                string.Equals(node.Name, spec.Name, StringComparison.Ordinal)))
+            {
+                _dialogService.ShowError($"'{spec.Name}' 서비스가 이미 이 시트에 있습니다.", "Create Swarm Service");
+                return;
+            }
+
+            if (!deferDockerMutation && SwarmIngressNetworkSupport.RequiresIngress(spec) &&
                 !await EnsureSwarmIngressNetworkAsync(creationSheet))
             {
                 return;
@@ -82,11 +91,18 @@ namespace DockerDiagram.ViewModels
             node.SwarmDesignManagesPlacement = true;
             node.ResourceOwnership = DiagramResourceOwnership.Managed;
             node.ApplyRuntimeState(RuntimeConnectionState.Disconnected, RuntimeLifecycleState.Stopped);
-            node.DetailStatus = "Creating";
+            node.DetailStatus = deferDockerMutation ? "동기화 대기" : "Creating";
             node.StatusColor = "#7652A8";
 
             creationSheet.Nodes.Add(node);
             IsModified = true;
+
+            if (mutationService == null || deferDockerMutation)
+            {
+                RecordAdditionsFromSnapshot(creationSheet, historyBefore,
+                    $"Add draft Swarm service {spec.Name}", affectsDocker: false);
+                return;
+            }
 
             async Task ApplyCreationAsync(bool revalidate)
             {

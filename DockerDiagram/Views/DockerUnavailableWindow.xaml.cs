@@ -1,10 +1,10 @@
-using System.ComponentModel;
 using System.Windows;
 
 namespace DockerDiagram.Views
 {
     public enum DockerUnavailableChoice
     {
+        Dismissed,
         Exit,
         Offline,
         Retry
@@ -12,9 +12,7 @@ namespace DockerDiagram.Views
 
     public partial class DockerUnavailableWindow : Window
     {
-        private bool _choiceMade;
-
-        public DockerUnavailableChoice Choice { get; private set; } = DockerUnavailableChoice.Exit;
+        public DockerUnavailableChoice Choice { get; private set; }
 
         public DockerUnavailableWindow(bool dockerProcessRunning, string unavailableReason)
         {
@@ -39,16 +37,8 @@ namespace DockerDiagram.Views
 
         private void Complete(DockerUnavailableChoice choice)
         {
-            _choiceMade = true;
             Choice = choice;
             DialogResult = true;
-        }
-
-        protected override void OnClosing(CancelEventArgs e)
-        {
-            if (!_choiceMade)
-                Choice = DockerUnavailableChoice.Exit;
-            base.OnClosing(e);
         }
     }
 }

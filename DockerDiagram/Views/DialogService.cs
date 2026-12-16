@@ -30,6 +30,25 @@ namespace DockerDiagram.Views
             return result == MessageBoxResult.Yes;
         }
 
+        public bool ReviewDockerSynchronizationPlan(DiagramSyncPlan plan)
+        {
+            var window = new DockerSynchronizationReviewWindow(plan);
+            Window? owner = Application.Current?.Windows.OfType<Window>().FirstOrDefault(candidate => candidate.IsActive);
+            if (owner != null)
+                window.Owner = owner;
+            return window.ShowDialog() == true;
+        }
+
+        public bool ReviewKubernetesManifest(object ownerContext, KubernetesManifestReview review)
+        {
+            var window = new RawInspectWindow("Kubernetes Manifest 변경 검토", review.Summary,
+                "서버 미리 적용 결과", review.HasChanges)
+            {
+                Owner = ResolveOwner(ownerContext)
+            };
+            return window.ShowDialog() == true;
+        }
+
         public void ShowInfo(string message, string title)
         {
             MessageBox.Show(message, title, MessageBoxButton.OK, MessageBoxImage.Information);

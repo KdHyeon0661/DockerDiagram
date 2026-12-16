@@ -162,9 +162,9 @@ namespace DockerDiagram.Diagram
             var diagnostics = new List<string>();
             var orderedServiceIds = serviceNodes.Keys
                 .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Distinct(StringComparer.Ordinal)
                 .ToArray();
-            var serviceIdSet = new HashSet<string>(orderedServiceIds, StringComparer.OrdinalIgnoreCase);
+            var serviceIdSet = new HashSet<string>(orderedServiceIds, StringComparer.Ordinal);
             IReadOnlyList<ComposeLayoutEdge> dependencyEdges = BuildDisplayDependencyEdges(
                 orderedServiceIds,
                 dependsOnByService,
@@ -181,7 +181,7 @@ namespace DockerDiagram.Diagram
                     (IEqualityComparer<NodeViewModel>)ReferenceEqualityComparer.Instance);
             var serviceOrder = orderedServiceIds
                 .Select((id, index) => (id, index))
-                .ToDictionary(item => item.id, item => item.index, StringComparer.OrdinalIgnoreCase);
+                .ToDictionary(item => item.id, item => item.index, StringComparer.Ordinal);
 
             IReadOnlyCollection<NodeViewModel> volumeNodes =
                 scopedVolumes ?? sheet.Nodes.Where(IsStorageNode).ToList();
@@ -191,8 +191,8 @@ namespace DockerDiagram.Diagram
                 "volume");
             var volumeOwners = volumeIdByNode.Values.ToDictionary(
                 id => id,
-                _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                StringComparer.OrdinalIgnoreCase);
+                _ => new HashSet<string>(StringComparer.Ordinal),
+                StringComparer.Ordinal);
 
             foreach (ConnectorViewModel connector in sheet.Connectors
                          .Where(item => item.RelationType == RelationType.VolumeMount))
@@ -239,7 +239,7 @@ namespace DockerDiagram.Diagram
                     pair.Key.ContainedNodes
                         .Where(serviceIdByNode.ContainsKey)
                         .Select(node => serviceIdByNode[node])
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Distinct(StringComparer.Ordinal)
                         .OrderBy(id => serviceOrder[id])
                         .ToArray()))
                 .ToArray();
@@ -251,10 +251,10 @@ namespace DockerDiagram.Diagram
                 {
                     ComposeLayoutNetwork left = networks[leftIndex];
                     ComposeLayoutNetwork right = networks[rightIndex];
-                    var leftMembers = new HashSet<string>(left.MemberIds, StringComparer.OrdinalIgnoreCase);
-                    var rightMembers = new HashSet<string>(right.MemberIds, StringComparer.OrdinalIgnoreCase);
+                    var leftMembers = new HashSet<string>(left.MemberIds, StringComparer.Ordinal);
+                    var rightMembers = new HashSet<string>(right.MemberIds, StringComparer.Ordinal);
                     string[] sharedMembers = leftMembers
-                        .Intersect(rightMembers, StringComparer.OrdinalIgnoreCase)
+                        .Intersect(rightMembers, StringComparer.Ordinal)
                         .OrderBy(id => serviceOrder[id])
                         .ToArray();
                     networkRelations.Add(new ComposeLayoutNetworkRelation(
@@ -268,7 +268,7 @@ namespace DockerDiagram.Diagram
             var ownedVolumesByService = orderedServiceIds.ToDictionary(
                 id => id,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             foreach (ComposeLayoutVolume volume in volumes)
             {
                 foreach (string ownerId in volume.OwnerIds)
@@ -278,7 +278,7 @@ namespace DockerDiagram.Diagram
             var networksByService = orderedServiceIds.ToDictionary(
                 id => id,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             foreach (ComposeLayoutNetwork network in networks)
             {
                 foreach (string memberId in network.MemberIds)
@@ -298,7 +298,7 @@ namespace DockerDiagram.Diagram
                     topology.CycleNodeIds.Contains(id),
                     ownedVolumesByService[id].ToArray(),
                     networksByService[id].ToArray()),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
 
             return new ComposeLayoutGraph(
                 topology,
@@ -319,8 +319,8 @@ namespace DockerDiagram.Diagram
             ArgumentNullException.ThrowIfNull(leftMemberIds);
             ArgumentNullException.ThrowIfNull(rightMemberIds);
 
-            var left = new HashSet<string>(leftMemberIds, StringComparer.OrdinalIgnoreCase);
-            var right = new HashSet<string>(rightMemberIds, StringComparer.OrdinalIgnoreCase);
+            var left = new HashSet<string>(leftMemberIds, StringComparer.Ordinal);
+            var right = new HashSet<string>(rightMemberIds, StringComparer.Ordinal);
 
             if (left.SetEquals(right)) return ComposeNetworkRelationKind.Identical;
             if (left.IsSupersetOf(right)) return ComposeNetworkRelationKind.LeftContainsRight;
@@ -345,7 +345,7 @@ namespace DockerDiagram.Diagram
         {
             var serviceIdSet = new HashSet<string>(
                 serviceIds.Where(id => !string.IsNullOrWhiteSpace(id)),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             var edges = new List<ComposeLayoutEdge>();
             foreach ((string dependentId, List<string> dependencies) in dependsOnByService)
             {
@@ -379,7 +379,7 @@ namespace DockerDiagram.Diagram
             where T : class
         {
             var result = new Dictionary<T, string>(ReferenceEqualityComparer.Instance);
-            var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var usedIds = new HashSet<string>(StringComparer.Ordinal);
             int fallbackIndex = 1;
 
             foreach (T item in items.Distinct<T>(ReferenceEqualityComparer.Instance))

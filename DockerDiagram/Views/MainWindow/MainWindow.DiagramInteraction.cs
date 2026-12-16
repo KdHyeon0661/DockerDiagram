@@ -377,12 +377,9 @@ namespace DockerDiagram
                     targetBounds = new Rect(current.X, current.Y, 0, 0);
                 }
 
-                var hitResult = VisualTreeHelper.HitTest(ZoomPanGrid, e.GetPosition(ZoomPanGrid));
-                var hitElement = hitResult == null
-                    ? null
-                    : FindParent<FrameworkElement>(hitResult.VisualHit, element => element.DataContext is IConnectableItem);
-                if (hitElement?.DataContext is IConnectableItem hoverItem)
+                if (FindReconnectTarget(e.GetPosition(ZoomPanGrid)) is { } hoverItem)
                 {
+                    ShowConnectorTargetPreview(hoverItem);
                     IConnectableItem routeSource = _reconnectType == "Source"
                         ? hoverItem
                         : _reconnectingConn.Source;
@@ -393,6 +390,7 @@ namespace DockerDiagram
                     return;
                 }
 
+                ShowConnectorTargetPreview(null);
                 try
                 {
                     PointCollection route = OrthogonalRouter.GetRoute(
@@ -422,24 +420,14 @@ namespace DockerDiagram
                     : new Rect(_sourceItem.X, _sourceItem.Y, _sourceItem.Width, _sourceItem.Height);
                 Rect targetBounds = new Rect(current.X, current.Y, 0, 0);
 
-                if (_lastHitPort != null)
+                if (FindNewConnectionTarget(e.GetPosition(ZoomPanGrid)) is { } targetItem)
                 {
-                    _lastHitPort.Background = Brushes.Transparent;
-                    _lastHitPort = null;
-                }
-
-                var hitResult = VisualTreeHelper.HitTest(ZoomPanGrid, e.GetPosition(ZoomPanGrid));
-                var hitElement = hitResult == null
-                    ? null
-                    : FindParent<FrameworkElement>(hitResult.VisualHit, element => element.DataContext is IConnectableItem);
-                if (hitElement?.DataContext is IConnectableItem targetItem && targetItem != _sourceItem)
-                {
-                    Rect targetRect = new Rect(targetItem.X, targetItem.Y, targetItem.Width, targetItem.Height);
-                    PortDirection targetDirection = GetClosestDirection(current, targetRect);
+                    ShowConnectorTargetPreview(targetItem);
                     TempPolyline.Points = ConnectorRoutePlanner.Calculate(_sourceItem, targetItem).Points;
                     return;
                 }
 
+                ShowConnectorTargetPreview(null);
                 try
                 {
                     PointCollection route = OrthogonalRouter.GetRoute(
@@ -459,6 +447,67 @@ namespace DockerDiagram
                 }
             }
         }
+
+        private IConnectableItem? FindNewConnectionTarget(Point point) =>
+            _sourceItem is { } source && DataContext is MainViewModel vm
+                ? HitConnectionTarget(ZoomPanGrid, point, (Keyboard.Modifiers & ModifierKeys.Alt) != 0,
+                    target => vm.CanConnectAt(source, target))
+                : null;
+
+        private IConnectableItem? FindReconnectTarget(Point point) =>
+            _reconnectingConn is { } connector && DataContext is MainViewModel vm
+                ? HitConnectionTarget(ZoomPanGrid, point, (Keyboard.Modifiers & ModifierKeys.Alt) != 0,
+                    target => _reconnectType == "Source"
+                        ? vm.CanReconnectAt(connector, target, connector.Target)
+                        : vm.CanReconnectAt(connector, connector.Source, target))
+                : null;
+
+        internal static IConnectableItem? HitConnectionTarget(
+            Visual canvas, Point point, bool preferGroup, Func<IConnectableItem, bool> accepts)
+        {
+            IConnectableItem? selected = null;
+            var inspected = new HashSet<IConnectableItem>(ReferenceEqualityComparer.Instance);
+            VisualTreeHelper.HitTest(canvas, null, result =>
+            {
+                if (FindParent<FrameworkElement>(result.VisualHit, element => element.DataContext is IConnectableItem)
+                        ?.DataContext is not IConnectableItem candidate ||
+                    !inspected.Add(candidate) || !accepts(candidate))
+                {
+                    return HitTestResultBehavior.Continue;
+                }
+
+                selected ??= candidate;
+                if (preferGroup && candidate is not GroupViewModel)
+                    return HitTestResultBehavior.Continue;
+
+                selected = candidate;
+                return HitTestResultBehavior.Stop;
+            }, new PointHitTestParameters(point));
+            return selected;
+        }
+
+        private void ShowConnectorTargetPreview(IConnectableItem? target)
+        {
+            if (target == null || !ZoomPanGrid.IsMouseCaptureWithin)
+            {
+                ConnectorTargetPreview.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            Canvas.SetLeft(ConnectorTargetOutline, target.X);
+            Canvas.SetTop(ConnectorTargetOutline, target.Y);
+            ConnectorTargetOutline.Width = target.Width;
+            ConnectorTargetOutline.Height = target.Height;
+
+            Canvas.SetLeft(ConnectorTargetBadge, target.X + 6);
+            Canvas.SetTop(ConnectorTargetBadge, target.Y + 6);
+            string kind = target is GroupViewModel ? "그룹" : "노드";
+            ConnectorTargetLabel.Text = $"{kind} · {target.Name}";
+            ConnectorTargetPreview.Visibility = Visibility.Visible;
+        }
+
+        private void ConnectorDrag_LostMouseCapture(object sender, MouseEventArgs e) => ShowConnectorTargetPreview(null);
+
         /// <summary>
         /// 캔버스 위에서 마우스 왼쪽 버튼을 뗐을 때 호출되는 최종 이벤트 핸들러입니다.
         /// 드래그로 진행 중이던 시각적 상호작용(영역 그리기, 노드/그룹 이동, 연결선 긋기, 리사이징 등)을 확정하고,
@@ -470,7 +519,7 @@ namespace DockerDiagram
             // 최상위 이벤트 핸들러이므로 내부 비동기 예외를 여기서 처리합니다.
             try
             {
-                _isClickedOnTab = false;
+                _pressedSheetTab = null;
 
                 // 1. [그리기 모드 완료] (그룹 또는 네트워크)
                 if (ViewportCanvas.IsMouseCaptured && (_isGroupingMode || _isNetworkDrawingMode))
@@ -499,6 +548,7 @@ namespace DockerDiagram
                             {
                                 if (_pendingSwarmDraftGroupKind.Value == RuntimeResourceKind.SwarmOverlayNetwork)
                                 {
+                                    var keepLocal = vm.ActiveSheet?.CaptureDockerDesignEdit();
                                     var dialog = new Views.NetworkDialog(
                                         _dialogService,
                                         Views.NetworkDialogMode.SwarmOverlay)
@@ -512,7 +562,8 @@ namespace DockerDiagram
                                             x,
                                             y,
                                             w,
-                                            h);
+                                            h,
+                                            stageOnly: keepLocal?.Invoke() == true);
                                     }
                                 }
                                 else
@@ -558,11 +609,13 @@ namespace DockerDiagram
                                 }
                                 else
                                 {
+                                    var keepLocal = vm.ActiveSheet.CaptureDockerDesignEdit();
                                     var dlg = new Views.NetworkDialog(_dialogService);
                                     dlg.Owner = this;
                                     if (dlg.ShowDialog() == true)
                                     {
-                                        await vm.CreateNewNetworkGroupAsync(dlg.CreateOptions, x, y, w, h);
+                                        await vm.CreateNewNetworkGroupAsync(dlg.CreateOptions, x, y, w, h,
+                                            stageOnly: keepLocal());
                                     }
                                 }
                             }
@@ -623,30 +676,25 @@ namespace DockerDiagram
 
                 if (_isSelectionMoving)
                 {
-                    if (DataContext is MainViewModel selectionVm &&
-                        selectionVm.ActiveSheet is SheetViewModel selectionSheet)
+                    try
                     {
-                        foreach (NodeViewModel node in _selectionMoveMembershipNodes)
-                            await RefreshNodeGroupMembershipAsync(selectionSheet, node);
-
-                        var afterNodes = _selectionMoveNodes.ToDictionary(
-                            node => node,
-                            node => new Rect(node.X, node.Y, node.Width, node.Height));
-                        var afterGroups = _selectionMoveGroups.ToDictionary(
-                            group => group,
-                            group => new Rect(group.X, group.Y, group.Width, group.Height));
-                        selectionVm.RecordSelectionMove(
-                            selectionSheet,
-                            _selectionMoveBeforeNodes,
-                            afterNodes,
-                            _selectionMoveBeforeGroups,
-                            afterGroups,
-                            _selectionMoveMembershipNodes,
-                            $"Move {selectionVm.Inspector.SelectionCount} selected items");
+                        if (DataContext is MainViewModel selectionVm &&
+                            selectionVm.ActiveSheet is SheetViewModel selectionSheet)
+                        {
+                            var afterNodes = _selectionMoveNodes.ToDictionary(node => node,
+                                node => new Rect(node.X, node.Y, node.Width, node.Height));
+                            var afterGroups = _selectionMoveGroups.ToDictionary(group => group,
+                                group => new Rect(group.X, group.Y, group.Width, group.Height));
+                            await selectionVm.CompleteSelectionMoveAsync(selectionSheet,
+                                _selectionMoveBeforeNodes, afterNodes, _selectionMoveBeforeGroups, afterGroups,
+                                _selectionMoveMembershipNodes, $"Move {selectionVm.Inspector.SelectionCount} selected items");
+                        }
                     }
-
-                    _selectionMoveCaptureElement?.ReleaseMouseCapture();
-                    ResetSelectionMoveState();
+                    finally
+                    {
+                        _selectionMoveCaptureElement?.ReleaseMouseCapture();
+                        ResetSelectionMoveState();
+                    }
                     e.Handled = true;
                     return;
                 }
@@ -656,72 +704,47 @@ namespace DockerDiagram
                 // 2. 그룹 이동 종료
                 if (_isGroupMoving)
                 {
-                    if (_movingGroup != null && DataContext is MainViewModel vm)
-                    {
-                        var after = new Rect(_movingGroup.X, _movingGroup.Y, _movingGroup.Width, _movingGroup.Height);
-                        vm.RecordGroupRectChange(_movingGroup, _groupMoveStartRect, after, $"Move group {_movingGroup.Title}");
-                    }
+                    GroupViewModel? movedGroup = _movingGroup;
+                    var beforeNodes = _groupMoveStartNodes;
+                    Rect before = _groupMoveStartRect;
                     _isGroupMoving = false;
-                    Mouse.Capture(null);
                     _movingGroup = null;
+                    _groupMoveStartNodes = [];
+                    Mouse.Capture(null);
+                    if (movedGroup != null && DataContext is MainViewModel vm)
+                        await vm.CompleteGroupRectChangeAsync(movedGroup, before, beforeNodes, $"Move group {movedGroup.Title}");
                 }
 
                 // 3. 노드 드래그 종료
                 if (_isNodeDragging)
                 {
-                    if (_draggedNodeElement != null && _draggedNodeElement.DataContext is NodeViewModel nodeVm)
-                    {
-                        var sheet = (DataContext as MainViewModel)?.ActiveSheet;
-                        if (sheet != null)
-                        {
-                            // 이동이 끝난 노드의 위치를 기반으로 어떤 그룹 영역에 포함되는지 검사하여 자동 소속 처리
-                            var targetGroups = sheet.FindGroupsAt(nodeVm.X, nodeVm.Y, nodeVm.Width, nodeVm.Height);
-
-                            foreach (var group in sheet.Groups)
-                            {
-                                if (targetGroups.Contains(group))
-                                {
-                                    await group.AddNodeAsync(nodeVm);
-                                }
-                                else
-                                {
-                                    await group.RemoveNodeAsync(nodeVm);
-                                }
-                            }
-                        }
-                        if (DataContext is MainViewModel historyVm)
-                        {
-                            var after = new Rect(nodeVm.X, nodeVm.Y, nodeVm.Width, nodeVm.Height);
-                            historyVm.RecordNodeRectChange(nodeVm, _nodeDragStartRect, after, $"Move node {nodeVm.Name}");
-                        }
-                        _draggedNodeElement.ReleaseMouseCapture();
-                    }
+                    FrameworkElement? element = _draggedNodeElement;
                     _isNodeDragging = false;
                     _draggedNodeElement = null;
+                    element?.ReleaseMouseCapture();
+                    if (element?.DataContext is NodeViewModel node && DataContext is MainViewModel vm)
+                    {
+                        Rect after = new(node.X, node.Y, node.Width, node.Height);
+                        await vm.CompleteNodeRectChangeAsync(node, _nodeDragStartRect, after, $"Move node {node.Name}");
+                    }
                 }
 
                 // 4. 재연결 종료 (IConnectableItem 적용)
                 if (_isReconnecting && _reconnectingConn != null)
                 {
                     _isReconnecting = false;
+                    ShowConnectorTargetPreview(null);
                     (Mouse.Captured as FrameworkElement)?.ReleaseMouseCapture();
                     if (TempPolyline != null) TempPolyline.Visibility = Visibility.Collapsed;
 
-                    // 히트 테스트 및 연결 업데이트
-                    var hitResult = VisualTreeHelper.HitTest(ZoomPanGrid, e.GetPosition(ZoomPanGrid));
-                    if (hitResult != null)
+                    if (DataContext is MainViewModel vm && FindReconnectTarget(e.GetPosition(ZoomPanGrid)) is { } target)
                     {
-                        var hitNodeObj = FindParent<FrameworkElement>(hitResult.VisualHit, x => x.DataContext is IConnectableItem);
-                        if (hitNodeObj != null && hitNodeObj.DataContext is IConnectableItem hitItem)
-                        {
-                            Rect nodeRect = new Rect(hitItem.X, hitItem.Y, hitItem.Width, hitItem.Height);
-                            PortDirection newDir = GetClosestDirection(GetWorldPosition(e), nodeRect);
-
-                            if (_reconnectType == "Source")
-                                _reconnectingConn.UpdateConnection(hitItem, newDir, _reconnectingConn.Target, _reconnectingConn.TargetDir);
-                            else
-                                _reconnectingConn.UpdateConnection(_reconnectingConn.Source, _reconnectingConn.SourceDir, hitItem, newDir);
-                        }
+                        var bounds = new Rect(target.X, target.Y, target.Width, target.Height);
+                        PortDirection direction = GetClosestDirection(GetWorldPosition(e), bounds);
+                        if (_reconnectType == "Source")
+                            vm.TryReconnect(_reconnectingConn, target, direction, _reconnectingConn.Target, _reconnectingConn.TargetDir);
+                        else
+                            vm.TryReconnect(_reconnectingConn, _reconnectingConn.Source, _reconnectingConn.SourceDir, target, direction);
                     }
                     _reconnectingConn = null;
                     return;
@@ -735,16 +758,18 @@ namespace DockerDiagram
 
                     if (_resizingGroup != null)
                     {
-                        var vm = DataContext as MainViewModel;
-                        vm?.ActiveSheet?.UpdateGroupLayering();
-                        var after = new Rect(_resizingGroup.X, _resizingGroup.Y, _resizingGroup.Width, _resizingGroup.Height);
-                        vm?.RecordGroupRectChange(_resizingGroup, _resizeStartGroupRect, after, $"Resize group {_resizingGroup.Title}");
+                        GroupViewModel resized = _resizingGroup;
+                        _resizingGroup = null;
+                        if (DataContext is MainViewModel vm)
+                            await vm.CompleteGroupRectChangeAsync(resized, _resizeStartGroupRect, null, $"Resize group {resized.Title}");
                     }
                     else if (_resizingNode != null)
                     {
-                        var vm = DataContext as MainViewModel;
-                        var after = new Rect(_resizingNode.X, _resizingNode.Y, _resizingNode.Width, _resizingNode.Height);
-                        vm?.RecordNodeRectChange(_resizingNode, _resizeStartNodeRect, after, $"Resize node {_resizingNode.Name}");
+                        NodeViewModel resized = _resizingNode;
+                        _resizingNode = null;
+                        Rect after = new(resized.X, resized.Y, resized.Width, resized.Height);
+                        if (DataContext is MainViewModel vm)
+                            await vm.CompleteNodeRectChangeAsync(resized, _resizeStartNodeRect, after, $"Resize node {resized.Name}");
                     }
 
                     _resizingNode = null;
@@ -755,32 +780,20 @@ namespace DockerDiagram
                 if (_isConnecting)
                 {
                     _isConnecting = false;
+                    ShowConnectorTargetPreview(null);
                     Mouse.Capture(null);
                     if (TempPolyline != null) TempPolyline.Visibility = Visibility.Collapsed;
-                    if (_lastHitPort != null) { _lastHitPort.Background = System.Windows.Media.Brushes.Transparent; _lastHitPort = null; }
 
-                    var hitResult = VisualTreeHelper.HitTest(ZoomPanGrid, e.GetPosition(ZoomPanGrid));
-                    if (hitResult != null)
-                    {
-                        var hitNodeObj = FindParent<FrameworkElement>(hitResult.VisualHit, el => el.DataContext is IConnectableItem);
-                        if (hitNodeObj != null && hitNodeObj.DataContext is IConnectableItem targetItem)
-                        {
-                            // 그룹은 IsCreating 속성이 없으므로, NodeViewModel일 때만 확인하도록 캐스팅 처리
-                            bool isCreating = (targetItem as NodeViewModel)?.IsCreating ?? false;
-
-                            if (!isCreating && targetItem != _sourceItem && _sourceItem != null)
-                            {
-                                Rect targetRect = new Rect(targetItem.X, targetItem.Y, targetItem.Width, targetItem.Height);
-                                PortDirection targetDir = GetClosestDirection(GetWorldPosition(e), targetRect);
-
-                                if (DataContext is MainViewModel mainViewModel)
-                                {
-                                    await mainViewModel.AddConnectionAsync(_sourceItem, targetItem, _sourceDir, targetDir);
-                                }
-                            }
-                        }
-                    }
+                    IConnectableItem? target = FindNewConnectionTarget(e.GetPosition(ZoomPanGrid));
+                    IConnectableItem? source = _sourceItem;
+                    PortDirection sourceDir = _sourceDir;
                     _sourceItem = null;
+                    if (DataContext is MainViewModel vm && source != null && target != null)
+                    {
+                        var bounds = new Rect(target.X, target.Y, target.Width, target.Height);
+                        PortDirection direction = GetClosestDirection(GetWorldPosition(e), bounds);
+                        await vm.AddConnectionAsync(source, target, sourceDir, direction);
+                    }
                 }
             }
             catch (Exception ex)
@@ -988,21 +1001,6 @@ namespace DockerDiagram
 
         private static bool IsAdditiveSelectionModifier() =>
             (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != ModifierKeys.None;
-
-        private static async Task RefreshNodeGroupMembershipAsync(
-            SheetViewModel sheet,
-            NodeViewModel node)
-        {
-            IReadOnlyCollection<GroupViewModel> targetGroups =
-                sheet.FindGroupsAt(node.X, node.Y, node.Width, node.Height);
-            foreach (GroupViewModel group in sheet.Groups)
-            {
-                if (targetGroups.Contains(group))
-                    await group.AddNodeAsync(node);
-                else
-                    await group.RemoveNodeAsync(node);
-            }
-        }
 
         private void ResetSelectionMoveState()
         {

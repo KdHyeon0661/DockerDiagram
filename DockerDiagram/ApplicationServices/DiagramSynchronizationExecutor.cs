@@ -25,11 +25,26 @@ namespace DockerDiagram.ApplicationServices
             _dialogService = dialogService;
         }
 
-        public async Task<DiagramSyncExecutionResult> ApplyAsync(
+        public Task<DiagramSyncExecutionResult> ApplyAsync(
             SheetViewModel sheet,
             DiagramSyncPlan approvedPlan,
             IProgress<DiagramSyncExecutionProgress>? progress = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default) =>
+            ApplyPlanAsync(sheet, approvedPlan, progress, cancellationToken, deletionBindingIds: null);
+
+        internal Task<DiagramSyncExecutionResult> ApplyDeletionAsync(
+            SheetViewModel sheet,
+            DiagramSyncPlan approvedPlan,
+            IReadOnlySet<string> deletionBindingIds,
+            CancellationToken cancellationToken) =>
+            ApplyPlanAsync(sheet, approvedPlan, progress: null, cancellationToken, deletionBindingIds);
+
+        private async Task<DiagramSyncExecutionResult> ApplyPlanAsync(
+            SheetViewModel sheet,
+            DiagramSyncPlan approvedPlan,
+            IProgress<DiagramSyncExecutionProgress>? progress,
+            CancellationToken cancellationToken,
+            IReadOnlySet<string>? deletionBindingIds)
         {
             ArgumentNullException.ThrowIfNull(sheet);
             ArgumentNullException.ThrowIfNull(approvedPlan);
@@ -39,7 +54,7 @@ namespace DockerDiagram.ApplicationServices
             if (rejection != null)
                 return Rejected(approvedPlan, startedAtUtc, rejection);
 
-            DiagramSyncPlan freshPlan = await _planner.BuildPlanAsync(sheet, cancellationToken);
+            DiagramSyncPlan freshPlan = await _planner.BuildPlanAsync(sheet, preparation: null, cancellationToken, deletionBindingIds);
             rejection = ValidateFreshPlan(approvedPlan, freshPlan);
             if (rejection != null)
                 return Rejected(approvedPlan, startedAtUtc, rejection);
@@ -55,12 +70,19 @@ namespace DockerDiagram.ApplicationServices
                 .OrderBy(ActionExecutionOrder)
                 .ThenBy(item => item.ResourceName, StringComparer.CurrentCultureIgnoreCase)
                 .ToList();
+            if (deletionBindingIds != null && workItems.Any(item => item.Action != DiagramSyncPlanAction.Delete))
+                return Rejected(approvedPlan, startedAtUtc, "시트 정리에는 삭제 작업만 포함할 수 있습니다.");
+
             string? deletionPreflightFailure = await PreflightDeletionBatchAsync(
                 sheet,
                 workItems,
                 cancellationToken);
             if (deletionPreflightFailure != null)
                 return Rejected(approvedPlan, startedAtUtc, deletionPreflightFailure);
+
+            rejection = ValidateApprovedPlan(sheet, approvedPlan);
+            if (rejection != null)
+                return Rejected(approvedPlan, startedAtUtc, rejection);
 
             var results = new List<DiagramSyncExecutionItemResult>(workItems.Count);
             var updateRollbacks = new Dictionary<string, Func<Task>>(StringComparer.Ordinal);
@@ -80,7 +102,8 @@ namespace DockerDiagram.ApplicationServices
                     ClearPreviousIssues(sheet, freshPlan.Items);
                     // 생성 작업이 외부 네트워크/Secret 등을 참조할 수 있도록
                     // 읽기 전용 비교에서 확인한 ID를 우선 반영합니다.
-                    ReconcileNoChangeItems(sheet, freshPlan, itemsByBinding, bindingsById);
+                    if (deletionBindingIds == null)
+                        ReconcileNoChangeItems(sheet, freshPlan, itemsByBinding, bindingsById);
 
                     for (int index = 0; index < workItems.Count; index++)
                     {
@@ -144,6 +167,8 @@ namespace DockerDiagram.ApplicationServices
                                 planItem,
                                 mutation.RuntimeResourceId,
                                 appliedRuntimeVersionToken);
+                            if (mutation.AppliedGroupMounts is { } groupMounts)
+                                binding.AppliedGroupMounts = groupMounts.Count == 0 ? null : groupMounts;
                             if (planItem.Action == DiagramSyncPlanAction.Delete)
                                 sheet.ResourceBindings.Remove(binding);
 
@@ -163,6 +188,8 @@ namespace DockerDiagram.ApplicationServices
                         {
                             RestorePendingState(binding, item, planItem.Action);
                             binding.RuntimeResourceId = ex.CurrentRuntimeResourceId;
+                            if (binding.Ownership == DiagramResourceOwnership.ExternalReference)
+                                binding.ExternalReference = ex.CurrentRuntimeResourceId;
                             binding.LastError = ex.Message;
                             if (item is NodeViewModel failedNode)
                             {
@@ -197,6 +224,13 @@ namespace DockerDiagram.ApplicationServices
                                 DiagramSyncExecutionStatus.Cancelled,
                                 "Docker 작업 취소 요청을 처리했습니다."));
                             cancelled = true;
+                            stopped = true;
+                            break;
+                        }
+                        catch (VolumeIdentityChangedException ex)
+                        {
+                            RestorePendingState(binding, item, planItem.Action);
+                            results.Add(Result(planItem, DiagramSyncExecutionStatus.Rejected, ex.Message));
                             stopped = true;
                             break;
                         }
@@ -268,7 +302,7 @@ namespace DockerDiagram.ApplicationServices
                             ? SheetSyncCondition.Dirty
                             : SheetSyncCondition.Failed;
                     }
-                    else
+                    else if (deletionBindingIds == null)
                     {
                         ReconcileNoChangeItems(sheet, freshPlan, itemsByBinding, bindingsById);
                         DateTime verifiedAtUtc = DateTime.UtcNow;
@@ -327,6 +361,10 @@ namespace DockerDiagram.ApplicationServices
                             ? SheetSyncCondition.Failed
                             : SheetSyncCondition.Clean;
                     }
+                    else
+                    {
+                        sheet.SyncCondition = SheetSyncCondition.Dirty;
+                    }
                 }
             }
             finally
@@ -380,6 +418,8 @@ namespace DockerDiagram.ApplicationServices
                 : finalizationFailed
                     ? "Docker 변경은 반영했지만 교체용 snapshot 이미지 정리가 필요합니다. 잔여 정리 목록에서 다시 시도할 수 있습니다."
                     : "확인한 계획을 Docker에 반영하고 시트를 동기화된 상태로 갱신했습니다.";
+            if (results.FirstOrDefault(result => result.Status == DiagramSyncExecutionStatus.Rejected) is { } rejected)
+                summary = residualCleanup != null || deletionCommitPartiallyApplied ? $"{summary}\n{rejected.Message}" : rejected.Message;
 
             return new DiagramSyncExecutionResult
             {
@@ -502,7 +542,6 @@ namespace DockerDiagram.ApplicationServices
                     GroupViewModel group = RequireItem<GroupViewModel>(item, planItem);
                     NetworkCreateOptions options = BuildNetworkOptions(group, sheet, planItem);
                     string id = await service.CreateNetworkAsync(options, cancellationToken);
-                    group.Id = id;
                     group.IsDockerConnected = true;
                     return new MutationResult(id, $"'{options.Name}' 네트워크를 생성했습니다.");
                 }
@@ -511,6 +550,8 @@ namespace DockerDiagram.ApplicationServices
                     NodeViewModel node = RequireItem<NodeViewModel>(item, planItem);
                     VolumeCreateOptions options = BuildVolumeOptions(node, sheet, planItem);
                     await service.CreateVolumeAsync(options, cancellationToken);
+                    node.VolumeRuntimeVersion = await DiagramSynchronizationOwnership.TryReadVolumeVersionAsync(
+                        service, options.EffectiveDockerVolumeName, cancellationToken);
                     node.SetDockerConnection(true);
                     return new MutationResult(
                         options.EffectiveDockerVolumeName,
@@ -842,7 +883,12 @@ namespace DockerDiagram.ApplicationServices
             if (string.IsNullOrWhiteSpace(originalContainerId))
                 throw new InvalidOperationException("교체할 컨테이너의 검증된 Docker ID가 없습니다.");
 
+            bool externalMountsOnly = planItem.Ownership == DiagramResourceOwnership.ExternalReference;
+            List<ContainerMountSpec> appliedGroupMounts = [];
+            List<ContainerMountSpec> desiredMounts = externalMountsOnly ? [] :
+                DockerGroupConnections.ResolveRuntimeMounts(sheet, node, out appliedGroupMounts);
             ContainerInspectResponse? inspect = null;
+            bool removalAttempted = false;
             bool originalRemoved = false;
             bool originalStopped = false;
             bool wasRunning = false;
@@ -872,6 +918,7 @@ namespace DockerDiagram.ApplicationServices
                 DiagramResourceBinding? binding = sheet.ResourceBindings.FirstOrDefault(candidate =>
                     string.Equals(candidate.BindingId, planItem.BindingId, StringComparison.Ordinal));
                 string previousOwnershipMarker = binding?.OwnershipLabel ?? node.OwnershipLabel;
+                List<ContainerMountSpec>? previousGroupMounts = binding?.AppliedGroupMounts;
                 bool ownedBySheet = DiagramSynchronizationOwnership.HasManagedIdentity(
                     inspect.Config?.Labels,
                     sheet.SheetId,
@@ -880,7 +927,7 @@ namespace DockerDiagram.ApplicationServices
                                          DiagramSynchronizationOwnership.IsExplicitlyClaimed(
                                              binding,
                                              originalContainerId);
-                if (!ownedBySheet && !explicitlyClaimed)
+                if (!externalMountsOnly && !ownedBySheet && !explicitlyClaimed)
                 {
                     throw new InvalidOperationException(
                         "컨테이너의 DockerDiagram 소유권 라벨이 현재 시트와 일치하지 않아 교체하지 않았습니다.");
@@ -893,51 +940,100 @@ namespace DockerDiagram.ApplicationServices
                         "--rm(AutoRemove) 컨테이너는 중지 시 즉시 삭제되므로 안전하게 교체할 수 없습니다.");
                 }
 
-                wasRunning = inspect.State?.Running == true;
-                string snapshotTag =
-                    $"{MakeSafeSnapshotTag(node.Name)}-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid().ToString("N")[..8]}";
-                snapshotReference = $"dockerdiagram-recreate-snapshot:{snapshotTag}";
-                progress?.Report(new DiagramSyncExecutionProgress(
-                    completedCount,
-                    totalCount,
-                    node.Name,
-                    $"writable layer 보존: {node.Name}"));
-                snapshotImageId = await service.CommitContainerAsync(
-                    originalContainerId,
-                    "dockerdiagram-recreate-snapshot",
-                    snapshotTag,
-                    "DockerDiagram sheet synchronization backup",
-                    "DockerDiagram",
-                    pause: true,
-                    cancellationToken: cancellationToken);
-                // 실패 복구에서는 원래 설정과 snapshot 이미지를 함께 사용합니다.
-                inspect.Config.Image = snapshotReference;
+                List<string>? replacementBinds = null;
+                List<Mount>? replacementMounts = null;
+                if (externalMountsOnly)
+                {
+                    if (DiagramSynchronizationOwnership.HasManagementLabels(inspect.Config.Labels) ||
+                        inspect.HostConfig.VolumesFrom is { Count: > 0 })
+                        throw new InvalidOperationException("기존 컨테이너의 소유권 또는 마운트 설정이 교체 조건과 일치하지 않습니다.");
+
+                    var change = DockerGroupConnections.CompareExternalGroupMounts(sheet, node,
+                        ContainerMountMapper.InspectMounts(inspect), previousGroupMounts);
+                    if (!change.HasChanges)
+                        throw new InvalidOperationException("그룹 마운트 변경이 계획 확인 후 바뀌었습니다.");
+                    if (change.Added.Count > 0)
+                    {
+                        List<DockerVolume> volumes = await service.GetVolumesAsync(cancellationToken);
+                        foreach (ContainerMountSpec mount in change.Added)
+                        {
+                            DockerVolume? volume = volumes.FirstOrDefault(candidate =>
+                                string.Equals(candidate.Name, mount.Source, StringComparison.Ordinal));
+                            if (volume == null || sheet.Nodes.Any(candidate => candidate.Type == NodeType.Volume &&
+                                    candidate.EffectiveVolumeName == mount.Source &&
+                                    !string.IsNullOrEmpty(candidate.VolumeRuntimeVersion) &&
+                                    candidate.VolumeRuntimeVersion != volume.RuntimeVersion))
+                            {
+                                throw new InvalidOperationException($"'{mount.Source}'에 해당하는 Docker 볼륨을 확인하지 못했습니다.");
+                            }
+                        }
+                    }
+
+                    (replacementBinds, replacementMounts) = PrepareGroupMountReplacement(inspect, change);
+                    appliedGroupMounts = change.Applied;
+                }
 
                 (string image, string tag) = DockerImageReferenceParser.Split(node.ImageName, "latest");
-                if (string.IsNullOrWhiteSpace(image))
+                if (!externalMountsOnly && string.IsNullOrWhiteSpace(image))
                     throw new InvalidOperationException($"'{node.Name}' 컨테이너의 이미지가 비어 있습니다.");
-                progress?.Report(new DiagramSyncExecutionProgress(
-                    completedCount,
-                    totalCount,
-                    node.Name,
-                    $"교체 이미지 준비: {image}:{tag}"));
-                await service.PullImageAsync(image, tag, cancellationToken: cancellationToken);
+                string previousDesignImage =
+                    ContainerReplacementRecovery.GetDesignImage(inspect.Config.Image, inspect.Config.Labels);
+                string? previousSnapshot =
+                    ContainerReplacementRecovery.FindManagedSnapshot(inspect.Config.Image, inspect.Config.Labels);
+                string? previousSnapshotId = previousSnapshot != null ? inspect.Image : null;
+                bool preserveWritableLayer = externalMountsOnly ||
+                    DockerImageReferenceParser.Split(previousDesignImage, "latest") == (image, tag);
+                if (!preserveWritableLayer &&
+                    inspect.Config.Image?.StartsWith(ContainerReplacementRecovery.SnapshotRepository + ":", StringComparison.Ordinal) == true &&
+                    binding?.LastAppliedFingerprint == DiagramSynchronizationPlanner.CreateContainerFingerprint(
+                        inspect.Name?.TrimStart('/'), node.ImageName))
+                {
+                    preserveWritableLayer = true;
+                    previousDesignImage = node.ImageName;
+                }
+                if (!preserveWritableLayer)
+                {
+                    progress?.Report(new DiagramSyncExecutionProgress(
+                        completedCount, totalCount, node.Name, $"교체 이미지 준비: {image}:{tag}"));
+                    await service.PullImageAsync(image, tag, cancellationToken: cancellationToken);
+                }
 
-                GroupViewModel[] networks = sheet.Groups
+                GroupViewModel[] networks = externalMountsOnly ? [] : sheet.Groups
                     .Where(group => group.Type == GroupType.Network &&
                                     group.ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
                                     group.ContainedNodes.Contains(node))
                     .OrderBy(group => group.Title, StringComparer.CurrentCultureIgnoreCase)
                     .ToArray();
-                string primaryNetwork = networks.FirstOrDefault() is { } primary
+                GroupViewModel? primary = SelectPrimaryContainerNetwork(networks, node.ContainerNetworkMode);
+                string primaryNetwork = externalMountsOnly ? string.Empty : primary != null
                     ? RequireDockerNetworkId(primary)
                     : await ResolveStandaloneNetworkModeAsync(service, node.ContainerNetworkMode, cancellationToken);
 
+                wasRunning = inspect.State?.Running == true;
                 if (wasRunning)
                 {
                     await service.StopContainerAsync(originalContainerId);
                     originalStopped = true;
                 }
+
+                string snapshotTag =
+                    $"{MakeSafeSnapshotTag(node.Name)}-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid().ToString("N")[..8]}";
+                string snapshotRepository = ContainerReplacementRecovery.SnapshotRepository;
+                snapshotReference = $"{snapshotRepository}:{snapshotTag}";
+                progress?.Report(new DiagramSyncExecutionProgress(
+                    completedCount, totalCount, node.Name, $"writable layer 보존: {node.Name}"));
+                snapshotImageId = await service.CommitContainerAsync(
+                    originalContainerId, snapshotRepository, snapshotTag,
+                    "DockerDiagram sheet synchronization backup", "DockerDiagram",
+                    pause: false, cancellationToken: cancellationToken);
+                if (string.IsNullOrWhiteSpace(snapshotImageId))
+                    throw new InvalidOperationException("컨테이너의 변경 내용을 이미지로 보존하지 못했습니다.");
+
+                inspect.Config.Image = snapshotReference;
+                inspect.Config.Labels ??= new Dictionary<string, string>();
+                ContainerReplacementRecovery.SetSnapshotLabels(inspect.Config.Labels, snapshotReference, previousDesignImage);
+
+                removalAttempted = true;
                 await service.RemoveContainerAsync(originalContainerId, cancellationToken);
                 originalRemoved = true;
 
@@ -946,59 +1042,70 @@ namespace DockerDiagram.ApplicationServices
                     totalCount,
                     node.Name,
                     $"변경된 설정으로 컨테이너 교체: {node.Name}"));
-                List<string> desiredPorts = node.PortBindings?.ToList() ?? [];
-                List<string> desiredEnvironment = node.EnvironmentVariables?.ToList() ?? [];
-                List<ContainerMountSpec> desiredMounts = node.MountSpecifications
-                    .Select(mount => mount.Clone())
-                    .ToList();
-                string desiredRestartPolicy = string.IsNullOrWhiteSpace(node.RestartPolicy)
-                    ? "no"
-                    : node.RestartPolicy;
-                Dictionary<string, string> desiredLabels = ManagedLabels(sheet, planItem);
-                replacementId = wasRunning
-                    ? await service.CreateAndStartContainerAsync(
-                        node.Name,
-                        image,
-                        tag,
-                        desiredPorts,
-                        desiredEnvironment,
-                        desiredMounts,
-                        desiredRestartPolicy,
-                        node.ContainerMemoryMb,
-                        node.ContainerCpuCount,
-                        command: node.ContainerCommand,
-                        tty: node.ContainerTty,
-                        networkName: primaryNetwork,
-                        labels: desiredLabels,
-                        cancellationToken: cancellationToken)
-                    : await service.CreateContainerAsync(
-                        node.Name,
-                        image,
-                        tag,
-                        desiredPorts,
-                        desiredEnvironment,
-                        desiredMounts,
-                        desiredRestartPolicy,
-                        node.ContainerMemoryMb,
-                        node.ContainerCpuCount,
-                        command: node.ContainerCommand,
-                        tty: node.ContainerTty,
-                        networkName: primaryNetwork,
-                        labels: desiredLabels,
-                        cancellationToken: cancellationToken);
-
-                foreach (GroupViewModel network in networks.Skip(1))
+                if (externalMountsOnly)
                 {
-                    progress?.Report(new DiagramSyncExecutionProgress(
-                        completedCount,
-                        totalCount,
-                        node.Name,
-                        $"교체 컨테이너 네트워크 연결: {network.DockerNetworkName}"));
-                    await service.ConnectNetworkAsync(
-                        RequireDockerNetworkId(network),
-                        replacementId,
-                        node.GetNetworkOptions(network),
-                        cancellationToken);
+                    replacementId = await service.RecreateContainerFromInspectAsync(
+                        inspect.Name ?? planItem.ResourceName, inspect, replacementBinds!, wasRunning, mounts: replacementMounts);
+                }
+                else
+                {
+                    List<string> desiredPorts = node.PortBindings?.ToList() ?? [];
+                    List<string> desiredEnvironment = node.EnvironmentVariables?.ToList() ?? [];
+                    string desiredRestartPolicy = string.IsNullOrWhiteSpace(node.RestartPolicy)
+                        ? "no"
+                        : node.RestartPolicy;
+                    Dictionary<string, string> desiredLabels = ManagedLabels(sheet, planItem);
+                    if (preserveWritableLayer)
+                        ContainerReplacementRecovery.SetSnapshotLabels(desiredLabels, snapshotReference, node.ImageName);
+                    string replacementImage = preserveWritableLayer ? snapshotRepository : image;
+                    string replacementTag = preserveWritableLayer ? snapshotTag : tag;
+                    replacementId = wasRunning
+                        ? await service.CreateAndStartContainerAsync(
+                            node.Name,
+                            replacementImage,
+                            replacementTag,
+                            desiredPorts,
+                            desiredEnvironment,
+                            desiredMounts,
+                            desiredRestartPolicy,
+                            node.ContainerMemoryMb,
+                            node.ContainerCpuCount,
+                            command: node.ContainerCommand,
+                            tty: node.ContainerTty,
+                            networkName: primaryNetwork,
+                            labels: desiredLabels,
+                            cancellationToken: cancellationToken,
+                            primaryNetworkOptions: primary == null ? null : node.GetNetworkOptions(primary))
+                        : await service.CreateContainerAsync(
+                            node.Name,
+                            replacementImage,
+                            replacementTag,
+                            desiredPorts,
+                            desiredEnvironment,
+                            desiredMounts,
+                            desiredRestartPolicy,
+                            node.ContainerMemoryMb,
+                            node.ContainerCpuCount,
+                            command: node.ContainerCommand,
+                            tty: node.ContainerTty,
+                            networkName: primaryNetwork,
+                            labels: desiredLabels,
+                            cancellationToken: cancellationToken,
+                            primaryNetworkOptions: primary == null ? null : node.GetNetworkOptions(primary));
+
+                    foreach (GroupViewModel network in networks.Where(network => network != primary))
+                    {
+                        progress?.Report(new DiagramSyncExecutionProgress(
+                            completedCount,
+                            totalCount,
+                            node.Name,
+                            $"교체 컨테이너 네트워크 연결: {network.DockerNetworkName}"));
+                        await service.ConnectNetworkAsync(
+                            RequireDockerNetworkId(network),
+                            replacementId,
+                            node.GetNetworkOptions(network),
+                            cancellationToken);
+                    }
                 }
                 node.ContainerId = replacementId;
                 node.RuntimeResourceId = replacementId;
@@ -1011,10 +1118,13 @@ namespace DockerDiagram.ApplicationServices
                     wasRunning ? "running" : "stopped");
                 try
                 {
-                    DockerImage? resolvedImage = (await service.GetImagesAsync()).FirstOrDefault(candidate =>
-                        string.Equals(candidate.Repository, image, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(candidate.Tag, tag, StringComparison.OrdinalIgnoreCase));
-                    node.ImageDigest = resolvedImage?.Digest ?? string.Empty;
+                    if (!externalMountsOnly)
+                    {
+                        DockerImage? resolvedImage = (await service.GetImagesAsync()).FirstOrDefault(candidate =>
+                            string.Equals(candidate.Repository, image, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(candidate.Tag, tag, StringComparison.OrdinalIgnoreCase));
+                        node.ImageDigest = resolvedImage?.Digest ?? string.Empty;
+                    }
                 }
                 catch (Exception digestError)
                 {
@@ -1055,35 +1165,59 @@ namespace DockerDiagram.ApplicationServices
                         wasRunning ? "running" : "stopped");
                     node.OwnershipLabel = previousOwnershipMarker;
                     if (binding != null)
+                    {
                         binding.OwnershipLabel = previousOwnershipMarker;
+                        binding.AppliedGroupMounts = previousGroupMounts;
+                    }
                 };
 
-                Func<Task>? finalize = !string.IsNullOrWhiteSpace(snapshotImageId) &&
-                                       service is IImageService imageService
+                Func<Task>? finalize = previousSnapshot != null && !string.IsNullOrWhiteSpace(previousSnapshotId)
                     ? async () =>
                     {
                         try
                         {
-                            await imageService.DeleteImageAsync(snapshotImageId);
+                            await service.DeleteImageAsync(previousSnapshotId);
                         }
                         catch (Exception cleanupError)
                         {
                             throw new SnapshotCleanupException(
-                                snapshotImageId,
-                                snapshotReference,
+                                previousSnapshotId,
+                                previousSnapshot,
                                 cleanupError);
                         }
                     }
                     : null;
 
+                string message = externalMountsOnly
+                    ? $"'{node.Name}'의 그룹 마운트를 변경하고 기존 컨테이너 설정을 보존했습니다."
+                    : preserveWritableLayer
+                    ? $"'{node.Name}' 컨테이너를 변경 내용이 보존된 이미지로 교체했습니다."
+                    : $"'{node.Name}' 컨테이너의 이미지를 변경했습니다. 이전 변경 내용은 '{snapshotReference}'에 보관했습니다.";
                 return new MutationResult(
                     replacementId,
-                    $"'{node.Name}' 컨테이너를 안전하게 교체했습니다.",
+                    message,
                     rollback,
-                    finalize);
+                    finalize,
+                    appliedGroupMounts);
             }
             catch (Exception ex) when (ex is not ContainerSynchronizationMutationException)
             {
+                if (removalAttempted && !originalRemoved)
+                {
+                    try
+                    {
+                        await service.InspectContainerAsync(originalContainerId);
+                    }
+                    catch (Exception lookupError) when (DockerErrorClassifier.IsNotFound(lookupError))
+                    {
+                        originalRemoved = true;
+                    }
+                    catch (Exception lookupError)
+                    {
+                        AppLog.Warning($"교체 실패 후 원본 컨테이너 상태를 확인하지 못했습니다: {originalContainerId}", lookupError);
+                    }
+                }
+
                 ContainerRecoveryResult recovery = await ContainerReplacementRecovery.RecoverAsync(
                     node,
                     service,
@@ -1094,18 +1228,8 @@ namespace DockerDiagram.ApplicationServices
                     replacementId,
                     refreshNodeDetails: false);
 
-                if (!originalRemoved && !string.IsNullOrWhiteSpace(snapshotImageId) &&
-                    service is IImageService imageService)
-                {
-                    try
-                    {
-                        await imageService.DeleteImageAsync(snapshotImageId);
-                    }
-                    catch (Exception cleanupError)
-                    {
-                        AppLog.Warning("사용되지 않은 동기화 교체 snapshot 정리 실패", cleanupError);
-                    }
-                }
+                if (!originalRemoved)
+                    await ContainerReplacementRecovery.RemoveUnusedSnapshotAsync(service, originalContainerId, snapshotImageId);
 
                 string currentRuntimeId = !originalRemoved
                     ? originalContainerId
@@ -1130,6 +1254,53 @@ namespace DockerDiagram.ApplicationServices
             }
         }
 
+        private static (List<string> Binds, List<Mount> Mounts) PrepareGroupMountReplacement(
+            ContainerInspectResponse inspect, DockerGroupConnections.ExternalGroupMountChange change)
+        {
+            HostConfig config = inspect.HostConfig;
+            var binds = config.Binds?.ToList() ?? [];
+            var mounts = config.Mounts?.ToList() ?? [];
+            // Docker gives anonymous volumes real names. Keep those names when recreating or restoring.
+            foreach (ContainerMountSpec volume in ContainerMountMapper.FromInspect(inspect.Mounts, config.Mounts)
+                         .Where(mount => mount.Kind == MountKind.Volume && !string.IsNullOrWhiteSpace(mount.Source)))
+            {
+                Mount? configured = mounts.FirstOrDefault(mount =>
+                    ContainerMountParser.MountTargetsEqual(mount.Target, volume.Target));
+                List<string> existingBinds = binds.Where(bind => LegacyMountHasTarget(bind, volume.Target)).ToList();
+                if (!string.IsNullOrWhiteSpace(configured?.Source) ||
+                    existingBinds.Any(bind => !string.IsNullOrWhiteSpace(ContainerMountParser.ParseLegacy(bind).Source)))
+                    continue;
+                if (configured == null)
+                    mounts.Add(ToDockerVolumeMount(volume));
+                else
+                    configured.Source = volume.Source;
+                binds.RemoveAll(existingBinds.Contains);
+            }
+            config.Binds = binds;
+            config.Mounts = mounts;
+
+            return (
+                binds.Where(bind => !change.Removed.Any(old => LegacyMountHasTarget(bind, old.Target))).ToList(),
+                mounts.Where(mount => !change.Removed.Any(old =>
+                        ContainerMountParser.MountTargetsEqual(mount.Target, old.Target)))
+                    .Concat(change.Added.Select(ToDockerVolumeMount)).ToList());
+        }
+
+        private static Mount ToDockerVolumeMount(ContainerMountSpec volume) => new()
+        {
+            Type = "volume",
+            Source = volume.Source,
+            Target = volume.Target,
+            ReadOnly = volume.ReadOnly,
+            VolumeOptions = new VolumeOptions { NoCopy = volume.VolumeNoCopy }
+        };
+
+        private static bool LegacyMountHasTarget(string bind, string target)
+        {
+            try { return ContainerMountParser.MountTargetsEqual(ContainerMountParser.ParseLegacy(bind).Target, target); }
+            catch (FormatException) { return false; }
+        }
+
         private static async Task<MutationResult> DeleteAsync(
             SheetViewModel sheet,
             DiagramSyncPlanItem planItem,
@@ -1143,9 +1314,7 @@ namespace DockerDiagram.ApplicationServices
                 sheet,
                 planItem,
                 id,
-                planItem.ResourceKind == RuntimeResourceKind.DockerContainer
-                    ? planItem.RuntimeVersionToken
-                    : string.Empty);
+                cancellationToken);
 
             switch (planItem.ResourceKind)
             {
@@ -1200,8 +1369,13 @@ namespace DockerDiagram.ApplicationServices
             IEnumerable<DiagramSyncPlanItem> workItems,
             CancellationToken cancellationToken)
         {
-            foreach (DiagramSyncPlanItem planItem in workItems.Where(item =>
-                         item.Action == DiagramSyncPlanAction.Delete))
+            DiagramSyncPlanItem[] deletions = workItems
+                .Where(item => item.Action == DiagramSyncPlanAction.Delete).ToArray();
+            HashSet<string> removingContainers = deletions
+                .Where(item => item.ResourceKind == RuntimeResourceKind.DockerContainer)
+                .Select(item => item.RuntimeResourceId)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (DiagramSyncPlanItem planItem in deletions)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string id = planItem.RuntimeResourceId;
@@ -1214,17 +1388,17 @@ namespace DockerDiagram.ApplicationServices
                         sheet,
                         planItem,
                         id,
-                        planItem.ResourceKind == RuntimeResourceKind.DockerContainer
-                            ? planItem.RuntimeVersionToken
-                            : string.Empty);
+                        cancellationToken);
 
                     switch (planItem.ResourceKind)
                     {
                         case RuntimeResourceKind.DockerVolume:
-                            List<string> users = await sheet.DockerService.GetContainersUsingVolumeAsync(
+                            List<VolumeUsageInfo> usage = await sheet.DockerService.GetVolumeUsageDetailsAsync(
                                 id,
                                 cancellationToken);
-                            if (users.Count > 0)
+                            string[] users = usage.Where(user => !removingContainers.Contains(user.ContainerId))
+                                .Select(user => user.ContainerName).Distinct(StringComparer.Ordinal).ToArray();
+                            if (users.Length > 0)
                             {
                                 return $"'{planItem.ResourceName}' 볼륨을 사용하는 컨테이너가 있어 삭제 계획을 실행하지 않았습니다: " +
                                        string.Join(", ", users);
@@ -1236,7 +1410,8 @@ namespace DockerDiagram.ApplicationServices
                             NetworkResponse network = await sheet.DockerService.InspectNetworkAsync(
                                 id,
                                 cancellationToken);
-                            int connectedContainers = network.Containers?.Count ?? 0;
+                            int connectedContainers = network.Containers?.Keys.Count(
+                                containerId => !removingContainers.Contains(containerId)) ?? 0;
                             if (connectedContainers > 0)
                             {
                                 return $"'{planItem.ResourceName}' 네트워크에 {connectedContainers}개 컨테이너가 연결되어 있어 삭제 계획을 실행하지 않았습니다.";
@@ -1283,6 +1458,8 @@ namespace DockerDiagram.ApplicationServices
             CancellationToken cancellationToken)
         {
             IDockerService service = sheet.DockerService;
+            List<ContainerMountSpec> mounts = DockerGroupConnections.ResolveRuntimeMounts(
+                sheet, node, out var appliedGroupMounts);
             (string image, string tag) = DockerImageReferenceParser.Split(node.ImageName, "latest");
             if (string.IsNullOrWhiteSpace(image))
                 throw new InvalidOperationException($"'{node.Name}' 컨테이너의 이미지가 비어 있습니다.");
@@ -1335,7 +1512,8 @@ namespace DockerDiagram.ApplicationServices
                                 group.ContainedNodes.Contains(node))
                 .OrderBy(group => group.Title, StringComparer.CurrentCultureIgnoreCase)
                 .ToArray();
-            string primaryNetwork = networks.FirstOrDefault() is { } primary
+            GroupViewModel? primary = SelectPrimaryContainerNetwork(networks, node.ContainerNetworkMode);
+            string primaryNetwork = primary != null
                 ? RequireDockerNetworkId(primary)
                 : await ResolveStandaloneNetworkModeAsync(service, node.ContainerNetworkMode, cancellationToken);
             var labels = ManagedLabels(sheet, planItem);
@@ -1352,7 +1530,7 @@ namespace DockerDiagram.ApplicationServices
                 tag,
                 node.PortBindings?.ToList() ?? [],
                 node.EnvironmentVariables?.ToList() ?? [],
-                node.MountSpecifications.Select(mount => mount.Clone()).ToList(),
+                mounts,
                 string.IsNullOrWhiteSpace(node.RestartPolicy) ? "no" : node.RestartPolicy,
                 node.ContainerMemoryMb,
                 node.ContainerCpuCount,
@@ -1360,11 +1538,12 @@ namespace DockerDiagram.ApplicationServices
                 tty: node.ContainerTty,
                 networkName: primaryNetwork,
                 labels: labels,
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken,
+                primaryNetworkOptions: primary == null ? null : node.GetNetworkOptions(primary));
 
             try
             {
-                foreach (GroupViewModel network in networks.Skip(1))
+                foreach (GroupViewModel network in networks.Where(network => network != primary))
                 {
                     progress?.Report(new DiagramSyncExecutionProgress(
                         completedCount,
@@ -1414,7 +1593,8 @@ namespace DockerDiagram.ApplicationServices
                 RuntimeConnectionState.Connected,
                 RuntimeLifecycleState.Running,
                 "running");
-            return new MutationResult(containerId, $"'{node.Name}' 컨테이너를 생성하고 시작했습니다.");
+            return new MutationResult(containerId, $"'{node.Name}' 컨테이너를 생성하고 시작했습니다.",
+                AppliedGroupMounts: appliedGroupMounts);
         }
 
         private async Task<MutationResult> CreateSwarmServiceAsync(
@@ -1754,6 +1934,21 @@ namespace DockerDiagram.ApplicationServices
                 ? group.DockerNetworkId
                 : throw new InvalidOperationException($"'{group.Title}' 네트워크의 Docker ID가 없습니다.");
 
+        internal static GroupViewModel? SelectPrimaryContainerNetwork(
+            IReadOnlyList<GroupViewModel> networks, string mode)
+        {
+            if (string.Equals(mode, DockerNetworkSafety.Bridge, StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (string.IsNullOrWhiteSpace(mode))
+                return networks.FirstOrDefault();
+
+            return networks.FirstOrDefault(group =>
+                string.Equals(group.DockerNetworkId, mode, StringComparison.OrdinalIgnoreCase))
+                ?? networks.FirstOrDefault(group => string.Equals(group.NetworkOptionsKey, mode, StringComparison.Ordinal))
+                ?? networks.FirstOrDefault(group => string.Equals(group.DockerNetworkName, mode, StringComparison.Ordinal))
+                ?? networks.FirstOrDefault();
+        }
+
         private static async Task<string> ResolveStandaloneNetworkModeAsync(
             IDockerService service, string mode, CancellationToken cancellationToken)
         {
@@ -1792,6 +1987,8 @@ namespace DockerDiagram.ApplicationServices
             DateTime verifiedAtUtc = DateTime.UtcNow;
             binding.SyncState = DiagramResourceSyncState.Synchronized;
             binding.RuntimeResourceId = runtimeResourceId;
+            if (binding.Ownership == DiagramResourceOwnership.ExternalReference)
+                binding.ExternalReference = runtimeResourceId;
             binding.RuntimeResourceName = planItem.ResourceName;
             if (item is NodeViewModel imageNode &&
                 planItem.ResourceKind is RuntimeResourceKind.DockerContainer or RuntimeResourceKind.SwarmService)
@@ -1807,7 +2004,7 @@ namespace DockerDiagram.ApplicationServices
 
             if (item == null)
                 return;
-            item.ResourceOwnership = DiagramResourceOwnership.Managed;
+            item.ResourceOwnership = binding.Ownership;
             item.ResourceSyncState = DiagramResourceSyncState.Synchronized;
             item.RuntimeResourceId = runtimeResourceId;
             item.LastAppliedFingerprint = planItem.DesiredFingerprint;
@@ -1824,7 +2021,6 @@ namespace DockerDiagram.ApplicationServices
             }
             else if (item is GroupViewModel group)
             {
-                group.Id = runtimeResourceId;
                 group.IsDockerConnected = true;
             }
         }
@@ -1928,7 +2124,6 @@ namespace DockerDiagram.ApplicationServices
                 }
                 else if (item is GroupViewModel group)
                 {
-                    group.Id = planItem.RuntimeResourceId;
                     group.IsDockerConnected = true;
                 }
             }
@@ -1975,6 +2170,9 @@ namespace DockerDiagram.ApplicationServices
                     result.BindingId == planItem.BindingId &&
                     result.Status == DiagramSyncExecutionStatus.Succeeded);
                 string runtimeId = succeeded.RuntimeResourceId;
+                string? volumeVersion = planItem.ResourceKind == RuntimeResourceKind.DockerVolume
+                    ? (itemsByBinding.GetValueOrDefault(planItem.BindingId) as NodeViewModel)?.VolumeRuntimeVersion ?? string.Empty
+                    : null;
                 progress?.Report(new DiagramSyncExecutionProgress(
                     index,
                     createdItems.Length,
@@ -1983,7 +2181,7 @@ namespace DockerDiagram.ApplicationServices
 
                 try
                 {
-                    await EnsureManagedOwnershipAsync(sheet, planItem, runtimeId);
+                    await EnsureManagedOwnershipAsync(sheet, planItem, runtimeId, createdVolumeVersion: volumeVersion);
                     await RemoveCreatedResourceAsync(sheet.DockerService, planItem, runtimeId);
                     if (bindingsById.TryGetValue(planItem.BindingId, out DiagramResourceBinding? binding))
                     {
@@ -2026,7 +2224,8 @@ namespace DockerDiagram.ApplicationServices
                         sheet,
                         planItem,
                         runtimeId,
-                        message);
+                        message,
+                        volumeVersion);
                     if (target != null)
                         residualTargets.Add(target);
                 }
@@ -2085,6 +2284,8 @@ namespace DockerDiagram.ApplicationServices
                             !string.IsNullOrWhiteSpace(restoredNode.ContainerId))
                         {
                             binding.RuntimeResourceId = restoredNode.ContainerId;
+                            if (binding.Ownership == DiagramResourceOwnership.ExternalReference)
+                                binding.ExternalReference = restoredNode.ContainerId;
                             restoredNode.RuntimeResourceId = restoredNode.ContainerId;
                             restoredNode.BindingState = RuntimeBindingState.Bound;
                             restoredNode.SetDockerConnection(true);
@@ -2261,7 +2462,8 @@ namespace DockerDiagram.ApplicationServices
             SheetViewModel sheet,
             DiagramSyncPlanItem planItem,
             string runtimeId,
-            string expectedContainerVersion = "")
+            CancellationToken cancellationToken = default,
+            string? createdVolumeVersion = null)
         {
             DiagramResourceBinding? binding = sheet.ResourceBindings.FirstOrDefault(candidate =>
                 string.Equals(candidate.BindingId, planItem.BindingId, StringComparison.Ordinal));
@@ -2269,12 +2471,13 @@ namespace DockerDiagram.ApplicationServices
                                      DiagramSynchronizationOwnership.IsExplicitlyClaimed(
                                          binding,
                                          runtimeId);
-            if (explicitlyClaimed &&
-                (planItem.ResourceKind != RuntimeResourceKind.DockerContainer ||
-                 string.IsNullOrWhiteSpace(expectedContainerVersion)))
-            {
+            bool deleting = planItem.Action == DiagramSyncPlanAction.Delete;
+            string expectedContainerVersion = deleting && planItem.ResourceKind == RuntimeResourceKind.DockerContainer
+                ? planItem.RuntimeVersionToken : string.Empty;
+            string? expectedVolumeVersion = deleting && planItem.ResourceKind == RuntimeResourceKind.DockerVolume
+                ? planItem.RuntimeVersionToken : createdVolumeVersion;
+            if (explicitlyClaimed && expectedVolumeVersion == null && string.IsNullOrWhiteSpace(expectedContainerVersion))
                 return;
-            }
 
             IDictionary<string, string>? labels = planItem.ResourceKind switch
             {
@@ -2284,7 +2487,8 @@ namespace DockerDiagram.ApplicationServices
                         runtimeId,
                         expectedContainerVersion),
                 RuntimeResourceKind.DockerVolume =>
-                    (await sheet.DockerService.InspectVolumeAsync(runtimeId, CancellationToken.None)).Labels,
+                    await InspectVolumeLabelsForOwnershipAsync(sheet.DockerService, runtimeId,
+                        expectedVolumeVersion, cancellationToken),
                 RuntimeResourceKind.DockerNetwork or RuntimeResourceKind.SwarmOverlayNetwork =>
                     (await sheet.DockerService.InspectNetworkAsync(runtimeId, CancellationToken.None)).Labels,
                 RuntimeResourceKind.SwarmService =>
@@ -2320,6 +2524,16 @@ namespace DockerDiagram.ApplicationServices
                          string.Equals(bindingId, planItem.BindingId, StringComparison.Ordinal);
             if (!owned)
                 throw new InvalidOperationException("현재 리소스의 DockerDiagram 소유권 라벨이 일치하지 않습니다.");
+        }
+
+        private static async Task<IDictionary<string, string>?> InspectVolumeLabelsForOwnershipAsync(
+            IVolumeService dockerService, string name, string? expectedVersion, CancellationToken cancellationToken)
+        {
+            VolumeResponse volume = await dockerService.InspectVolumeAsync(name, cancellationToken);
+            if (expectedVersion != null && !DiagramSynchronizationOwnership.MatchesVolumeCreationVersion(volume, name, expectedVersion))
+                throw new VolumeIdentityChangedException($"볼륨 '{name}'이 교체되었거나 생성·소유 정보를 확인할 수 없어 삭제를 중단했습니다.");
+
+            return volume.Labels;
         }
 
         private static async Task<IDictionary<string, string>?> InspectContainerLabelsForOwnershipAsync(
@@ -2379,6 +2593,7 @@ namespace DockerDiagram.ApplicationServices
             binding.HasEverApplied = false;
             binding.LastVerifiedAtUtc = null;
             binding.LastAppliedFingerprint = string.Empty;
+            binding.AppliedGroupMounts = null;
             binding.LastObservedRuntimeVersionToken = string.Empty;
             binding.LastError = string.Empty;
             if (item == null)
@@ -2395,11 +2610,12 @@ namespace DockerDiagram.ApplicationServices
             {
                 if (planItem.ResourceKind is RuntimeResourceKind.DockerContainer or RuntimeResourceKind.SwarmService)
                     node.ContainerId = string.Empty;
+                if (planItem.ResourceKind == RuntimeResourceKind.DockerVolume)
+                    node.VolumeRuntimeVersion = string.Empty;
                 node.SetDockerConnection(false);
             }
             else if (item is GroupViewModel group)
             {
-                group.Id = string.Empty;
                 group.IsDockerConnected = false;
             }
         }
@@ -2408,7 +2624,8 @@ namespace DockerDiagram.ApplicationServices
             SheetViewModel sheet,
             DiagramSyncPlanItem planItem,
             string runtimeId,
-            string message)
+            string message,
+            string? createdVolumeVersion = null)
         {
             ResidualCleanupResourceKind? kind = planItem.ResourceKind switch
             {
@@ -2435,6 +2652,8 @@ namespace DockerDiagram.ApplicationServices
                 OwnershipLabelKey = "com.dockerdiagram.binding",
                 OwnershipLabelValue = planItem.BindingId,
                 RequiresOwnershipVerification = true,
+                VolumeRuntimeVersion = kind == ResidualCleanupResourceKind.Volume
+                    ? createdVolumeVersion ?? planItem.RuntimeVersionToken : string.Empty,
                 State = ResidualCleanupState.Failed,
                 AttemptCount = 1,
                 LastError = message,
@@ -2542,7 +2761,10 @@ namespace DockerDiagram.ApplicationServices
             string RuntimeResourceId,
             string Message,
             Func<Task>? Rollback = null,
-            Func<Task>? Finalize = null);
+            Func<Task>? Finalize = null,
+            List<ContainerMountSpec>? AppliedGroupMounts = null);
+
+        private sealed class VolumeIdentityChangedException(string message) : InvalidOperationException(message);
 
         private sealed class SnapshotCleanupException : Exception
         {

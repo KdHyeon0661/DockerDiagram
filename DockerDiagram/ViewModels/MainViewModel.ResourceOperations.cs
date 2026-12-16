@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -19,8 +19,7 @@ namespace DockerDiagram.ViewModels
         // =========================================================
         public async Task AddConnectionAsync(IConnectableItem source, IConnectableItem target, PortDirection sourceDir, PortDirection targetDir)
         {
-            if (ActiveSheet == null || source == target) return;
-            SheetViewModel sheet = ActiveSheet;
+            if (ActiveSheet is not SheetViewModel sheet || !CanUseConnectionEndpoints(sheet, source, target)) return;
 
             RelationType? swarmRelation = null;
             bool reverseForSemanticDirection = false;
@@ -58,17 +57,15 @@ namespace DockerDiagram.ViewModels
             NodeViewModel? volumeContainer = new[] { finalSource, finalTarget }
                 .OfType<NodeViewModel>()
                 .FirstOrDefault(node => node.Type == NodeType.Container);
-            NodeViewModel? volumeNode = new[] { finalSource, finalTarget }
+            NodeViewModel? storageNode = new[] { finalSource, finalTarget }
                 .OfType<NodeViewModel>()
-                .FirstOrDefault(node => node.Type == NodeType.Volume);
+                .FirstOrDefault(node => node.Type is NodeType.Volume or NodeType.HostPath);
             bool isVolumeMount = swarmRelation == RelationType.VolumeMount ||
-                                 (swarmRelation == null && volumeContainer != null && volumeNode != null);
+                (sheet.RuntimeKind == RuntimeKind.DockerEngine && volumeContainer != null && storageNode != null);
             // 연결선 수명 주기는 시트가 관리하며, 동기화 상태에서는 각 리소스 ViewModel이
             // 해당 Docker mount/network 변경을 즉시 반영합니다.
 
-            bool exists = sheet.Connectors.Any(c =>
-                (c.Source == finalSource && c.Target == finalTarget) ||
-                (c.Source == finalTarget && c.Target == finalSource));
+            bool exists = HasConnectionBetween(sheet, finalSource, finalTarget);
 
             if (exists)
             {
@@ -101,7 +98,7 @@ namespace DockerDiagram.ViewModels
                 (volumeContainer.ResourceOwnership == DiagramResourceOwnership.ExternalReference ||
                  (sheet.IsSyncEnabled &&
                   volumeContainer.ResourceOwnership == DiagramResourceOwnership.Managed)) &&
-                volumeNode is { IsDockerConnected: true } &&
+                storageNode is { Type: NodeType.Volume, IsDockerConnected: true } &&
                 !string.IsNullOrWhiteSpace(volumeContainer.ContainerId);
             if (applyVolumeToExistingContainer)
             {
@@ -109,12 +106,16 @@ namespace DockerDiagram.ViewModels
                     return;
                 if (!await ConnectVolumeToContainerAsync(
                         volumeContainer!,
-                        volumeNode!,
+                        storageNode!,
                         configuredMountPath,
                         configuredOwner))
                 {
                     return;
                 }
+
+                if (!CanUseConnectionEndpoints(sheet, finalSource, finalTarget) ||
+                    HasConnectionBetween(sheet, finalSource, finalTarget))
+                    return;
 
                 appliedMountPath = configuredMountPath;
             }
@@ -126,7 +127,8 @@ namespace DockerDiagram.ViewModels
                 {
                     newConnector.RelationType = swarmRelation.Value;
                     if (swarmRelation == RelationType.VolumeMount)
-                        newConnector.MountPath = "/data";
+                        newConnector.MountPath = volumeContainer == null ? "/data" :
+                            DockerGroupConnections.NextMountPath(sheet, volumeContainer);
                     else if (swarmRelation == RelationType.SwarmPublishedPort)
                     {
                         var initialPort = new SwarmPublishedPortOptions(
@@ -180,7 +182,13 @@ namespace DockerDiagram.ViewModels
                 else if (isVolumeMount)
                 {
                     newConnector.RelationType = RelationType.VolumeMount;
-                    newConnector.MountPath = appliedMountPath ?? "/data";
+                    newConnector.MountKind = storageNode!.Type == NodeType.HostPath ? MountKind.Bind : MountKind.Volume;
+                    newConnector.MountPath = appliedMountPath ??
+                        DockerGroupConnections.NextMountPath(sheet, volumeContainer!);
+                }
+                else if (sheet.RuntimeKind == RuntimeKind.DockerEngine)
+                {
+                    newConnector.RelationType = DockerGroupConnections.Classify(finalSource, finalTarget);
                 }
                 else if ((finalSource is NodeViewModel sourceNode && sourceNode.Type == NodeType.Internet) ||
                          (finalTarget is NodeViewModel internetTarget && internetTarget.Type == NodeType.Internet))
@@ -217,6 +225,17 @@ namespace DockerDiagram.ViewModels
             };
         }
 
+        private static bool CanUseConnectionEndpoints(SheetViewModel sheet, IConnectableItem source, IConnectableItem target) =>
+            !ReferenceEquals(source, target) && ContainsConnectionItem(sheet, source) && ContainsConnectionItem(sheet, target);
+
+        private static bool ContainsConnectionItem(SheetViewModel sheet, IConnectableItem item) =>
+            item switch
+            {
+                NodeViewModel node => !node.IsCreating && sheet.Nodes.Contains(node),
+                GroupViewModel group => sheet.Groups.Contains(group),
+                _ => false
+            };
+
         private static bool IsValidConnection(IConnectableItem t1, IConnectableItem t2)
         {
             bool isT1Volume = t1 is NodeViewModel n1 && n1.Type == NodeType.Volume;
@@ -226,6 +245,133 @@ namespace DockerDiagram.ViewModels
 
             if (isT1Volume && isT2Volume) return false;
             if ((isT1Internet && isT2Volume) || (isT1Volume && isT2Internet)) return false;
+            return true;
+        }
+
+        internal bool CanConnectAt(IConnectableItem source, IConnectableItem target)
+        {
+            if (ActiveSheet is not { } sheet || !CanUseConnectionEndpoints(sheet, source, target) ||
+                HasConnectionBetween(sheet, source, target))
+                return false;
+
+            return sheet.RuntimeKind == RuntimeKind.DockerSwarm
+                ? SwarmConnectionPolicy.Resolve(GetEffectiveSwarmKind(source), GetEffectiveSwarmKind(target)).IsAllowed
+                : IsValidConnection(source, target);
+        }
+
+        internal bool CanReconnectAt(ConnectorViewModel connector, IConnectableItem source, IConnectableItem target) =>
+            TryPlanReconnect(connector, source, target, out _, out _);
+
+        private static bool HasConnectionBetween(SheetViewModel sheet, IConnectableItem source, IConnectableItem target,
+            ConnectorViewModel? ignored = null) =>
+            sheet.ConnectorsFor(source).Any(connector => !ReferenceEquals(connector, ignored) &&
+                (ReferenceEquals(connector.Source, target) || ReferenceEquals(connector.Target, target)));
+
+        private bool TryPlanReconnect(ConnectorViewModel connector, IConnectableItem source, IConnectableItem target,
+            out RelationType relation, out bool reverse)
+        {
+            relation = connector.RelationType;
+            reverse = false;
+            if (ActiveSheet is not { } sheet || !sheet.Connectors.Contains(connector) ||
+                !CanUseConnectionEndpoints(sheet, source, target) || HasConnectionBetween(sheet, source, target, connector))
+                return false;
+
+            if (sheet.RuntimeKind == RuntimeKind.DockerSwarm)
+            {
+                SwarmConnectionDecision decision = SwarmConnectionPolicy.Resolve(GetEffectiveSwarmKind(source), GetEffectiveSwarmKind(target));
+                reverse = decision.ReverseDirection;
+                return decision.IsAllowed && decision.RelationType == relation;
+            }
+
+            if (sheet.RuntimeKind != RuntimeKind.DockerEngine)
+                return true;
+
+            if (!IsValidConnection(source, target))
+                return false;
+
+            relation = DockerGroupConnections.Classify(source, target);
+            bool sameEndpoints =
+                (ReferenceEquals(source, connector.Source) && ReferenceEquals(target, connector.Target)) ||
+                (ReferenceEquals(source, connector.Target) && ReferenceEquals(target, connector.Source));
+            if (sameEndpoints || sheet.IsRuntimeUnavailable)
+                return true;
+
+            return (connector.RelationType != RelationType.VolumeMount || !UsesImmediateMount(connector.Source, connector.Target)) &&
+                   (relation != RelationType.VolumeMount || !UsesImmediateMount(source, target));
+        }
+
+        private static bool UsesImmediateMount(IConnectableItem source, IConnectableItem target) =>
+            new[] { source, target }.OfType<NodeViewModel>().Any(node =>
+                node is { Type: NodeType.Container, IsDraft: false, IsDockerConnected: true,
+                    ResourceOwnership: DiagramResourceOwnership.ExternalReference });
+
+        internal bool TryReconnect(
+            ConnectorViewModel connector, IConnectableItem source, PortDirection sourceDir,
+            IConnectableItem target, PortDirection targetDir)
+        {
+            if (ActiveSheet is not { } sheet || !TryPlanReconnect(connector, source, target, out RelationType relation, out bool reverse))
+                return false;
+
+            if (reverse)
+            {
+                (source, target) = (target, source);
+                (sourceDir, targetDir) = (targetDir, sourceDir);
+            }
+
+            ConnectorViewModel.ConnectionEdit before = connector.CaptureConnectionEdit();
+            var after = before with { Source = source, SourceDir = sourceDir, Target = target, TargetDir = targetDir, Relation = relation };
+            if (before.IsBidirectional && ReferenceEquals(source, before.Target) && ReferenceEquals(target, before.Source))
+                after = after with { SourceLabel = before.TargetLabel, TargetLabel = before.SourceLabel };
+            if (sheet.RuntimeKind == RuntimeKind.DockerEngine && relation != before.Relation)
+            {
+                after = after with { MountPath = null, MountKind = MountKind.Volume, MountReadOnly = false, MountOptions = string.Empty };
+                if (relation is RelationType.ContainerToGroup or RelationType.GroupVolumeMount)
+                    after = after with { IsBidirectional = false };
+            }
+
+            if (sheet.RuntimeKind == RuntimeKind.DockerEngine && relation == RelationType.VolumeMount)
+            {
+                var container = source is NodeViewModel { Type: NodeType.Container } node ? node : (NodeViewModel)target;
+                var storage = (NodeViewModel)(ReferenceEquals(source, container) ? target : source);
+                MountKind kind = storage.Type == NodeType.HostPath ? MountKind.Bind : MountKind.Volume;
+                bool keepTarget = DockerGroupConnections.TryGetDirectMount(connector, out var previous) &&
+                                  ReferenceEquals(previous.Container, container);
+                after = after with
+                {
+                    MountPath = keepTarget ? previous.Spec.Target : DockerGroupConnections.NextMountPath(sheet, container, connector),
+                    MountKind = kind,
+                    MountOptions = kind == before.MountKind ? after.MountOptions : string.Empty
+                };
+            }
+
+            if (before == after)
+                return true;
+
+            void Apply(ConnectorViewModel.ConnectionEdit edit)
+            {
+                IConnectableItem oldServiceEndpoint = connector.RelationType == RelationType.SwarmPublishedPort
+                    ? connector.Target : connector.Source;
+                connector.ApplyConnectionEdit(edit);
+                if (sheet.RuntimeKind == RuntimeKind.DockerSwarm &&
+                    oldServiceEndpoint is NodeViewModel { ResourceKind: RuntimeResourceKind.SwarmService } previousService &&
+                    !ReferenceEquals(previousService, edit.Source) && !ReferenceEquals(previousService, edit.Target))
+                    sheet.MarkSwarmTopologyChanged(previousService);
+            }
+
+            Apply(after);
+            History.RecordExecuted(new DelegateHistoryCommand(
+                "Reconnect connector",
+                affectsDocker: false,
+                undo: () =>
+                {
+                    Apply(before);
+                    return Task.CompletedTask;
+                },
+                redo: () =>
+                {
+                    Apply(after);
+                    return Task.CompletedTask;
+                }), sheet);
             return true;
         }
 
@@ -241,182 +387,182 @@ namespace DockerDiagram.ViewModels
             INetworkService networkService = creationSheet.DockerService;
             var historyBefore = CaptureDiagramState(creationSheet);
 
-            // [CASE 1] 컨테이너 (DockerContainer)
-            if (item is DockerContainer container)
+            switch (item)
             {
-                bool alreadyPlaced = !string.IsNullOrWhiteSpace(container.Id) &&
-                    creationSheet.Nodes.Any(node =>
-                        node.Type == NodeType.Container &&
-                        string.Equals(node.ContainerId, container.Id, StringComparison.OrdinalIgnoreCase));
-                if (alreadyPlaced)
+                case DockerContainer container:
                 {
-                    _dialogService.ShowInfo(
-                        $"'{container.Name}' 컨테이너는 이미 현재 시트에 배치되어 있습니다.",
-                        "리소스 배치");
-                    return;
-                }
-
-                NodeViewModel placedNode = creationSheet.PlaceNodeAt(container, x, y);
-                IsModified = true;
-                Explorer.RegisterTemplateUsage(container.Image);
-
-                if (container.IsSwarmService)
-                {
-                    try
+                    bool alreadyPlaced = !string.IsNullOrWhiteSpace(container.Id) &&
+                        creationSheet.Nodes.Any(node =>
+                            node.Type == NodeType.Container &&
+                            string.Equals(node.ContainerId, container.Id, StringComparison.OrdinalIgnoreCase));
+                    if (alreadyPlaced)
                     {
-                        await RestoreExistingSwarmServiceTopologyAsync(creationSheet, placedNode);
+                        _dialogService.ShowInfo(
+                            $"'{container.Name}' 컨테이너는 이미 현재 시트에 배치되어 있습니다.",
+                            "리소스 배치");
+                        return;
                     }
-                    catch (Exception ex)
-                    {
-                        placedNode.IsSwarmDiagramDirty = false;
-                        _dialogService.ShowError(
-                            $"Service는 배치했지만 현재 ServiceSpec의 관계를 복원하지 못했습니다:\n{ex.GetBaseException().Message}",
-                            "Swarm Topology Import");
-                    }
-                }
 
-                if (!container.IsSwarmService && !string.IsNullOrEmpty(container.Id))
-                {
-                    try
-                    {
-                        var info = await containerService.InspectContainerAsync(container.Id);
+                    NodeViewModel placedNode = creationSheet.PlaceNodeAt(container, x, y);
+                    IsModified = true;
+                    Explorer.RegisterTemplateUsage(container.Image);
 
-                        // 네트워크 복구
-                        if (info.NetworkSettings != null && info.NetworkSettings.Networks != null)
+                    if (container.IsSwarmService)
+                    {
+                        try
                         {
-                            foreach (var netKvp in info.NetworkSettings.Networks)
+                            await RestoreExistingSwarmServiceTopologyAsync(creationSheet, placedNode);
+                        }
+                        catch (Exception ex)
+                        {
+                            placedNode.IsSwarmDiagramDirty = false;
+                            _dialogService.ShowError(
+                                $"Service는 배치했지만 현재 ServiceSpec의 관계를 복원하지 못했습니다:\n{ex.GetBaseException().Message}",
+                                "Swarm Topology Import");
+                        }
+                    }
+
+                    if (!container.IsSwarmService && !string.IsNullOrEmpty(container.Id))
+                    {
+                        try
+                        {
+                            var info = await containerService.InspectContainerAsync(container.Id);
+
+                            // 네트워크 복구
+                            if (info.NetworkSettings != null && info.NetworkSettings.Networks != null)
                             {
-                                string netName = netKvp.Key;
-                                if (DockerNetworkSafety.IsProtected(netName)) continue;
-
-                                string networkId = netKvp.Value?.NetworkID ?? string.Empty;
-                                if (string.IsNullOrWhiteSpace(networkId))
-                                    continue;
-
-                                // 이름이 같은 로컬 설계 네트워크를 실제 Docker 네트워크로 오인하지 않습니다.
-                                // 저장된 런타임 ID가 같은 그룹만 재사용합니다.
-                                var existingGroup = creationSheet.Groups.FirstOrDefault(g =>
-                                    g.Type == GroupType.Network &&
-                                    g.BindingState == RuntimeBindingState.Bound &&
-                                    (string.Equals(g.RuntimeResourceId, networkId, StringComparison.OrdinalIgnoreCase) ||
-                                     string.Equals(g.Id, networkId, StringComparison.OrdinalIgnoreCase)));
-
-                                if (existingGroup == null)
+                                foreach (var netKvp in info.NetworkSettings.Networks)
                                 {
-                                    existingGroup = new GroupViewModel(x - 30, y - 40, 220, 150, networkService, _dialogService, netName, GroupType.Network)
+                                    string netName = netKvp.Key;
+                                    if (DockerNetworkSafety.IsProtected(netName)) continue;
+
+                                    string networkId = netKvp.Value?.NetworkID ?? string.Empty;
+                                    if (string.IsNullOrWhiteSpace(networkId))
+                                        continue;
+
+                                    // 이름이 같은 로컬 설계 네트워크를 실제 Docker 네트워크로 오인하지 않습니다.
+                                    // 저장된 런타임 ID가 같은 그룹만 재사용합니다.
+                                    var existingGroup = creationSheet.Groups.FirstOrDefault(g =>
+                                        g.Type == GroupType.Network &&
+                                        g.BindingState == RuntimeBindingState.Bound &&
+                                        (string.Equals(g.RuntimeResourceId, networkId, StringComparison.OrdinalIgnoreCase) ||
+                                         string.Equals(g.Id, networkId, StringComparison.OrdinalIgnoreCase)));
+
+                                    if (existingGroup == null)
                                     {
-                                        Id = networkId,
-                                        Driver = "bridge",
-                                        RuntimeKind = RuntimeKind.DockerEngine,
-                                        ResourceKind = RuntimeResourceKind.DockerNetwork,
-                                        BindingState = RuntimeBindingState.Bound,
-                                        RuntimeResourceId = networkId,
-                                        ResourceOwnership = DiagramResourceOwnership.ExternalReference,
-                                        ResourceSyncState = DiagramResourceSyncState.Synchronized,
-                                        HasEverApplied = true,
-                                        LastSyncVerifiedAtUtc = DateTime.UtcNow,
-                                        External = true,
-                                        IsDockerConnected = true,
-                                        ParentSheet = creationSheet
-                                    };
-                                    creationSheet.AddGroup(existingGroup);
-                                }
+                                        existingGroup = new GroupViewModel(x - 30, y - 40, 220, 150, networkService, _dialogService, netName, GroupType.Network)
+                                        {
+                                            Driver = "bridge",
+                                            RuntimeKind = RuntimeKind.DockerEngine,
+                                            ResourceKind = RuntimeResourceKind.DockerNetwork,
+                                            BindingState = RuntimeBindingState.Bound,
+                                            RuntimeResourceId = networkId,
+                                            ResourceOwnership = DiagramResourceOwnership.ExternalReference,
+                                            ResourceSyncState = DiagramResourceSyncState.Synchronized,
+                                            HasEverApplied = true,
+                                            LastSyncVerifiedAtUtc = DateTime.UtcNow,
+                                            External = true,
+                                            IsDockerConnected = true,
+                                            ParentSheet = creationSheet
+                                        };
+                                        creationSheet.AddGroup(existingGroup);
+                                    }
 
-                                var newNode = creationSheet.Nodes.LastOrDefault(n => n.ContainerId == container.Id);
-                                if (newNode != null)
-                                {
-                                    await existingGroup.AddNodeAsync(newNode, isRestoring: true);
+                                    var newNode = creationSheet.Nodes.LastOrDefault(n => n.ContainerId == container.Id);
+                                    if (newNode != null)
+                                    {
+                                        await existingGroup.AddNodeAsync(newNode, isRestoring: true);
+                                    }
                                 }
                             }
-                        }
 
-                        // 저장소 복구: Named volume과 Bind mount를 동일한 inspect 모델에서 동기화합니다.
-                        NodeViewModel? inspectedNode = creationSheet.Nodes.LastOrDefault(n => n.ContainerId == container.Id);
-                        if (inspectedNode != null)
+                            // 저장소 복구: Named volume과 Bind mount를 동일한 inspect 모델에서 동기화합니다.
+                            NodeViewModel? inspectedNode = creationSheet.Nodes.LastOrDefault(n => n.ContainerId == container.Id);
+                            if (inspectedNode != null)
+                            {
+                                List<ContainerMountSpec> mounts = ContainerMountMapper.FromInspect(
+                                    info.Mounts,
+                                    info.HostConfig?.Mounts);
+                                creationSheet.SynchronizeContainerMounts(inspectedNode, mounts);
+                            }
+                        }
+                        catch (Exception ex)
                         {
-                            List<ContainerMountSpec> mounts = ContainerMountMapper.FromInspect(
-                                info.Mounts,
-                                info.HostConfig?.Mounts);
-                            creationSheet.SynchronizeContainerMounts(inspectedNode, mounts);
+                            _dialogService.ShowError($"연관 정보 로드 실패:\n{ex.Message}", "Docker API Error");
                         }
                     }
-                    catch (Exception ex)
+                    break;
+                }
+                case DockerVolume volume:
+                {
+                    bool alreadyPlaced = creationSheet.Nodes.Any(node =>
+                        node.Type == NodeType.Volume &&
+                        string.Equals(node.DockerVolumeIdentity, volume.Name, StringComparison.Ordinal));
+                    if (alreadyPlaced)
                     {
-                        _dialogService.ShowError($"연관 정보 로드 실패:\n{ex.Message}", "Docker API Error");
+                        _dialogService.ShowInfo(
+                            $"'{volume.Name}' 볼륨은 이미 현재 시트에 배치되어 있습니다.",
+                            "리소스 배치");
+                        return;
                     }
-                }
-            }
-            // [CASE 2] 볼륨 (DockerVolume)
-            else if (item is DockerVolume volume)
-            {
-                bool alreadyPlaced = creationSheet.Nodes.Any(node =>
-                    node.Type == NodeType.Volume &&
-                    string.Equals(node.DockerVolumeIdentity, volume.Name, StringComparison.Ordinal));
-                if (alreadyPlaced)
-                {
-                    _dialogService.ShowInfo(
-                        $"'{volume.Name}' 볼륨은 이미 현재 시트에 배치되어 있습니다.",
-                        "리소스 배치");
-                    return;
-                }
 
-                creationSheet.PlaceNodeAt(volume, x, y);
-                IsModified = true;
-            }
-            // [CASE 3] 인터넷 (DockerInternet)
-            else if (item is DockerInternet internet)
-            {
-                creationSheet.PlaceNodeAt(internet, x, y);
-                IsModified = true;
-            }
-            // [CASE 4] 네트워크 그룹 (DockerGroup)
-            else if (item is DockerNetworkGroup network)
-            {
-                bool alreadyPlaced = !string.IsNullOrWhiteSpace(network.Id) &&
-                    creationSheet.Groups.Any(group =>
-                        group.Type == GroupType.Network &&
-                        (string.Equals(group.RuntimeResourceId, network.Id, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(group.Id, network.Id, StringComparison.OrdinalIgnoreCase)));
-                if (alreadyPlaced)
-                {
-                    _dialogService.ShowInfo(
-                        $"'{network.Name}' 네트워크는 이미 현재 시트에 배치되어 있습니다.",
-                        "리소스 배치");
-                    return;
+                    creationSheet.PlaceNodeAt(volume, x, y);
+                    IsModified = true;
+                    break;
                 }
-
-                bool isSwarmOverlay = creationSheet.RuntimeKind == RuntimeKind.DockerSwarm;
-                if (isSwarmOverlay && !SwarmResourceFilter.IsOverlayNetwork(network))
+                case DockerInternet internet:
                 {
-                    _dialogService.ShowError(
-                        $"'{network.Name}' is not a user-managed Swarm overlay network.",
-                        "Overlay Network");
-                    return;
+                    creationSheet.PlaceNodeAt(internet, x, y);
+                    IsModified = true;
+                    break;
                 }
-
-                var groupVm = new GroupViewModel(x, y, 220, 150, networkService, _dialogService, network.Name, GroupType.Network)
+                case DockerNetworkGroup network:
                 {
-                    Id = network.Id,
-                    Driver = network.Driver,
-                    ComposeNetworkName = network.Name,
-                    RuntimeKind = isSwarmOverlay ? RuntimeKind.DockerSwarm : RuntimeKind.DockerEngine,
-                    ResourceKind = isSwarmOverlay
-                        ? RuntimeResourceKind.SwarmOverlayNetwork
-                        : RuntimeResourceKind.DockerNetwork,
-                    BindingState = RuntimeBindingState.Bound,
-                    RuntimeResourceId = network.Id,
-                    ResourceOwnership = DiagramResourceOwnership.ExternalReference,
-                    ResourceSyncState = DiagramResourceSyncState.Synchronized,
-                    HasEverApplied = true,
-                    LastSyncVerifiedAtUtc = DateTime.UtcNow,
-                    External = true,
-                    IsDockerConnected = true,
-                    ParentSheet = creationSheet
-                };
-                creationSheet.AddGroup(groupVm);
-                await creationSheet.RefreshGroupContainmentAsync(groupVm);
-                creationSheet.UpdateGroupLayering();
-                IsModified = true;
+                    bool alreadyPlaced = !string.IsNullOrWhiteSpace(network.Id) &&
+                        creationSheet.Groups.Any(group =>
+                            group.Type == GroupType.Network &&
+                            string.Equals(group.DockerNetworkId, network.Id, StringComparison.OrdinalIgnoreCase));
+                    if (alreadyPlaced)
+                    {
+                        _dialogService.ShowInfo(
+                            $"'{network.Name}' 네트워크는 이미 현재 시트에 배치되어 있습니다.",
+                            "리소스 배치");
+                        return;
+                    }
+
+                    bool isSwarmOverlay = creationSheet.RuntimeKind == RuntimeKind.DockerSwarm;
+                    if (isSwarmOverlay && !SwarmResourceFilter.IsOverlayNetwork(network))
+                    {
+                        _dialogService.ShowError(
+                            $"'{network.Name}' is not a user-managed Swarm overlay network.",
+                            "Overlay Network");
+                        return;
+                    }
+
+                    var groupVm = new GroupViewModel(x, y, 220, 150, networkService, _dialogService, network.Name, GroupType.Network)
+                    {
+                        Driver = network.Driver,
+                        ComposeNetworkName = network.Name,
+                        RuntimeKind = isSwarmOverlay ? RuntimeKind.DockerSwarm : RuntimeKind.DockerEngine,
+                        ResourceKind = isSwarmOverlay
+                            ? RuntimeResourceKind.SwarmOverlayNetwork
+                            : RuntimeResourceKind.DockerNetwork,
+                        BindingState = RuntimeBindingState.Bound,
+                        RuntimeResourceId = network.Id,
+                        ResourceOwnership = DiagramResourceOwnership.ExternalReference,
+                        ResourceSyncState = DiagramResourceSyncState.Synchronized,
+                        HasEverApplied = true,
+                        LastSyncVerifiedAtUtc = DateTime.UtcNow,
+                        External = true,
+                        IsDockerConnected = true,
+                        ParentSheet = creationSheet
+                    };
+                    creationSheet.AddGroup(groupVm);
+                    await creationSheet.RefreshGroupContainmentAsync(groupVm);
+                    creationSheet.UpdateGroupLayering();
+                    IsModified = true;
+                    break;
+                }
             }
 
             RecordAdditionsFromSnapshot(creationSheet, historyBefore, "Add diagram item", affectsDocker: false);
@@ -454,7 +600,7 @@ namespace DockerDiagram.ViewModels
                 network.Name,
                 GroupType.Network)
             {
-                Id = network.Id,
+                RuntimeResourceId = network.Id,
                 Driver = string.IsNullOrWhiteSpace(network.Driver) ? "bridge" : network.Driver,
                 ComposeNetworkName = network.Name,
                 RuntimeKind = isSwarmOverlay ? RuntimeKind.DockerSwarm : RuntimeKind.DockerEngine,
@@ -600,24 +746,19 @@ namespace DockerDiagram.ViewModels
             await CreateNewNetworkGroupAsync(NetworkCreateOptions.Basic(name, driver), x, y, w, h);
         }
 
-        public async Task CreateNewNetworkGroupAsync(NetworkCreateOptions options, double x, double y, double w, double h, SheetViewModel? targetSheet = null)
+        public async Task CreateNewNetworkGroupAsync(NetworkCreateOptions options, double x, double y, double w, double h, SheetViewModel? targetSheet = null, bool stageOnly = false)
         {
             SheetViewModel? creationSheet = targetSheet ?? ActiveSheet;
             if (string.IsNullOrWhiteSpace(options.Name) || creationSheet == null) return;
             if (creationSheet.IsDiagramInteractionLocked) return;
             if (!EnsureStandaloneDockerDesignSheet(creationSheet, "Docker 네트워크 설계")) return;
-            if (creationSheet.IsRuntimeUnavailable)
-            {
-                _dialogService.ShowError("Docker에 연결되지 않아 네트워크를 생성할 수 없습니다.", "Network Create Error");
-                return;
-            }
             INetworkService networkService = creationSheet.DockerService;
 
             string requestedNetworkName = options.Name.Trim();
             string externalDockerName = string.IsNullOrWhiteSpace(options.ComposeNetworkName)
                 ? requestedNetworkName
                 : options.ComposeNetworkName.Trim();
-            bool deferDockerMutation = ShouldDeferDiagramResourceMutation(creationSheet);
+            bool deferDockerMutation = stageOnly || ShouldDeferDiagramResourceMutation(creationSheet);
             string? resolvedName = await _resourceNames.ResolveNetworkNameAsync(
                 creationSheet,
                 networkService,
@@ -657,7 +798,7 @@ namespace DockerDiagram.ViewModels
                 {
                     var dockerNetworkName = string.IsNullOrWhiteSpace(options.ComposeNetworkName) ? options.Name : options.ComposeNetworkName;
                     var networks = await networkService.GetNetworksAsync();
-                    var existingNetwork = networks.FirstOrDefault(n => string.Equals(n.Name, dockerNetworkName, StringComparison.OrdinalIgnoreCase));
+                    var existingNetwork = DockerNetworkSafety.ResolveSelection(networks, dockerNetworkName);
                     if (existingNetwork == null)
                     {
                         _dialogService.ShowError($"외부 네트워크 '{dockerNetworkName}'을(를) Docker에서 찾을 수 없습니다.\n먼저 Docker에 해당 네트워크를 만든 뒤 다시 시도하세요.", "External Network");
@@ -665,7 +806,8 @@ namespace DockerDiagram.ViewModels
                     }
 
                     networkId = existingNetwork.Id;
-                    options.Driver = existingNetwork.Driver;
+                                        options.Driver = existingNetwork.Driver;
+                    options.ComposeNetworkName = existingNetwork.Name;
                 }
                 else
                 {
@@ -677,7 +819,6 @@ namespace DockerDiagram.ViewModels
 
                 var newNetworkGroup = new GroupViewModel(x, y, w, h, networkService, _dialogService, options.Name, GroupType.Network)
                 {
-                    Id = networkId,
                     Driver = options.Driver,
                     Subnet = options.Subnet,
                     Gateway = options.Gateway,
@@ -727,7 +868,8 @@ namespace DockerDiagram.ViewModels
             double y,
             double width,
             double height,
-            SheetViewModel? targetSheet = null)
+            SheetViewModel? targetSheet = null,
+            bool stageOnly = false)
         {
             SheetViewModel? creationSheet = targetSheet ?? ActiveSheet;
             if (creationSheet?.RuntimeKind != RuntimeKind.DockerSwarm ||
@@ -736,11 +878,6 @@ namespace DockerDiagram.ViewModels
                 return;
             }
             if (creationSheet.IsDiagramInteractionLocked) return;
-            if (creationSheet.IsRuntimeUnavailable)
-            {
-                _dialogService.ShowError("Swarm Manager에 연결되지 않아 overlay network를 생성할 수 없습니다.", "Overlay Network");
-                return;
-            }
             INetworkService networkService = creationSheet.DockerService;
 
             string requestedNetworkName = options.Name.Trim();
@@ -755,12 +892,13 @@ namespace DockerDiagram.ViewModels
             string externalDockerName = string.IsNullOrWhiteSpace(options.ComposeNetworkName)
                 ? requestedNetworkName
                 : options.ComposeNetworkName.Trim();
+            bool deferDockerMutation = stageOnly || ShouldDeferDiagramResourceMutation(creationSheet);
             string? resolvedName = await _resourceNames.ResolveNetworkNameAsync(
                 creationSheet,
                 networkService,
                 requestedNetworkName,
                 options.External,
-                queryRuntime: !ShouldDeferDiagramResourceMutation(creationSheet));
+                queryRuntime: !deferDockerMutation);
             if (resolvedName == null) return;
 
             options.Name = resolvedName;
@@ -772,7 +910,7 @@ namespace DockerDiagram.ViewModels
             }
 
             var historyBefore = CaptureDiagramState(creationSheet);
-            if (ShouldDeferDiagramResourceMutation(creationSheet))
+            if (deferDockerMutation)
             {
                 options.Driver = "overlay";
                 await CreateDeferredNetworkGroupAsync(
@@ -838,7 +976,6 @@ namespace DockerDiagram.ViewModels
                     options.Name,
                     GroupType.Network)
                 {
-                    Id = networkId,
                     Driver = "overlay",
                     Subnet = options.Subnet,
                     Gateway = options.Gateway,
@@ -949,17 +1086,12 @@ namespace DockerDiagram.ViewModels
             await CreateNewVolumeNodeAsync(VolumeCreateOptions.Basic(name, driver), x, y);
         }
 
-        public async Task CreateNewVolumeNodeAsync(VolumeCreateOptions options, double x, double y, SheetViewModel? targetSheet = null)
+        public async Task CreateNewVolumeNodeAsync(VolumeCreateOptions options, double x, double y, SheetViewModel? targetSheet = null, bool stageOnly = false)
         {
             SheetViewModel? creationSheet = targetSheet ?? ActiveSheet;
             if (creationSheet == null) return;
             if (creationSheet.IsDiagramInteractionLocked) return;
             if (!EnsureStandaloneDockerDesignSheet(creationSheet, "Docker 볼륨 설계")) return;
-            if (creationSheet.IsRuntimeUnavailable)
-            {
-                _dialogService.ShowError("Docker에 연결되지 않아 볼륨을 생성할 수 없습니다.", "Volume Create Error");
-                return;
-            }
             IContainerService containerService = creationSheet.DockerService;
             IVolumeService volumeService = creationSheet.DockerService;
             var historyBefore = CaptureDiagramState(creationSheet);
@@ -970,7 +1102,7 @@ namespace DockerDiagram.ViewModels
             options.DockerVolumeName = dockerVolumeName;
             options.Driver = driver;
 
-            bool deferDockerMutation = ShouldDeferDiagramResourceMutation(creationSheet);
+            bool deferDockerMutation = stageOnly || ShouldDeferDiagramResourceMutation(creationSheet);
             var resolvedNames = await _resourceNames.ResolveVolumeNamesAsync(
                 creationSheet,
                 volumeService,
@@ -1050,10 +1182,13 @@ namespace DockerDiagram.ViewModels
                 {
                     var existing = await volumeService.InspectVolumeAsync(dockerVolumeName);
                     driver = string.IsNullOrWhiteSpace(existing.Driver) ? driver : existing.Driver;
+                    node.VolumeRuntimeVersion = DiagramSynchronizationOwnership.CreateVolumeVersion(existing.CreatedAt, existing.Labels);
                 }
                 else
                 {
                     await volumeService.CreateVolumeAsync(options);
+                    node.VolumeRuntimeVersion = await DiagramSynchronizationOwnership.TryReadVolumeVersionAsync(
+                        volumeService, dockerVolumeName);
                 }
 
                 node.Name = displayName;
@@ -1131,7 +1266,7 @@ namespace DockerDiagram.ViewModels
         {
             using IDisposable? runtimeMutation = containerNode.ParentSheet?.BeginRuntimeMutation();
             string containerId = containerNode.ContainerId;
-            string mountPath = mount.Target;
+            string mountPath = ContainerMountParser.NormalizeMountTarget(mount.Target);
             bool changeOwner = attach && !string.IsNullOrWhiteSpace(owner);
 
             bool keepBackup = false;
@@ -1157,12 +1292,10 @@ namespace DockerDiagram.ViewModels
                 }
 
                 if (attach && inspect.Mounts?.FirstOrDefault(existing =>
-                        string.Equals(existing.Destination, mountPath, StringComparison.Ordinal)) is { } existingTarget)
+                        existing.Destination != null &&
+                        ContainerMountParser.MountTargetsEqual(existing.Destination, mountPath)) is { } existingTarget)
                 {
-                    bool sameVolume = ContainerMountMapper.ParseKind(existingTarget.Type) == MountKind.Volume &&
-                                      (string.Equals(existingTarget.Name, mount.Source, StringComparison.OrdinalIgnoreCase) ||
-                                       string.Equals(existingTarget.Source, mount.Source, StringComparison.OrdinalIgnoreCase));
-                    if (sameVolume)
+                    if (MatchesObservedMount(existingTarget, mount))
                         return true;
 
                     throw new InvalidOperationException(
@@ -1170,9 +1303,7 @@ namespace DockerDiagram.ViewModels
                 }
 
                 wasRunning = inspect.State?.Running == true;
-                if (!attach && inspect.Mounts?.Any(existing =>
-                        ContainerMountMapper.ParseKind(existing.Type) == mount.Kind &&
-                        string.Equals(existing.Destination, mountPath, StringComparison.Ordinal)) != true)
+                if (!attach && inspect.Mounts?.Any(existing => MatchesObservedMount(existing, mount)) != true)
                 {
                     dialogService.ShowError(
                         $"컨테이너에서 '{mount.Source} → {mountPath}' 마운트를 찾을 수 없습니다.",
@@ -1224,15 +1355,14 @@ namespace DockerDiagram.ViewModels
                 List<Mount>? mounts = null;
                 if (attach)
                 {
-                    binds.RemoveAll(bind => bind.StartsWith(mount.Source + ":", StringComparison.OrdinalIgnoreCase));
                     binds.Add($"{mount.Source}:{mountPath}");
                 }
                 else
                 {
-                    binds.RemoveAll(bind => IsMatchingLegacyMount(bind, mount.Kind, mount.Source, mountPath));
+                    binds.RemoveAll(bind => IsMatchingLegacyMount(bind, mount));
                     mounts = inspect.HostConfig?.Mounts?
-                        .Where(existing => !(ContainerMountMapper.ParseKind(existing.Type) == mount.Kind &&
-                                             string.Equals(existing.Target, mountPath, StringComparison.Ordinal)))
+                        .Where(existing => !MatchesConfiguredMount(mount, ContainerMountMapper.ParseKind(existing.Type),
+                            existing.Source, existing.Target))
                         .ToList();
                 }
 
@@ -1321,17 +1451,33 @@ namespace DockerDiagram.ViewModels
             }
         }
 
-        private static bool IsMatchingLegacyMount(string value, MountKind kind, string source, string target)
+        private static bool MatchesObservedMount(MountPoint observed, ContainerMountSpec mount)
+        {
+            MountKind? kind = ContainerMountMapper.ParseKind(observed.Type);
+            string source = kind == MountKind.Volume ? observed.Name : observed.Source;
+            return MatchesMount(mount, kind, source, observed.Destination);
+        }
+
+        private static bool MatchesMount(ContainerMountSpec mount, MountKind? kind, string? source, string? target) =>
+            mount.Kind == kind &&
+            target != null && ContainerMountParser.MountTargetsEqual(mount.Target, target) &&
+            !string.IsNullOrWhiteSpace(source) &&
+            (kind == MountKind.Bind
+                ? ContainerMountParser.HostPathsEqual(mount.Source, source)
+                : string.Equals(mount.Source, source, StringComparison.Ordinal));
+
+        private static bool MatchesConfiguredMount(ContainerMountSpec mount, MountKind? kind, string? source, string? target) =>
+            MatchesMount(mount, kind, source, target) ||
+            // inspect가 실제 볼륨 이름을 확인한 뒤에는 익명 볼륨 선언의 빈 source도 해제할 수 있습니다.
+            (mount.Kind == MountKind.Volume && kind == MountKind.Volume && string.IsNullOrWhiteSpace(source) &&
+             target != null && ContainerMountParser.MountTargetsEqual(mount.Target, target));
+
+        private static bool IsMatchingLegacyMount(string value, ContainerMountSpec mount)
         {
             try
             {
                 ContainerMountSpec parsed = ContainerMountParser.ParseLegacy(value);
-                StringComparison sourceComparison = source.Length >= 2 && source[1] == ':'
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
-                return parsed.Kind == kind &&
-                       string.Equals(parsed.Source, source, sourceComparison) &&
-                       string.Equals(parsed.Target, target, StringComparison.Ordinal);
+                return MatchesConfiguredMount(mount, parsed.Kind, parsed.Source, parsed.Target);
             }
             catch (FormatException)
             {

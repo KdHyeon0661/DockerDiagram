@@ -21,7 +21,7 @@
     <Grid Background="{StaticResource DialogWindowBackgroundBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -54,6 +54,13 @@
                                 Click="ToggleSynchronization_Click"
                                 Style="{StaticResource DialogSecondaryButtonStyle}"
                                 HorizontalAlignment="Left" MinWidth="150"/>
+                        <Button Content="Docker 변경 비교" Click="ReviewDockerSynchronization_Click"
+                                IsEnabled="{Binding SheetManager.ActiveSheet.CanReviewDockerSynchronization}"
+                                Margin="0,8,0,0" Style="{StaticResource DialogSecondaryButtonStyle}"
+                                HorizontalAlignment="Left"/>
+                        <Button x:Name="ReviewNetworkBaselineButton" Content="구버전 네트워크 기준 검토"
+                                Click="ReviewNetworkBaseline_Click" Margin="0,8,0,0"
+                                Style="{StaticResource DialogSecondaryButtonStyle}" HorizontalAlignment="Left"/>
                     </StackPanel>
                 </Border>
                 <Border x:Name="HistoryOptionsCard" Style="{StaticResource DialogBodyCardStyle}" Margin="0,0,0,12">

@@ -131,10 +131,26 @@ namespace DockerDiagram
             var item = FindParent<ListBoxItem>(hit, _ => true);
             if (item?.DataContext is ConnectionWorkspaceViewModel workspace)
             {
-                ViewModel.SheetManager.EnterWorkspace(workspace);
-                TabScrollViewer.ScrollToHorizontalOffset(0);
+                EnterWorkspaceTab(workspace);
                 e.Handled = true;
             }
+        }
+
+        private void WorkspaceListBox_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key is Key.Enter or Key.Space && WorkspaceListBox.SelectedItem is ConnectionWorkspaceViewModel workspace)
+            {
+                EnterWorkspaceTab(workspace);
+                e.Handled = true;
+            }
+        }
+
+        private void EnterWorkspaceTab(ConnectionWorkspaceViewModel workspace)
+        {
+            if (ViewModel.SheetManager.EnterWorkspace(workspace))
+                TabScrollViewer.ScrollToHorizontalOffset(0);
+            else
+                WorkspaceListBox.GetBindingExpression(ListBox.SelectedItemProperty)?.UpdateTarget();
         }
 
         private void WorkspaceCrumb_Click(object sender, RoutedEventArgs e)
@@ -204,11 +220,12 @@ namespace DockerDiagram
 
         private async Task<bool> CleanupDockerResourcesForSheetDeletionAsync(SheetViewModel sheet)
         {
-            if (!EnsureDockerSynchronizationSheet(sheet))
+            if (!sheet.CanCleanupDockerResources)
                 return false;
 
             DiagramResourceBinding[] managedBindings = sheet.ResourceBindings
                 .Where(binding => binding.Ownership == DiagramResourceOwnership.Managed &&
+                                  binding.ResourceKind != RuntimeResourceKind.SwarmVolume &&
                                   (binding.HasEverApplied || !string.IsNullOrWhiteSpace(binding.RuntimeResourceId)))
                 .ToArray();
             if (managedBindings.Length == 0)
@@ -219,98 +236,93 @@ namespace DockerDiagram
 
             Dictionary<string, DiagramResourceSyncState> bindingStates = managedBindings
                 .ToDictionary(binding => binding.BindingId, binding => binding.SyncState, StringComparer.Ordinal);
-            Dictionary<string, DiagramResourceSyncState> itemStates = sheet.Nodes
-                .Cast<ConnectableItemViewModel>()
-                .Concat(sheet.Groups)
-                .Where(item => bindingStates.ContainsKey(item.SyncBindingId))
-                .ToDictionary(item => item.SyncBindingId, item => item.ResourceSyncState, StringComparer.Ordinal);
-            SheetSyncCondition previousCondition = sheet.SyncCondition;
-            long previousDesiredRevision = sheet.DesiredRevision;
+            var bindingIds = bindingStates.Keys.ToHashSet(StringComparer.Ordinal);
+            var itemStates = sheet.Nodes.Cast<ConnectableItemViewModel>().Concat(sheet.Groups)
+                .Where(item => bindingIds.Contains(item.SyncBindingId))
+                .ToDictionary(item => item, item => item.ResourceSyncState);
 
-            void RestorePreviousState() => RestoreSheetCleanupState(
-                sheet, bindingStates, itemStates, previousCondition, previousDesiredRevision);
-
+            bool applied = false;
+            bool completed = false;
+            using IDisposable mutation = sheet.BeginRuntimeMutation();
             try
             {
-                using (sheet.SuppressSynchronizationTracking())
-                {
-                    foreach (DiagramResourceBinding binding in managedBindings)
-                        binding.SyncState = DiagramResourceSyncState.DeletePending;
-                    foreach (ConnectableItemViewModel item in sheet.Nodes.Cast<ConnectableItemViewModel>().Concat(sheet.Groups))
-                    {
-                        if (bindingStates.ContainsKey(item.SyncBindingId))
-                            item.ResourceSyncState = DiagramResourceSyncState.DeletePending;
-                    }
-                }
-                sheet.MarkSynchronizationDirty();
-
                 _dialogService.SetBusyCursor(true);
                 DiagramSyncPlan plan = await ViewModel.SynchronizationPlanner.BuildPlanAsync(
-                    sheet,
-                    ViewModel.LifetimeToken);
+                    sheet, preparation: null, ViewModel.LifetimeToken, bindingIds);
                 _dialogService.SetBusyCursor(false);
 
-                bool containsVolume = plan.Items.Any(item =>
-                    item.Action == DiagramSyncPlanAction.Delete &&
-                    item.ResourceKind is RuntimeResourceKind.DockerVolume or RuntimeResourceKind.SwarmVolume);
-                string volumeWarning = containsVolume
-                    ? "\n\n볼륨은 다른 컨테이너가 사용 중이면 삭제하지 않으며, 데이터 볼륨이 포함될 수 있습니다."
-                    : string.Empty;
-                if (!_dialogService.ShowConfirm(
-                        $"관리 소유권이 확인된 Docker 리소스 {plan.DeleteCount}개를 정리한 뒤 " +
-                        $"'{sheet.Title}' 시트를 삭제할까요?" + volumeWarning +
-                        "\n\n외부 참조 리소스는 삭제하지 않습니다.",
-                        "Docker 리소스 정리 후 시트 삭제") ||
-                    !ViewModel.SheetManager.CanDeleteSheet(sheet))
+                if (!plan.CanApply || plan.Items.Count != bindingIds.Count)
                 {
-                    RestorePreviousState();
+                    string details = string.Join("\n", plan.Items.Where(item => item.IsBlocking).Take(8)
+                        .Select(item => $"• {item.ResourceName} · {item.Summary}"));
+                    _dialogService.ShowError(string.IsNullOrWhiteSpace(details) ? plan.ConnectionMessage : details,
+                        "Docker 리소스 삭제 계획을 확인할 수 없습니다");
                     return false;
                 }
 
-                DiagramSyncExecutionResult result = await ViewModel.SynchronizationExecutor.ApplyAsync(
-                    sheet,
-                    plan,
-                    cancellationToken: ViewModel.LifetimeToken);
+                DiagramSyncPlanItem[] deletions = plan.Items.Where(item => item.Action == DiagramSyncPlanAction.Delete).ToArray();
+                string targets = string.Join("\n", deletions.Take(12)
+                    .Select(item => $"• {item.ResourceKindText} · {item.ResourceName}"));
+                if (deletions.Length > 12)
+                    targets += $"\n• 그 외 {deletions.Length - 12}개";
+                string volumeWarning = deletions.Any(item => item.ResourceKind == RuntimeResourceKind.DockerVolume)
+                    ? "\n\n데이터가 들어 있는 볼륨이 포함됩니다. 다른 컨테이너가 사용 중인 볼륨은 삭제할 수 없습니다."
+                    : string.Empty;
+                if (!_dialogService.ShowConfirm(
+                        $"'{sheet.Title}' 시트와 관리 Docker 리소스 {deletions.Length}개를 삭제할까요?\n{targets}{volumeWarning}",
+                        "시트 및 관리 리소스 삭제") || !ViewModel.SheetManager.CanDeleteSheet(sheet))
+                    return false;
+
+                applied = true;
+                DiagramSyncExecutionResult result = await ViewModel.SynchronizationExecutor.ApplyDeletionAsync(
+                    sheet, plan, bindingIds, ViewModel.LifetimeToken);
                 if (result.ResidualCleanup != null)
                 {
                     result.ResidualCleanup.Origin = ResidualCleanupOrigin.SheetDeletion;
-                    result.ResidualCleanup.Description =
-                        $"'{sheet.Title}' 시트 삭제 전 완료하지 못한 Docker 리소스 정리";
+                    result.ResidualCleanup.Description = $"'{sheet.Title}' 시트 삭제 전 완료하지 못한 Docker 리소스 정리";
                     ViewModel.RegisterAndShowResidualCleanup(result.ResidualCleanup, sheet);
                 }
 
-                bool allCleaned = result.FailedCount == 0 &&
-                                  result.CancelledCount == 0 &&
-                                  result.RejectedCount == 0 &&
-                                  result.SkippedCount == 0;
-                if (!allCleaned)
-                {
-                    _dialogService.ShowError(
-                        "일부 Docker 리소스를 정리하지 못해 시트를 유지했습니다. " +
-                        "실패 항목을 확인한 뒤 다시 시도할 수 있습니다.",
-                        "시트 삭제 중단");
-                    return false;
-                }
+                completed = result.FailedCount == 0 && result.CancelledCount == 0 &&
+                            result.RejectedCount == 0 && result.SkippedCount == 0;
+                if (!completed)
+                    _dialogService.ShowError($"시트를 유지했습니다.\n\n{result.SummaryMessage}", "시트 삭제 중단");
 
-                return true;
+                return completed;
             }
             catch (OperationCanceledException) when (ViewModel.LifetimeToken.IsCancellationRequested)
             {
-                // 애플리케이션 종료 중에는 추가 창을 열지 않습니다.
+                return false;
             }
             catch (Exception ex)
             {
-                RestorePreviousState();
-                _dialogService.ShowError(
-                    $"시트의 Docker 리소스 정리 계획을 처리하지 못했습니다.\n{ex.GetBaseException().Message}",
-                    "시트 삭제");
+                _dialogService.ShowError(ex.GetBaseException().Message, "시트 삭제");
+                return false;
             }
             finally
             {
                 _dialogService.SetBusyCursor(false);
-            }
+                if (applied && !completed)
+                {
+                    using IDisposable tracking = sheet.SuppressSynchronizationTracking();
+                    var remainingIds = new HashSet<string>(StringComparer.Ordinal);
+                    foreach (DiagramResourceBinding binding in sheet.ResourceBindings)
+                    {
+                        if (bindingStates.TryGetValue(binding.BindingId, out DiagramResourceSyncState previousState))
+                        {
+                            remainingIds.Add(binding.BindingId);
+                            if (binding.SyncState == DiagramResourceSyncState.DeletePending)
+                                binding.SyncState = previousState;
+                        }
+                    }
 
-            return false;
+                    foreach (var (item, previousState) in itemStates)
+                    {
+                        if (remainingIds.Contains(item.SyncBindingId) && item.ResourceSyncState == DiagramResourceSyncState.DeletePending)
+                            item.ResourceSyncState = previousState;
+                    }
+                }
+            }
         }
 
         private bool EnsureDockerSynchronizationSheet(SheetViewModel sheet)
@@ -323,30 +335,6 @@ namespace DockerDiagram
                 "Kubernetes 리소스는 Kubernetes 전용 기능으로 관리하세요.",
                 "런타임 확인");
             return false;
-        }
-
-        private static void RestoreSheetCleanupState(
-            SheetViewModel sheet,
-            Dictionary<string, DiagramResourceSyncState> bindingStates,
-            Dictionary<string, DiagramResourceSyncState> itemStates,
-            SheetSyncCondition condition,
-            long desiredRevision)
-        {
-            using (sheet.SuppressSynchronizationTracking())
-            {
-                foreach (DiagramResourceBinding binding in sheet.ResourceBindings)
-                {
-                    if (bindingStates.TryGetValue(binding.BindingId, out DiagramResourceSyncState state))
-                        binding.SyncState = state;
-                }
-                foreach (ConnectableItemViewModel item in sheet.Nodes.Cast<ConnectableItemViewModel>().Concat(sheet.Groups))
-                {
-                    if (itemStates.TryGetValue(item.SyncBindingId, out DiagramResourceSyncState state))
-                        item.ResourceSyncState = state;
-                }
-                sheet.DesiredRevision = desiredRevision;
-                sheet.SyncCondition = condition;
-            }
         }
 
         private static SheetViewModel? ResolveSheetFromMenuItem(object sender)
@@ -424,6 +412,8 @@ namespace DockerDiagram
                 Point mouseWorld = GetWorldPosition(e);
                 _groupClickOffset = new Point(mouseWorld.X - _movingGroup.X, mouseWorld.Y - _movingGroup.Y);
                 _groupMoveStartRect = new Rect(_movingGroup.X, _movingGroup.Y, _movingGroup.Width, _movingGroup.Height);
+                _groupMoveStartNodes = _movingGroup.GetNodesMovedWithGroup()
+                    .ToDictionary(node => node, node => new Rect(node.X, node.Y, node.Width, node.Height));
                 border.CaptureMouse();
                 e.Handled = true;
             }
@@ -473,8 +463,44 @@ namespace DockerDiagram
         private void SheetTab_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
             _sheetDragStartPoint = e.GetPosition(null);
-            _isSheetDragging = false;
-            _isClickedOnTab = true;
+            _pressedSheetTab = GetSheetTabAtPointer(e);
+        }
+
+        private SheetViewModel? GetSheetTabAtPointer(MouseEventArgs e)
+        {
+            var hit = VisualTreeHelper.HitTest(SheetListBox, e.GetPosition(SheetListBox))?.VisualHit;
+            return FindParent<ListBoxItem>(hit, _ => true)?.DataContext as SheetViewModel;
+        }
+
+        private void SheetTab_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            SheetViewModel? pressed = _pressedSheetTab;
+            _pressedSheetTab = null;
+            if (!_isSheetDragging && pressed != null && GetSheetTabAtPointer(e) == pressed)
+                ViewModel.SheetManager.TrySelectSheet(pressed);
+
+            SheetListBox.GetBindingExpression(ListBox.SelectedItemProperty)?.UpdateTarget();
+        }
+
+        private void SheetListBox_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            var manager = ViewModel.SheetManager;
+            switch (e.Key)
+            {
+                case Key.Left when Keyboard.Modifiers == ModifierKeys.None:
+                    manager.PrevSheetCommand.Execute(null);
+                    break;
+                case Key.Right when Keyboard.Modifiers == ModifierKeys.None:
+                    manager.NextSheetCommand.Execute(null);
+                    break;
+                case Key.Enter or Key.Space when SheetListBox.SelectedItem is SheetViewModel sheet:
+                    manager.TrySelectSheet(sheet);
+                    break;
+                default:
+                    return;
+            }
+            SheetListBox.GetBindingExpression(ListBox.SelectedItemProperty)?.UpdateTarget();
+            e.Handled = true;
         }
 
         /// <summary>
@@ -483,20 +509,27 @@ namespace DockerDiagram
         protected override void OnPreviewMouseMove(MouseEventArgs e)
         {
             base.OnPreviewMouseMove(e);
-            if (e.LeftButton == MouseButtonState.Pressed && !_isSheetDragging && _isClickedOnTab)
+            if (e.LeftButton == MouseButtonState.Released)
+            {
+                _pressedSheetTab = null;
+                return;
+            }
+
+            if (!_isSheetDragging && _pressedSheetTab is { } sheet)
             {
                 var point = e.GetPosition(null);
-                // 마우스가 클릭된 상태에서 10픽셀 이상 움직이면 드래그로 간주
                 if (Math.Abs(point.X - _sheetDragStartPoint.X) > 10 || Math.Abs(point.Y - _sheetDragStartPoint.Y) > 10)
                 {
-                    var hitElem = VisualTreeHelper.HitTest(SheetListBox, e.GetPosition(SheetListBox))?.VisualHit;
-                    var listBoxItem = FindParent<ListBoxItem>(hitElem, x => true);
-                    if (listBoxItem != null && listBoxItem.DataContext is SheetViewModel sheet)
+                    _pressedSheetTab = null;
+                    _isSheetDragging = true;
+                    try
                     {
-                        _isSheetDragging = true;
                         DragDrop.DoDragDrop(SheetListBox, new DataObject("SheetData", sheet), DragDropEffects.Move);
+                    }
+                    finally
+                    {
                         _isSheetDragging = false;
-                        _isClickedOnTab = false;
+                        SheetListBox.GetBindingExpression(ListBox.SelectedItemProperty)?.UpdateTarget();
                     }
                 }
             }
@@ -654,29 +687,14 @@ namespace DockerDiagram
         /// <summary>
         /// 시트 탭의 컨텍스트 메뉴에서 시트 삭제를 클릭했을 때 호출됩니다.
         /// </summary>
-        private async void DeleteSheet_Click(object sender, RoutedEventArgs e)
+        private void DeleteSheet_Click(object sender, RoutedEventArgs e)
         {
             SheetViewModel? sheet = ResolveSheetFromMenuItem(sender);
-            if (sheet == null)
+            if (sheet == null || !CanBeginSheetDeletion(sheet))
                 return;
-
-            SheetManagerViewModel sheetManager = ViewModel.SheetManager;
-            if (!sheetManager.CanDeleteSheet(sheet))
-            {
-                _dialogService.ShowInfo("워크스페이스에는 시트가 한 개 이상 있어야 합니다.", "시트 삭제");
-                return;
-            }
-
-            if (sheet.IsSyncEnabled && sheet.HasManagedRuntimeResources)
-            {
-                await sheetManager.DeleteSheetWithCleanupAsync(
-                    sheet,
-                    () => CleanupDockerResourcesForSheetDeletionAsync(sheet));
-                return;
-            }
 
             string retainedRuntimeWarning = sheet.HasManagedRuntimeResources
-                ? "\n\n이 시트가 관리하던 Docker 리소스는 그대로 유지됩니다."
+                ? "\n\n이 시트가 관리하던 Docker 리소스는 그대로 유지되고 이 프로젝트에서의 관리 기록은 제거됩니다."
                 : string.Empty;
             string pendingWarning = sheet.IsPendingSynchronization && sheet.HasEverApplied
                 ? "\n동기화 예정 작업과 삭제 예정 정보는 로컬에서 함께 제거됩니다."
@@ -688,7 +706,54 @@ namespace DockerDiagram
                     "\n\n이 작업은 Docker 리소스를 생성·수정·삭제하지 않습니다.",
                     "시트만 삭제"))
             {
-                sheetManager.DeleteSheet(sheet);
+                ViewModel.SheetManager.DeleteSheet(sheet);
+            }
+        }
+
+        private async void DeleteSheetAndResources_Click(object sender, RoutedEventArgs e)
+        {
+            if (ResolveSheetFromMenuItem(sender) is { } sheet)
+                await DeleteSheetAndResourcesAsync(sheet);
+        }
+
+        internal Task<bool> DeleteSheetAndResourcesAsync(SheetViewModel sheet) =>
+            sheet.CanCleanupDockerResources && CanBeginSheetDeletion(sheet)
+                ? ViewModel.SheetManager.DeleteSheetWithCleanupAsync(sheet, () => CleanupDockerResourcesForSheetDeletionAsync(sheet))
+                : Task.FromResult(false);
+
+        private bool CanBeginSheetDeletion(SheetViewModel sheet)
+        {
+            if (!ViewModel.SheetManager.CanDeleteSheet(sheet))
+            {
+                _dialogService.ShowInfo("워크스페이스에는 시트가 한 개 이상 있어야 합니다.", "시트 삭제");
+                return false;
+            }
+            if (ViewModel.SheetManager.IsSheetInUse(sheet))
+            {
+                _dialogService.ShowInfo("이 시트의 진행 중인 작업이 끝난 뒤 삭제할 수 있습니다.", "시트 삭제");
+                return false;
+            }
+            return true;
+        }
+
+        private async void DuplicateSheet_Click(object sender, RoutedEventArgs e)
+        {
+            if (ResolveSheetFromMenuItem(sender) is not { } source)
+                return;
+
+            if (ViewModel.SheetManager.IsSheetInUse(source))
+            {
+                _dialogService.ShowInfo("이 시트의 진행 중인 작업이 끝난 뒤 복제할 수 있습니다.", "시트 복제");
+                return;
+            }
+
+            try
+            {
+                await ViewModel.SheetManager.DuplicateSheetAsync(source);
+            }
+            catch (Exception ex)
+            {
+                _dialogService.ShowError(ex.GetBaseException().Message, "시트 복제 실패");
             }
         }
 
@@ -706,21 +771,103 @@ namespace DockerDiagram
                 return;
             }
 
+            if (workspace.Sheets.Any(ViewModel.SheetManager.IsSheetInUse))
+            {
+                _dialogService.ShowInfo("이 연결의 진행 중인 작업이 끝난 뒤 삭제할 수 있습니다.", "연결 삭제");
+                return;
+            }
+
             if (_dialogService.ShowConfirm($"'{workspace.DisplayName}' 연결을 삭제하시겠습니까?\n이 연결 안의 시트도 목록에서 제거됩니다.", "연결 삭제"))
             {
                 (DataContext as MainViewModel)?.SheetManager.RemoveWorkspace(workspace);
             }
         }
 
-        /// <summary>
-        /// 탭 영역 오른쪽에 위치한 전체 시트 목록 보기 드롭다운 버튼을 클릭했을 때 호출됩니다.
-        /// </summary>
-        private void SheetMenuButton_Click(object sender, RoutedEventArgs e) => SheetMenuPopup.IsOpen = true;
+        private void SheetMenuButton_Click(object sender, RoutedEventArgs e)
+        {
+            SheetSearchBox.Clear();
+            RefreshSheetSearchResults();
+            SheetMenuPopup.IsOpen = true;
+            FocusSheetSearchBox();
+        }
 
-        /// <summary>
-        /// 전체 시트 목록 드롭다운에서 특정 시트를 선택하면, 즉시 해당 시트로 이동하고 팝업을 닫습니다.
-        /// </summary>
-        private void SheetMenuList_SelectionChanged(object sender, SelectionChangedEventArgs e) => SheetMenuPopup.IsOpen = false;
+        private void SheetSearch_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (SheetMenuPopup?.IsOpen == true)
+                RefreshSheetSearchResults();
+        }
+
+        private void RefreshSheetSearchResults()
+        {
+            var results = ViewModel.SheetManager.SearchSheets(SheetSearchBox.Text).ToList();
+            SheetSearchResults.ItemsSource = results;
+            int activeIndex = string.IsNullOrWhiteSpace(SheetSearchBox.Text)
+                ? results.FindIndex(result => result.Sheet == ViewModel.ActiveSheet) : -1;
+            SheetSearchResults.SelectedIndex = results.Count == 0 ? -1 : Math.Max(0, activeIndex);
+            if (SheetSearchResults.SelectedItem != null)
+                SheetSearchResults.ScrollIntoView(SheetSearchResults.SelectedItem);
+        }
+
+        private void FocusSheetSearchBox() => Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (SheetMenuPopup.IsOpen)
+                SheetSearchBox.Focus();
+        }));
+
+        private void SheetSearchResults_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (e.OriginalSource is DependencyObject hit &&
+                ItemsControl.ContainerFromElement(SheetSearchResults, hit) is ListBoxItem { DataContext: SheetManagerViewModel.SheetSearchResult result })
+            {
+                OpenSheetSearchResult(result);
+                e.Handled = true;
+            }
+        }
+
+        private void SheetSearch_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            switch (e.Key)
+            {
+                case Key.Escape:
+                    SheetMenuPopup.IsOpen = false;
+                    SheetMenuButton.Focus();
+                    break;
+                case Key.Enter when SheetSearchResults.SelectedItem is SheetManagerViewModel.SheetSearchResult result:
+                    OpenSheetSearchResult(result);
+                    break;
+                case Key.Down or Key.Up when SheetSearchBox.IsKeyboardFocusWithin && SheetSearchResults.Items.Count > 0:
+                    int direction = e.Key == Key.Down ? 1 : -1;
+                    SheetSearchResults.SelectedIndex = Math.Clamp(SheetSearchResults.SelectedIndex + direction,
+                        0, SheetSearchResults.Items.Count - 1);
+                    SheetSearchResults.ScrollIntoView(SheetSearchResults.SelectedItem);
+                    break;
+                default:
+                    return;
+            }
+            e.Handled = true;
+        }
+
+        private void OpenSheetSearchResult(SheetManagerViewModel.SheetSearchResult result)
+        {
+            // Keep the popup alive while the transition confirmation owns the focus.
+            SheetMenuPopup.StaysOpen = true;
+            try
+            {
+                if (ViewModel.SheetManager.TrySelectSheet(result.Sheet, showSheetLayer: true))
+                {
+                    SheetMenuPopup.IsOpen = false;
+                    SheetListBox.Focus();
+                }
+                else
+                {
+                    FocusSheetSearchBox();
+                }
+            }
+            finally
+            {
+                SheetMenuPopup.StaysOpen = false;
+            }
+        }
 
         /// <summary>
         /// 시트가 변경될 때, 탭 스크롤 영역에서 선택된 탭이 화면에 보이도록(ScrollIntoView) 스크롤을 자동 조절합니다.

@@ -161,7 +161,10 @@ namespace DockerDiagram.ViewModels
         private async Task ApplyRecreateChangesAsync(object? parameter)
         {
             if (!HasPendingRecreateChanges) return;
-            if (!ValidateDrafts(out string validationError))
+            if (!ValidateDrafts(out string validationError) ||
+                (CollectionChecks.HasDuplicates(EnvironmentItems.Select(item => item.Key.Trim()), StringComparer.OrdinalIgnoreCase) &&
+                 await IsWindowsContainerEngineAsync() &&
+                 !ValidateDrafts(out validationError, windowsEnvironment: true)))
             {
                 _dialogService.ShowError(validationError, "컨테이너 설정 확인");
                 return;
@@ -212,6 +215,7 @@ namespace DockerDiagram.ViewModels
                         "--rm(AutoRemove) 컨테이너는 중지 시 즉시 삭제되므로 안전한 재생성을 지원하지 않습니다.");
                 }
 
+                string originalImage = inspect.Config.Image;
                 wasRunning = inspect.State?.Running == true;
                 string tag = $"{MakeTagPart(_node.Name)}-{DateTime.UtcNow:yyyyMMddHHmmss}";
                 string snapshotReference = $"dockerdiagram-recreate-snapshot:{tag}";
@@ -249,25 +253,35 @@ namespace DockerDiagram.ViewModels
                     portBindings,
                     exposedPorts);
 
-                _node.ContainerId = replacementId;
-                _node.RuntimeResourceId = replacementId;
-                _node.LastSyncVerifiedAtUtc = DateTime.UtcNow;
-                if (_node.ParentSheet is SheetViewModel ownerSheet)
+                SheetViewModel? ownerSheet = _node.ParentSheet;
+                bool storageChanged = HasPendingStorageChanges;
+                using (ownerSheet?.SuppressSynchronizationTracking())
                 {
-                    using (ownerSheet.SuppressSynchronizationTracking())
+                    _node.ContainerId = replacementId;
+                    _node.RuntimeResourceId = replacementId;
+                    _node.LastSyncVerifiedAtUtc = DateTime.UtcNow;
+                    if (string.Equals(_node.ImageName, originalImage, StringComparison.Ordinal))
+                        _node.ImageName = snapshotReference;
+                    _node.EnvironmentVariables = environment;
+                    _node.PortBindings = FormatDraftPortBindings();
+                    _node.PortInfo = string.Join(", ", _node.PortBindings);
+                    DiagramResourceBinding? binding = ownerSheet?.ResourceBindings.FirstOrDefault(candidate =>
+                        string.Equals(candidate.BindingId, _node.SyncBindingId, StringComparison.Ordinal));
+                    if (binding != null)
                     {
-                        DiagramResourceBinding? binding = ownerSheet.ResourceBindings.FirstOrDefault(candidate =>
-                            string.Equals(candidate.BindingId, _node.SyncBindingId, StringComparison.Ordinal));
-                        if (binding != null)
-                        {
-                            binding.RuntimeResourceId = replacementId;
-                            binding.LastVerifiedAtUtc = DateTime.UtcNow;
-                        }
+                        binding.RuntimeResourceId = replacementId;
+                        binding.LastVerifiedAtUtc = DateTime.UtcNow;
                     }
+
                 }
                 HasPendingConfigurationChanges = false;
                 HasPendingStorageChanges = false;
-                await _node.RefreshDetailsAsync();
+                await _node.RefreshDetailsAsync(captureAppliedConfiguration: true);
+                if (storageChanged && ownerSheet != null)
+                {
+                    using IDisposable tracking = ownerSheet.SuppressSynchronizationTracking();
+                    ownerSheet.SynchronizeContainerMounts(_node, _node.MountSpecifications);
+                }
                 HasPendingConfigurationChanges = false;
                 HasPendingStorageChanges = false;
                 RecreateStatus = "재생성이 완료되었습니다.";
@@ -320,13 +334,7 @@ namespace DockerDiagram.ViewModels
             _node.EnvironmentVariables = EnvironmentItems
                 .Select(item => $"{item.Key.Trim()}={item.Value}")
                 .ToList();
-            _node.PortBindings = PortItems
-                .Select(item => FormatNodePortBinding(
-                    item.HostIp,
-                    item.HostPort,
-                    item.ContainerPort,
-                    item.Protocol))
-                .ToList();
+            _node.PortBindings = FormatDraftPortBindings();
             _node.PortInfo = string.Join(", ", _node.PortBindings);
 
             List<ContainerMountSpec> mounts = NamedVolumeItems
@@ -359,6 +367,10 @@ namespace DockerDiagram.ViewModels
                 "컨테이너 설정을 로컬 설계에 저장했습니다. Docker에는 아직 반영하지 않았습니다.",
                 "로컬 설계 변경");
         }
+
+        private List<string> FormatDraftPortBindings() => PortItems
+            .Select(item => FormatNodePortBinding(item.HostIp, item.HostPort, item.ContainerPort, item.Protocol))
+            .ToList();
 
         private void LoadLocalDesignDrafts()
         {
@@ -399,17 +411,7 @@ namespace DockerDiagram.ViewModels
             TmpfsMountItems.Clear();
             foreach (ContainerMountSpec mount in _node.MountSpecifications)
             {
-                var item = new MountDisplayItem
-                {
-                    Kind = mount.Kind,
-                    Source = mount.Source,
-                    Target = mount.Target,
-                    Mode = mount.ReadOnly ? "ro" : "rw",
-                    BindPropagation = mount.BindPropagation,
-                    VolumeNoCopy = mount.VolumeNoCopy,
-                    TmpfsSizeBytes = mount.TmpfsSizeBytes,
-                    TmpfsMode = Convert.ToString(mount.TmpfsMode, 8)
-                };
+                var item = MountDisplayItem.FromSpec(mount);
                 item.Changed = MarkStorageDirty;
                 if (mount.Kind == MountKind.Volume)
                     NamedVolumeItems.Add(item);
@@ -469,9 +471,23 @@ namespace DockerDiagram.ViewModels
             return (hostIp, hostPort, containerPort, protocol);
         }
 
-        private bool ValidateDrafts(out string error)
+        private async Task<bool> IsWindowsContainerEngineAsync()
         {
-            var envKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var info = await _containerService.GetSystemInfoAsync();
+                return string.Equals(info.OSType, "windows", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                AppLog.WarningThrottled("container-environment-platform", "Docker 엔진의 운영 체제를 확인하지 못했습니다.", ex);
+                return false;
+            }
+        }
+
+        private bool ValidateDrafts(out string error, bool windowsEnvironment = false)
+        {
+            var envKeys = new HashSet<string>(windowsEnvironment ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             foreach (var item in EnvironmentItems)
             {
                 string key = item.Key.Trim();
@@ -542,7 +558,7 @@ namespace DockerDiagram.ViewModels
                     error = $"마운트 모드는 ro 또는 rw여야 합니다: {mount.Mode}";
                     return false;
                 }
-                if (!targets.Add(mount.Target.Trim()))
+                if (!targets.Add(ContainerMountParser.MountTargetKey(mount.Target)))
                 {
                     error = $"중복된 컨테이너 마운트 경로입니다: {mount.Target}";
                     return false;

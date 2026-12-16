@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.ComponentModel;
@@ -44,7 +44,7 @@ namespace DockerDiagram.ViewModels
             SetConnectorDirectionCommand = new RelayCommand(SetConnectorDirection);
             ReverseConnectorDirectionCommand = new RelayCommand(_ => ReverseConnectorDirection());
             FocusSelectionCommand = new RelayCommand(FocusSelection);
-            ReconnectCommand = new AsyncRelayCommand(_ => ReconnectSelectedAsync(), _ => IsSelectedRuntimeDisconnected);
+            ReconnectCommand = new AsyncRelayCommand(_ => ReconnectSelectedAsync(), _ => CanReconnectSelectedResource);
         }
 
         private readonly record struct ConnectorDirectionState(
@@ -93,6 +93,12 @@ namespace DockerDiagram.ViewModels
             if (SelectedElement is not ConnectorViewModel connector) return;
             if (!connector.CanReverseDirection) return;
 
+            if (_mainVm.ActiveSheet?.RuntimeKind == RuntimeKind.DockerEngine)
+            {
+                _mainVm.TryReconnect(connector, connector.Target, connector.TargetDir, connector.Source, connector.SourceDir);
+                return;
+            }
+
             ConnectorDirectionState before = CaptureDirection(connector);
             connector.ReverseDirection();
             ConnectorDirectionState after = CaptureDirection(connector);
@@ -105,6 +111,9 @@ namespace DockerDiagram.ViewModels
             ConnectorDirectionState after,
             string description)
         {
+            if (_mainVm.ActiveSheet is not { } sheet || !sheet.Connectors.Contains(connector))
+                return;
+
             _mainVm.History.RecordExecuted(new DelegateHistoryCommand(
                 description,
                 affectsDocker: false,
@@ -117,7 +126,7 @@ namespace DockerDiagram.ViewModels
                 {
                     ApplyDirection(connector, after);
                     return Task.CompletedTask;
-                }));
+                }), sheet);
         }
 
         // 상세정보를 표시하는 단일 선택과 캔버스의 다중 선택을 분리합니다.
@@ -160,7 +169,18 @@ namespace DockerDiagram.ViewModels
             _ => false
         };
         public bool IsSelectedOfflineSnapshot => SelectedElement is NodeViewModel { IsOfflineSnapshot: true };
+        public ICommand? SelectedOfflineContainerEditCommand =>
+            SelectedElement is NodeViewModel
+            {
+                Type: NodeType.Container, IsSwarmService: false, IsKubernetesResource: false,
+                IsRuntimeUnavailable: true, IsDraft: false
+            } node ? node.OpenDetailWindowCommand : null;
+        public bool CanEditSelectedOfflineContainer => SelectedOfflineContainerEditCommand != null;
         public bool IsSelectedRuntimeDisconnected => IsSelectedDockerDisconnected && !IsSelectedOfflineSnapshot;
+        public bool CanReconnectSelectedResource => IsSelectedRuntimeDisconnected ||
+            SelectedElement is NodeViewModel
+                { Type: NodeType.Volume, ResourceKind: not RuntimeResourceKind.SwarmVolume, IsDraft: false } volume &&
+            string.IsNullOrWhiteSpace(volume.VolumeRuntimeVersion) && !string.IsNullOrWhiteSpace(volume.DockerVolumeIdentity);
         public bool IsSelectedDockerConnected => !IsSelectedDockerDisconnected;
         public bool CanDeleteSelected =>
             !IsMultipleSelection &&
@@ -400,6 +420,7 @@ namespace DockerDiagram.ViewModels
                 e.PropertyName == nameof(NodeViewModel.IsDockerDisconnected) ||
                 e.PropertyName == nameof(NodeViewModel.IsOfflineSnapshot) ||
                 e.PropertyName == nameof(NodeViewModel.IsRuntimeUnavailable) ||
+                e.PropertyName == nameof(NodeViewModel.VolumeRuntimeVersion) ||
                 e.PropertyName == nameof(NodeViewModel.IsCreationFailed) ||
                 e.PropertyName == nameof(NodeViewModel.LastCreationError) ||
                 e.PropertyName == nameof(GroupViewModel.IsDockerConnected) ||
@@ -417,8 +438,11 @@ namespace DockerDiagram.ViewModels
             OnPropertyChanged(nameof(CanDeleteSelected));
             OnPropertyChanged(nameof(IsSelectedOfflineSnapshot));
             OnPropertyChanged(nameof(IsSelectedRuntimeDisconnected));
+            OnPropertyChanged(nameof(CanReconnectSelectedResource));
             OnPropertyChanged(nameof(SelectedOfflineSnapshotNode));
             OnPropertyChanged(nameof(SelectedOfflineSnapshotDetailCommand));
+            OnPropertyChanged(nameof(SelectedOfflineContainerEditCommand));
+            OnPropertyChanged(nameof(CanEditSelectedOfflineContainer));
             OnPropertyChanged(nameof(SelectedFailedCreationNode));
             OnPropertyChanged(nameof(IsSelectedCreationFailed));
             ReconnectCommand?.RaiseCanExecuteChanged();
@@ -431,6 +455,12 @@ namespace DockerDiagram.ViewModels
                 ConnectableItemViewModel item => item.ParentSheet,
                 _ => null
             };
+            if (ownerSheet is { IsRuntimeUnavailable: true, SupportsDockerSynchronization: true })
+            {
+                await _mainVm.ReconnectDockerAsync(ownerSheet);
+                return;
+            }
+
             bool reconnected = SelectedElement switch
             {
                 NodeViewModel node => await node.ReconnectDockerResourceAsync(),
@@ -455,8 +485,15 @@ namespace DockerDiagram.ViewModels
         public async Task DeleteSelectedAsync()
         {
             var sheet = _mainVm.ActiveSheet;
-            if (SelectedElement == null || sheet == null) return;
-            if (sheet.IsDiagramInteractionLocked) return;
+            object? selected = SelectedElement;
+            if (selected == null || sheet == null) return;
+            if (sheet.IsDiagramInteractionLocked || _mainVm.History.IsReplayingSheet(sheet)) return;
+
+            void ClearDeletedSelection()
+            {
+                if (ReferenceEquals(_mainVm.ActiveSheet, sheet) && ReferenceEquals(SelectedElement, selected))
+                    SelectedElement = null;
+            }
 
             // 현재 시트의 접속 상태에 맞는 도커 서비스 획득
             var containerService = (IContainerService)sheet.DockerService;
@@ -466,15 +503,15 @@ namespace DockerDiagram.ViewModels
             // =========================================================
             // [CASE 1] 연결선(Connector) 삭제 시
             // =========================================================
-            if (SelectedElement is ConnectorViewModel conn)
+            if (selected is ConnectorViewModel conn)
             {
                 bool isDraftConnector = new[] { conn.Source, conn.Target }
                     .OfType<ConnectableItemViewModel>()
                     .Any(item => item.IsDraft);
 
-                if (isDraftConnector || conn.RelationType == RelationType.Dependency)
+                if (sheet.IsRuntimeUnavailable || isDraftConnector || conn.RelationType == RelationType.Dependency)
                 {
-                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateConnectorDeleteCommand(sheet, conn));
+                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateConnectorDeleteCommand(sheet, conn), sheet);
                 }
                 else if (DiagramDeletionSupport.RequiresStandaloneVolumeUnmount(
                              sheet.RuntimeKind,
@@ -501,12 +538,12 @@ namespace DockerDiagram.ViewModels
                     }
                     else
                     {
-                        await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateConnectorDeleteCommand(sheet, conn));
+                        await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateConnectorDeleteCommand(sheet, conn), sheet);
                     }
                 }
                 else
                 {
-                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateConnectorDeleteCommand(sheet, conn));
+                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateConnectorDeleteCommand(sheet, conn), sheet);
                 }
                 _mainVm.IsModified = true;
             }
@@ -514,12 +551,23 @@ namespace DockerDiagram.ViewModels
             // =========================================================
             // [CASE 2] 노드(Node) 삭제 시
             // =========================================================
-            else if (SelectedElement is NodeViewModel node)
+            else if (selected is NodeViewModel node)
             {
                 if (node.IsDraft || node.Type == NodeType.Internet)
                 {
-                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false));
-                    SelectedElement = null;
+                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false), sheet);
+                    ClearDeletedSelection();
+                    return;
+                }
+
+                if (sheet.IsRuntimeUnavailable && sheet.SupportsDockerSynchronization)
+                {
+                    if (ConfirmOfflineRemoval(node))
+                    {
+                        await _mainVm.History.ExecuteAndRecordAsync(
+                            _mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false), sheet);
+                        ClearDeletedSelection();
+                    }
                     return;
                 }
 
@@ -533,8 +581,8 @@ namespace DockerDiagram.ViewModels
                     }
 
                     await _mainVm.History.ExecuteAndRecordAsync(
-                        _mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false));
-                    SelectedElement = null;
+                        _mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false), sheet);
+                    ClearDeletedSelection();
                     return;
                 }
 
@@ -553,8 +601,8 @@ namespace DockerDiagram.ViewModels
                         return;
                     }
 
-                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false));
-                    SelectedElement = null;
+                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false), sheet);
+                    ClearDeletedSelection();
                     return;
                 }
 
@@ -568,8 +616,8 @@ namespace DockerDiagram.ViewModels
                     }
 
                     await _mainVm.History.ExecuteAndRecordAsync(
-                        _mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false));
-                    SelectedElement = null;
+                        _mainVm.CreateNodeDeleteCommand(sheet, node, deleteDocker: false), sheet);
+                    ClearDeletedSelection();
                     return;
                 }
 
@@ -615,7 +663,7 @@ namespace DockerDiagram.ViewModels
                             node,
                             deleteDocker,
                             forceVolumeDelete,
-                            deleteExternalVolume));
+                            deleteExternalVolume), sheet);
                 }
                 catch (Exception ex)
                 {
@@ -629,13 +677,13 @@ namespace DockerDiagram.ViewModels
             // =========================================================
             // [CASE 3] 그룹(Group) 삭제 시
             // =========================================================
-            else if (SelectedElement is GroupViewModel group)
+            else if (selected is GroupViewModel group)
             {
                 if (group.IsDraft)
                 {
                     await _mainVm.History.ExecuteAndRecordAsync(
-                        _mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: false));
-                    SelectedElement = null;
+                        _mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: false), sheet);
+                    ClearDeletedSelection();
                     return;
                 }
 
@@ -644,6 +692,17 @@ namespace DockerDiagram.ViewModels
                     _dialogService.ShowInfo(
                         $"'{group.DockerNetworkName}' is a built-in Docker network and cannot be deleted.",
                         "Delete Network");
+                    return;
+                }
+
+                if (sheet.IsRuntimeUnavailable && sheet.SupportsDockerSynchronization)
+                {
+                    if (ConfirmOfflineRemoval(group))
+                    {
+                        await _mainVm.History.ExecuteAndRecordAsync(
+                            _mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: false), sheet);
+                        ClearDeletedSelection();
+                    }
                     return;
                 }
 
@@ -662,15 +721,15 @@ namespace DockerDiagram.ViewModels
                         return;
                     }
 
-                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: false));
-                    SelectedElement = null;
+                    await _mainVm.History.ExecuteAndRecordAsync(_mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: false), sheet);
+                    ClearDeletedSelection();
                     return;
                 }
 
                 try
                 {
                     await _mainVm.History.ExecuteAndRecordAsync(
-                        _mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: group.Type == GroupType.Network));
+                        _mainVm.CreateGroupDeleteCommand(sheet, group, deleteDocker: group.Type == GroupType.Network), sheet);
                 }
                 catch (Exception ex)
                 {
@@ -681,7 +740,18 @@ namespace DockerDiagram.ViewModels
                 }
             }
 
-            SelectedElement = null;
+            ClearDeletedSelection();
+        }
+
+        private bool ConfirmOfflineRemoval(ConnectableItemViewModel item)
+        {
+            bool queuesDockerDeletion = item.ParentSheet?.ResourceBindings.Any(binding =>
+                binding.BindingId == item.SyncBindingId && binding.Ownership == DiagramResourceOwnership.Managed &&
+                (binding.HasEverApplied || !string.IsNullOrWhiteSpace(binding.RuntimeResourceId))) == true;
+            string message = queuesDockerDeletion
+                ? $"'{item.Name}'을 시트에서 제거하고 연결 복구 후 Docker 변경 비교에 삭제 항목으로 추가하시겠습니까?"
+                : $"'{item.Name}'을 시트에서 제거하시겠습니까?";
+            return _dialogService.ShowConfirm(message, "오프라인 편집");
         }
 
         private async Task DeleteSwarmRuntimeNodeAsync(SheetViewModel sheet, NodeViewModel node)

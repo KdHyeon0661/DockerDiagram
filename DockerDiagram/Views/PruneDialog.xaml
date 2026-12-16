@@ -126,7 +126,7 @@
                                 </Style.Triggers>
                             </Style>
                         </Border.Style>
-                        <CheckBox x:Name="chkContainers" IsChecked="True" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
+                        <CheckBox x:Name="chkContainers" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
                             <StackPanel Margin="8,0,0,0">
                                 <TextBlock Text="중지된 컨테이너" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
                                 <TextBlock Text="실행 중이지 않은 컨테이너를 삭제합니다." Margin="0,4,0,0"
@@ -147,7 +147,7 @@
                                 </Style.Triggers>
                             </Style>
                         </Border.Style>
-                        <CheckBox x:Name="chkImages" IsChecked="True" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
+                        <CheckBox x:Name="chkImages" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
                             <StackPanel Margin="8,0,0,0">
                                 <TextBlock Text="미사용 이미지" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
                                 <TextBlock Text="컨테이너가 참조하지 않는 이미지를 정리합니다." Margin="0,4,0,0"
@@ -168,7 +168,7 @@
                                 </Style.Triggers>
                             </Style>
                         </Border.Style>
-                        <CheckBox x:Name="chkVolumesTarget" IsChecked="True" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
+                        <CheckBox x:Name="chkVolumesTarget" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
                             <StackPanel Margin="8,0,0,0">
                                 <TextBlock Text="미사용 볼륨" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
                                 <TextBlock Text="연결된 컨테이너가 없는 Docker 볼륨을 정리합니다." Margin="0,4,0,0"
@@ -189,7 +189,7 @@
                                 </Style.Triggers>
                             </Style>
                         </Border.Style>
-                        <CheckBox x:Name="chkNetworks" IsChecked="True" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
+                        <CheckBox x:Name="chkNetworks" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
                             <StackPanel Margin="8,0,0,0">
                                 <TextBlock Text="미사용 네트워크" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
                                 <TextBlock Text="컨테이너가 연결되지 않은 사용자 네트워크를 삭제합니다." Margin="0,4,0,0"
@@ -211,7 +211,7 @@
                                 </Style.Triggers>
                             </Style>
                         </Border.Style>
-                        <CheckBox x:Name="chkBuildCache" IsChecked="True" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
+                        <CheckBox x:Name="chkBuildCache" Checked="PruneTarget_Changed" Unchecked="PruneTarget_Changed">
                             <StackPanel Margin="8,0,0,0">
                                 <TextBlock Text="빌드 캐시" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
                                 <TextBlock Text="이미지 빌드에서 더 이상 사용하지 않는 캐시를 정리합니다." Margin="0,4,0,0"
@@ -236,7 +236,7 @@
                     <Border x:Name="ImageOptionsCard" Style="{StaticResource OptionCardStyle}">
                         <StackPanel>
                             <TextBlock Text="이미지 범위" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
-                            <CheckBox x:Name="chkAllImages" IsChecked="True" Margin="0,9,0,0"
+                            <CheckBox x:Name="chkAllImages" Margin="0,9,0,0"
                                       Content="태그가 있는 미사용 이미지도 포함"
                                       Checked="PruneOption_Changed" Unchecked="PruneOption_Changed"/>
                             <TextBlock Text="해제하면 dangling 이미지만 삭제합니다."
@@ -247,9 +247,9 @@
                         <StackPanel>
                             <TextBlock Text="볼륨 범위" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
                             <StackPanel Orientation="Horizontal" Margin="0,9,0,0">
-                                <CheckBox x:Name="chkAnonymousVolumes" IsChecked="True" Content="익명 볼륨"
+                                <CheckBox x:Name="chkAnonymousVolumes" Content="익명 볼륨"
                                           Checked="PruneOption_Changed" Unchecked="PruneOption_Changed"/>
-                                <CheckBox x:Name="chkNamedVolumes" IsChecked="True" Content="이름 있는 볼륨" Margin="20,0,0,0"
+                                <CheckBox x:Name="chkNamedVolumes" Content="이름 있는 볼륨" Margin="20,0,0,0"
                                           Checked="PruneOption_Changed" Unchecked="PruneOption_Changed"/>
                             </StackPanel>
                             <TextBlock Text="둘 다 미사용 상태인 볼륨만 삭제합니다."
@@ -292,7 +292,7 @@
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button Content="취소" IsCancel="True" Click="BtnCancel_Click"
                             Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,10,0"/>
-                    <Button x:Name="ExecuteButton" Content="정리 실행" IsDefault="True" Click="BtnRun_Click"
+                    <Button x:Name="ExecuteButton" Content="정리 실행" IsEnabled="False" Click="BtnRun_Click"
                             Style="{StaticResource DangerButtonStyle}"/>
                 </StackPanel>
             </Grid>

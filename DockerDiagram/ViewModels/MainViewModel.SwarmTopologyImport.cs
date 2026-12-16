@@ -198,7 +198,6 @@ namespace DockerDiagram.ViewModels
                         network.Name,
                         GroupType.Network)
                     {
-                        Id = network.Id,
                         RuntimeResourceId = network.Id,
                         Driver = "overlay",
                         ComposeNetworkName = network.Name,

@@ -82,7 +82,7 @@ namespace DockerDiagram.Diagram
 
             var nodes = inputNodes
                 .Where(node => !string.IsNullOrWhiteSpace(node.Id))
-                .GroupBy(node => node.Id, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(node => node.Id, StringComparer.Ordinal)
                 .Select(group => group.First())
                 .ToDictionary(
                     node => node.Id,
@@ -90,7 +90,7 @@ namespace DockerDiagram.Diagram
                         node.Id,
                         Math.Max(1, node.DepthSize),
                         Math.Max(1, node.BreadthSize)),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             foreach (string nodeId in topology.OrderedNodeIds)
             {
                 if (!nodes.ContainsKey(nodeId))
@@ -102,7 +102,7 @@ namespace DockerDiagram.Diagram
                 .ToDictionary(
                     item => item.nodeId,
                     item => item.index,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             NormalizedGraph normalized = NormalizeCycles(topology, orderIndex);
             Dictionary<string, int> layerByNode = AssignLayers(
                 topology.OrderedNodeIds,
@@ -115,14 +115,16 @@ namespace DockerDiagram.Diagram
                 layerByNode,
                 orderIndex);
 
-            long initialCrossings = CountCrossings(layered.Layers, layered.Segments);
+            var segmentsBySource = layered.Segments.ToLookup(
+                segment => segment.SourceId, segment => segment.TargetId, StringComparer.Ordinal);
+            long initialCrossings = CountCrossings(layered.Layers, segmentsBySource);
             List<List<LayerVertex>> bestLayers = CloneLayers(layered.Layers);
             long bestCrossings = initialCrossings;
             for (int sweep = 0; sweep < OrderingSweepCount; sweep++)
             {
                 SweepLayerOrder(layered.Layers, layered.Segments, downward: true);
                 SweepLayerOrder(layered.Layers, layered.Segments, downward: false);
-                long crossings = CountCrossings(layered.Layers, layered.Segments);
+                long crossings = CountCrossings(layered.Layers, segmentsBySource);
                 if (crossings < bestCrossings)
                 {
                     bestCrossings = crossings;
@@ -162,7 +164,7 @@ namespace DockerDiagram.Diagram
                 .Min(vertex => breadthCenters[vertex.Id] - (vertex.BreadthSize / 2.0));
             double breadthShift = breadthOrigin - minimumBreadth;
             var positions = new Dictionary<string, ComposeSugiyamaPosition>(
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             double breadthStart = double.PositiveInfinity;
             double breadthEnd = double.NegativeInfinity;
             foreach (string nodeId in topology.OrderedNodeIds)
@@ -188,7 +190,7 @@ namespace DockerDiagram.Diagram
                 .ToArray();
             return new ComposeSugiyamaLayoutResult(
                 positions,
-                new Dictionary<string, int>(layerByNode, StringComparer.OrdinalIgnoreCase),
+                new Dictionary<string, int>(layerByNode, StringComparer.Ordinal),
                 orderedLayers,
                 normalized.ReversedEdges,
                 normalized.SuppressedSelfLoops,
@@ -209,7 +211,7 @@ namespace DockerDiagram.Diagram
 
             foreach (ComposeLayoutEdge edge in topology.Edges)
             {
-                if (string.Equals(edge.SourceId, edge.TargetId, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(edge.SourceId, edge.TargetId, StringComparison.Ordinal))
                 {
                     selfLoops.Add(edge);
                     continue;
@@ -242,16 +244,16 @@ namespace DockerDiagram.Diagram
         {
             var children = orderedNodeIds.ToDictionary(
                 nodeId => nodeId,
-                _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase),
-                StringComparer.OrdinalIgnoreCase);
+                _ => new HashSet<string>(StringComparer.Ordinal),
+                StringComparer.Ordinal);
             var inDegree = orderedNodeIds.ToDictionary(
                 nodeId => nodeId,
                 _ => 0,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             var layers = orderedNodeIds.ToDictionary(
                 nodeId => nodeId,
                 _ => 0,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
 
             foreach (ComposeLayoutEdge edge in edges)
             {
@@ -299,7 +301,7 @@ namespace DockerDiagram.Diagram
             var layers = Enumerable.Range(0, maximumLayer + 1)
                 .Select(_ => new List<LayerVertex>())
                 .ToList();
-            var vertices = new Dictionary<string, LayerVertex>(StringComparer.OrdinalIgnoreCase);
+            var vertices = new Dictionary<string, LayerVertex>(StringComparer.Ordinal);
             int sequence = 0;
             foreach (string nodeId in orderedNodeIds)
             {
@@ -370,17 +372,17 @@ namespace DockerDiagram.Diagram
             bool downward)
         {
             var incoming = segments
-                .GroupBy(segment => segment.TargetId, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(segment => segment.TargetId, StringComparer.Ordinal)
                 .ToDictionary(
                     group => group.Key,
                     group => group.Select(segment => segment.SourceId).ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var outgoing = segments
-                .GroupBy(segment => segment.SourceId, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(segment => segment.SourceId, StringComparer.Ordinal)
                 .ToDictionary(
                     group => group.Key,
                     group => group.Select(segment => segment.TargetId).ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             IEnumerable<int> layerIndexes = downward
                 ? Enumerable.Range(1, Math.Max(0, layers.Count - 1))
                 : Enumerable.Range(0, Math.Max(0, layers.Count - 1)).Reverse();
@@ -393,13 +395,13 @@ namespace DockerDiagram.Diagram
                     .ToDictionary(
                         item => item.Id,
                         item => item.index,
-                        StringComparer.OrdinalIgnoreCase);
+                        StringComparer.Ordinal);
                 var oldPositions = layers[layerIndex]
                     .Select((vertex, index) => (vertex.Id, index))
                     .ToDictionary(
                         item => item.Id,
                         item => item.index,
-                        StringComparer.OrdinalIgnoreCase);
+                        StringComparer.Ordinal);
                 Dictionary<string, string[]> neighbors = downward ? incoming : outgoing;
 
                 layers[layerIndex] = layers[layerIndex]
@@ -427,47 +429,41 @@ namespace DockerDiagram.Diagram
 
         private static long CountCrossings(
             IReadOnlyList<List<LayerVertex>> layers,
-            IReadOnlyList<LayerSegment> segments)
+            ILookup<string, string> segmentsBySource)
         {
             long crossings = 0;
             for (int layerIndex = 0; layerIndex < layers.Count - 1; layerIndex++)
             {
-                var sourcePositions = layers[layerIndex]
-                    .Select((vertex, index) => (vertex.Id, index))
-                    .ToDictionary(
-                        item => item.Id,
-                        item => item.index,
-                        StringComparer.OrdinalIgnoreCase);
-                var targetPositions = layers[layerIndex + 1]
-                    .Select((vertex, index) => (vertex.Id, index))
-                    .ToDictionary(
-                        item => item.Id,
-                        item => item.index,
-                        StringComparer.OrdinalIgnoreCase);
-                LayerSegment[] layerSegments = segments
-                    .Where(segment =>
-                        sourcePositions.ContainsKey(segment.SourceId) &&
-                        targetPositions.ContainsKey(segment.TargetId))
-                    .ToArray();
+                List<LayerVertex> targets = layers[layerIndex + 1];
+                var targetRanks = new Dictionary<string, int>(targets.Count, StringComparer.Ordinal);
+                for (int rank = 0; rank < targets.Count; rank++)
+                    targetRanks.Add(targets[rank].Id, rank + 1);
 
-                for (int leftIndex = 0; leftIndex < layerSegments.Length; leftIndex++)
+                var prefixCounts = new long[targets.Count + 1];
+                long previousEdges = 0;
+                foreach (LayerVertex source in layers[layerIndex])
                 {
-                    LayerSegment left = layerSegments[leftIndex];
-                    for (int rightIndex = leftIndex + 1; rightIndex < layerSegments.Length; rightIndex++)
+                    // 현재 출발점의 선은 집계를 마친 뒤 추가해야 공통 출발점을 교차로 세지 않습니다.
+                    foreach (string target in segmentsBySource[source.Id])
                     {
-                        LayerSegment right = layerSegments[rightIndex];
-                        int sourceOrder =
-                            sourcePositions[left.SourceId] -
-                            sourcePositions[right.SourceId];
-                        int targetOrder =
-                            targetPositions[left.TargetId] -
-                            targetPositions[right.TargetId];
-                        if ((long)sourceOrder * targetOrder < 0)
-                            crossings++;
+                        if (!targetRanks.TryGetValue(target, out int rank)) continue;
+                        long atOrBefore = 0;
+                        for (int index = rank; index > 0; index -= index & -index)
+                            atOrBefore += prefixCounts[index];
+
+                        // 같은 도착점을 가진 선도 교차에서 제외합니다.
+                        crossings += previousEdges - atOrBefore;
+                    }
+
+                    foreach (string target in segmentsBySource[source.Id])
+                    {
+                        if (!targetRanks.TryGetValue(target, out int rank)) continue;
+                        for (int index = rank; index < prefixCounts.Length; index += index & -index)
+                            prefixCounts[index]++;
+                        previousEdges++;
                     }
                 }
             }
-
             return crossings;
         }
 
@@ -476,7 +472,7 @@ namespace DockerDiagram.Diagram
             IReadOnlyList<LayerSegment> segments,
             double siblingGap)
         {
-            var centers = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            var centers = new Dictionary<string, double>(StringComparer.Ordinal);
             foreach (List<LayerVertex> layer in layers)
             {
                 double cursor = 0;
@@ -502,17 +498,17 @@ namespace DockerDiagram.Diagram
             }
 
             var incoming = segments
-                .GroupBy(segment => segment.TargetId, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(segment => segment.TargetId, StringComparer.Ordinal)
                 .ToDictionary(
                     group => group.Key,
                     group => group.Select(segment => segment.SourceId).ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             var outgoing = segments
-                .GroupBy(segment => segment.SourceId, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(segment => segment.SourceId, StringComparer.Ordinal)
                 .ToDictionary(
                     group => group.Key,
                     group => group.Select(segment => segment.TargetId).ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             for (int sweep = 0; sweep < CoordinateSweepCount; sweep++)
             {
                 for (int layer = 1; layer < layers.Count; layer++)

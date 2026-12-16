@@ -14,16 +14,24 @@ namespace DockerDiagram.Infrastructure
         private static readonly Regex ComposeVariablePattern = MyRegex();
 
         private readonly ISwarmStackCommandRunner _runner;
+        private readonly SemaphoreSlim _mutationGate = new(1, 1);
 
         public DockerCliSwarmStackService(ISwarmStackCommandRunner? runner = null)
         {
             _runner = runner ?? new DockerCliStackCommandRunner();
         }
 
-        public async Task<SwarmStackCommandResult> DeployAsync(
+        public Task<SwarmStackCommandResult> DeployAsync(
             SwarmStackDeploymentOptions options,
             ConnectionProfile profile,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default) =>
+            DeployAsync(options, profile, [], cancellationToken);
+
+        internal async Task<SwarmStackCommandResult> DeployAsync(
+            SwarmStackDeploymentOptions options,
+            ConnectionProfile profile,
+            IReadOnlyCollection<string> expectedServiceIds,
+            CancellationToken cancellationToken)
         {
             ArgumentNullException.ThrowIfNull(options);
             ArgumentNullException.ThrowIfNull(profile);
@@ -134,8 +142,10 @@ namespace DockerDiagram.Infrastructure
                         cancellationToken);
                 }
 
-                IReadOnlyList<string> arguments = SwarmStackCommandBuilder.BuildDeployArguments(options, composePath);
-                return await _runner.RunAsync(arguments, profile, workingDirectory, cancellationToken);
+                IReadOnlyList<string> arguments = SwarmStackCommandBuilder.BuildDeployArguments(
+                    options, composePath, updatingExistingStack: expectedServiceIds.Count > 0);
+                return await RunCheckedMutationAsync(
+                    options.StackName, expectedServiceIds, arguments, profile, workingDirectory, cancellationToken);
             }
             finally
             {
@@ -209,6 +219,71 @@ namespace DockerDiagram.Infrastructure
                 profile,
                 null,
                 cancellationToken);
+        }
+
+        internal Task<SwarmStackCommandResult> RemoveAsync(
+            string stackName,
+            ConnectionProfile profile,
+            IReadOnlyCollection<string> expectedServiceIds,
+            CancellationToken cancellationToken) =>
+            RunCheckedMutationAsync(stackName, expectedServiceIds,
+                SwarmStackCommandBuilder.BuildRemoveArguments(stackName), profile, null, cancellationToken);
+
+        internal async Task<string[]> GetStackServiceIdsAsync(
+            string stackName,
+            ConnectionProfile profile,
+            CancellationToken cancellationToken,
+            string? workingDirectory = null)
+        {
+            SwarmStackCommandResult result = await _runner.RunAsync(
+                SwarmStackCommandBuilder.BuildServiceListArguments(stackName), profile, workingDirectory, cancellationToken);
+            if (!result.Success)
+                throw new InvalidOperationException($"Swarm Manager에서 Stack '{stackName}'을 확인하지 못했습니다.\n{result.CombinedOutput}");
+
+            string[] references = ReadOutputLines(result);
+            if (references.Length == 0)
+                return references;
+
+            // service ls prints short IDs, including in quiet mode.
+            string[] inspectArguments = ["service", "inspect", "--format", "{{.ID}}", "--", .. references];
+            SwarmStackCommandResult inspect = await _runner.RunAsync(
+                inspectArguments, profile, workingDirectory, cancellationToken);
+            string[] fullIds = ReadOutputLines(inspect);
+            if (!inspect.Success || fullIds.Distinct(StringComparer.Ordinal).Count() != references.Length)
+                throw new InvalidOperationException($"Stack '{stackName}'의 전체 서비스 ID를 확인하지 못했습니다.\n{inspect.CombinedOutput}");
+
+            return fullIds;
+        }
+
+        private static string[] ReadOutputLines(SwarmStackCommandResult result) =>
+            result.StandardOutput.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+
+        private async Task<SwarmStackCommandResult> RunCheckedMutationAsync(
+            string stackName,
+            IReadOnlyCollection<string> expectedServiceIds,
+            IReadOnlyList<string> arguments,
+            ConnectionProfile profile,
+            string? workingDirectory,
+            CancellationToken cancellationToken)
+        {
+            await _mutationGate.WaitAsync(cancellationToken);
+            try
+            {
+                string[] actualServiceIds = await GetStackServiceIdsAsync(stackName, profile, cancellationToken, workingDirectory);
+                if (!new HashSet<string>(expectedServiceIds, StringComparer.Ordinal).SetEquals(actualServiceIds))
+                {
+                    string error = expectedServiceIds.Count == 0
+                        ? $"Swarm Manager에 Stack '{stackName}'이 이미 있습니다. 다른 이름을 사용해 주세요."
+                        : $"Stack '{stackName}'의 서비스 구성이 확인 이후 바뀌었습니다. 상태를 새로고침한 뒤 다시 시도해 주세요.";
+                    return new SwarmStackCommandResult(false, 1, string.Empty, error);
+                }
+
+                return await _runner.RunAsync(arguments, profile, workingDirectory, cancellationToken);
+            }
+            finally
+            {
+                _mutationGate.Release();
+            }
         }
 
         [GeneratedRegex(@"(?<!\$)\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[^}\r\n]+\})", RegexOptions.Compiled | RegexOptions.CultureInvariant)]

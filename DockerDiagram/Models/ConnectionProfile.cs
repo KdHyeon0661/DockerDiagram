@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text.Json.Serialization;
+using DockerDiagram.Infrastructure;
 
 namespace DockerDiagram.Models
 {
@@ -9,10 +12,15 @@ namespace DockerDiagram.Models
     /// </summary>
     public class ConnectionProfile
     {
+        public const string DefaultRemoteDockerSocketPath = "/var/run/docker.sock";
+
         public string ProfileId { get; set; } = Guid.NewGuid().ToString(); // 프로필 고유 식별자
         public string Name { get; set; } = "Local Docker"; // UI 탭 등에 표시될 연결 이름
         public EndpointType Type { get; set; } = EndpointType.Local; // 접속 방식 (Local, SshRemote 등)
         public RuntimeKind RuntimeKind { get; set; } = RuntimeKind.DockerEngine; // 이 연결에서 보는 리소스 런타임
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool RequiresRuntimeAttachment { get; set; }
+        internal string? RuntimeAttachmentError { get; set; }
 
         // =====================================
         // [SSH 원격 접속 전용 데이터]
@@ -21,9 +29,10 @@ namespace DockerDiagram.Models
         public string? SshUsername { get; set; } // 원격 서버 SSH 로그인 계정명 (예: ubuntu, root)
         public int SshPort { get; set; } = 22; // SSH 접속 포트 (기본값 22)
 
-        public int LocalTunnelPort { get; set; } // SSH 터널이 로컬에서 수신하는 포트
+        internal SshTunnelManager.TunnelLease? SshTunnel { get; set; }
+        internal bool HasLiveSshTunnel => SshTunnel?.IsAlive == true;
         public string? SshKeyFilePath { get; set; } // 자동 재접속을 위한 SSH 프라이빗 키(.pem) 파일 경로
-        public string RemoteDockerSocketPath { get; set; } = "/var/run/docker.sock"; // 원격 호스트의 Docker Unix 소켓
+        public string RemoteDockerSocketPath { get; set; } = DefaultRemoteDockerSocketPath; // 원격 호스트의 Docker Unix 소켓
 
         // =====================================
         // [Docker CLI context 직접 연결 전용 데이터]
@@ -33,8 +42,101 @@ namespace DockerDiagram.Models
         public bool DockerTlsEnabled { get; set; }
         public bool DockerTlsSkipVerify { get; set; }
         public string? DockerTlsCaPath { get; set; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool DockerTlsRequiresCustomCa { get; set; }
+
+        internal bool UsesCustomDockerCa => DockerTlsRequiresCustomCa || !string.IsNullOrWhiteSpace(DockerTlsCaPath);
         public string? DockerTlsCertPath { get; set; }
         public string? DockerTlsKeyPath { get; set; }
+
+        public string? KubernetesContextName { get; set; }
+        public string? KubernetesServer { get; set; }
+        public string? KubernetesNamespace { get; set; }
+        public bool HasKubernetesTarget => !string.IsNullOrWhiteSpace(KubernetesContextName) &&
+            !string.IsNullOrWhiteSpace(KubernetesServer);
+
+        internal bool IsSameKubernetesTarget(ConnectionProfile other) =>
+            HasKubernetesTarget && other.HasKubernetesTarget
+                ? string.Equals(KubernetesContextName, other.KubernetesContextName, StringComparison.Ordinal) &&
+                  string.Equals(KubernetesServer, other.KubernetesServer, StringComparison.Ordinal) &&
+                  string.Equals(KubernetesNamespace ?? "default", other.KubernetesNamespace ?? "default", StringComparison.Ordinal)
+                : !HasKubernetesTarget && !other.HasKubernetesTarget && ProfileId == other.ProfileId;
+
+        internal static string GetRemoteDockerSocketPath(ConnectionProfile profile)
+            => string.IsNullOrWhiteSpace(profile.RemoteDockerSocketPath)
+                ? DefaultRemoteDockerSocketPath
+                : profile.RemoteDockerSocketPath.Trim();
+
+        internal static bool IsSameConnection(ConnectionProfile left, ConnectionProfile right)
+        {
+            if (left.RuntimeKind == RuntimeKind.Kubernetes || right.RuntimeKind == RuntimeKind.Kubernetes)
+                return left.RuntimeKind == right.RuntimeKind && left.IsSameKubernetesTarget(right);
+
+            if (left.Type != right.Type) return false;
+
+            return left.Type switch
+            {
+                EndpointType.Local => true,
+                EndpointType.SshRemote => IsSameSshConnection(left, right),
+                EndpointType.DockerContext =>
+                    IsSameDockerContextConnection(left, right),
+                _ => false
+            };
+        }
+
+        internal static bool IsSameSshConnection(ConnectionProfile left, ConnectionProfile right) =>
+            IsSameSshTarget(left, right) &&
+            string.Equals(NormalizeSshKeyPath(left.SshKeyFilePath), NormalizeSshKeyPath(right.SshKeyFilePath),
+                StringComparison.OrdinalIgnoreCase);
+
+        internal static bool IsSameSshTarget(ConnectionProfile left, ConnectionProfile right) =>
+            string.Equals(left.HostIp, right.HostIp, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(left.SshUsername ?? "root", right.SshUsername ?? "root", StringComparison.Ordinal) &&
+            left.SshPort == right.SshPort &&
+            string.Equals(GetRemoteDockerSocketPath(left), GetRemoteDockerSocketPath(right), StringComparison.Ordinal);
+
+        internal static string NormalizeSshKeyPath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+            try { return Path.GetFullPath(path.Trim()); }
+            catch (ArgumentException) { return path.Trim(); }
+            catch (NotSupportedException) { return path.Trim(); }
+        }
+
+        internal static bool IsSameDockerContextConnection(ConnectionProfile left, ConnectionProfile right) =>
+            string.Equals(left.DockerEndpoint, right.DockerEndpoint, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(left.DockerTlsCaPath, right.DockerTlsCaPath, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(left.DockerTlsCertPath, right.DockerTlsCertPath, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(left.DockerTlsKeyPath, right.DockerTlsKeyPath, StringComparison.OrdinalIgnoreCase) &&
+            left.DockerTlsEnabled == right.DockerTlsEnabled &&
+            left.UsesCustomDockerCa == right.UsesCustomDockerCa &&
+            left.DockerTlsSkipVerify == right.DockerTlsSkipVerify;
+
+        internal void ApplySshAttachment(ConnectionProfile target)
+        {
+            SshTunnel = target.SshTunnel;
+            SshKeyFilePath = target.SshKeyFilePath;
+            HostIp = target.HostIp;
+            SshUsername = target.SshUsername;
+            SshPort = target.SshPort;
+            RemoteDockerSocketPath = target.RemoteDockerSocketPath;
+            RequiresRuntimeAttachment = false;
+            RuntimeAttachmentError = null;
+        }
+
+        internal void ApplyDockerAttachment(ConnectionProfile target)
+        {
+            DockerContextName = target.DockerContextName;
+            DockerEndpoint = target.DockerEndpoint;
+            DockerTlsEnabled = target.DockerTlsEnabled;
+            DockerTlsSkipVerify = target.DockerTlsSkipVerify;
+            DockerTlsCaPath = target.DockerTlsCaPath;
+            DockerTlsRequiresCustomCa = target.DockerTlsRequiresCustomCa;
+            DockerTlsCertPath = target.DockerTlsCertPath;
+            DockerTlsKeyPath = target.DockerTlsKeyPath;
+            RequiresRuntimeAttachment = false;
+            RuntimeAttachmentError = null;
+        }
 
         internal ConnectionProfile CopyForRuntime(string profileId, RuntimeKind runtimeKind) =>
             new()
@@ -43,10 +145,12 @@ namespace DockerDiagram.Models
                 Name = Name,
                 Type = Type,
                 RuntimeKind = runtimeKind,
+                RequiresRuntimeAttachment = RequiresRuntimeAttachment,
+                RuntimeAttachmentError = RuntimeAttachmentError,
                 HostIp = HostIp,
                 SshUsername = SshUsername,
                 SshPort = SshPort,
-                LocalTunnelPort = LocalTunnelPort,
+                SshTunnel = runtimeKind == RuntimeKind.Kubernetes ? null : SshTunnel,
                 SshKeyFilePath = SshKeyFilePath,
                 RemoteDockerSocketPath = RemoteDockerSocketPath,
                 DockerContextName = DockerContextName,
@@ -54,8 +158,12 @@ namespace DockerDiagram.Models
                 DockerTlsEnabled = DockerTlsEnabled,
                 DockerTlsSkipVerify = DockerTlsSkipVerify,
                 DockerTlsCaPath = DockerTlsCaPath,
+                DockerTlsRequiresCustomCa = DockerTlsRequiresCustomCa,
                 DockerTlsCertPath = DockerTlsCertPath,
-                DockerTlsKeyPath = DockerTlsKeyPath
+                DockerTlsKeyPath = DockerTlsKeyPath,
+                KubernetesContextName = KubernetesContextName,
+                KubernetesServer = KubernetesServer,
+                KubernetesNamespace = KubernetesNamespace
             };
     }
 

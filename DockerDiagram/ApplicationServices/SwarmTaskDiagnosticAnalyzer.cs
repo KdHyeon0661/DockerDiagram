@@ -19,7 +19,6 @@ namespace DockerDiagram.ApplicationServices
                     attempts[index].AttemptNumber = index + 1;
                     attempts[index].IsHistorical = index < attempts.Length - 1;
                     attempts[index].Category = Classify(attempts[index]);
-                    attempts[index].StatusColor = ColorFor(attempts[index].Category, attempts[index].IsHistorical);
                     if (attempts[index].IsHistorical && attempts[index].Category is
                         SwarmTaskFailureCategory.Healthy or
                         SwarmTaskFailureCategory.Starting or
@@ -27,8 +26,8 @@ namespace DockerDiagram.ApplicationServices
                         SwarmTaskFailureCategory.Unknown)
                     {
                         attempts[index].Category = SwarmTaskFailureCategory.Historical;
-                        attempts[index].StatusColor = ColorFor(SwarmTaskFailureCategory.Historical, true);
                     }
+                    attempts[index].StatusColor = ColorFor(attempts[index].Category, attempts[index].IsHistorical);
                 }
             }
 
@@ -43,26 +42,28 @@ namespace DockerDiagram.ApplicationServices
         public static SwarmTaskFailureCategory Classify(SwarmTaskDiagnostic task)
         {
             string state = task.CurrentState.Trim().ToLowerInvariant();
-            string text = $"{task.Error} {task.Message}".ToLowerInvariant();
-
             if (state == "orphaned") return SwarmTaskFailureCategory.Orphaned;
+
+            string text = $"{task.Error} {task.Message}".ToLowerInvariant();
             if (ContainsImagePullFailure(text)) return SwarmTaskFailureCategory.ImagePullFailure;
             if (ContainsPortConflict(text)) return SwarmTaskFailureCategory.PortConflict;
             if (ContainsSchedulingFailure(text)) return SwarmTaskFailureCategory.SchedulingFailure;
-            if (state == "rejected") return SwarmTaskFailureCategory.Rejected;
-            if (state == "failed")
-                return task.ExitCode != 0 ? SwarmTaskFailureCategory.ProcessExit : SwarmTaskFailureCategory.Failed;
-            if (state == "shutdown" && (task.ExitCode != 0 || !string.IsNullOrWhiteSpace(task.Error)))
-                return task.ExitCode != 0 ? SwarmTaskFailureCategory.ProcessExit : SwarmTaskFailureCategory.Failed;
-            if (state == "running") return SwarmTaskFailureCategory.Healthy;
-            if (state == "complete") return SwarmTaskFailureCategory.Completed;
-            if (state == "remove") return SwarmTaskFailureCategory.Removed;
-            if (string.IsNullOrWhiteSpace(task.NodeId) && state is "new" or "pending")
-                return SwarmTaskFailureCategory.SchedulingPending;
-            if (state is "new" or "pending" or "assigned" or "accepted" or "preparing" or "ready" or "starting")
-                return SwarmTaskFailureCategory.Starting;
-            if (state == "shutdown") return SwarmTaskFailureCategory.Historical;
-            return SwarmTaskFailureCategory.Unknown;
+
+            return state switch
+            {
+                "rejected" => SwarmTaskFailureCategory.Rejected,
+                "failed" or "shutdown" when task.ExitCode != 0 => SwarmTaskFailureCategory.ProcessExit,
+                "failed" => SwarmTaskFailureCategory.Failed,
+                "shutdown" when !string.IsNullOrWhiteSpace(task.Error) => SwarmTaskFailureCategory.Failed,
+                "shutdown" => SwarmTaskFailureCategory.Historical,
+                "running" => SwarmTaskFailureCategory.Healthy,
+                "complete" => SwarmTaskFailureCategory.Completed,
+                "remove" => SwarmTaskFailureCategory.Removed,
+                "new" or "pending" when string.IsNullOrWhiteSpace(task.NodeId) => SwarmTaskFailureCategory.SchedulingPending,
+                "new" or "pending" or "assigned" or "accepted" or "preparing" or "ready" or "starting" =>
+                    SwarmTaskFailureCategory.Starting,
+                _ => SwarmTaskFailureCategory.Unknown
+            };
         }
 
         private static string AttemptGroupKey(SwarmTaskDiagnostic task) =>

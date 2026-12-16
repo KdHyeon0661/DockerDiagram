@@ -66,7 +66,7 @@ namespace DockerDiagram.Diagram
                 return;
             }
 
-            var nodes = serviceNodes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+            var nodes = serviceNodes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             double depthGap = isHorizontal ? horizontalGap : verticalGap;
             double siblingGap = isHorizontal ? verticalGap : horizontalGap;
             double depthOrigin = isHorizontal ? originX : originY;
@@ -82,7 +82,7 @@ namespace DockerDiagram.Diagram
             var serviceBreadthSizes = nodes.ToDictionary(
                 pair => pair.Key,
                 pair => Math.Max(1, isHorizontal ? pair.Value.Height : pair.Value.Width),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             ComposeVolumeLayoutItem[] volumeItems = layoutGraph.Volumes
                 .Select(volume => new ComposeVolumeLayoutItem(
                     volume.Id,
@@ -94,7 +94,7 @@ namespace DockerDiagram.Diagram
                 BuildDescendantMap(layoutGraph.Topology);
             var inlineVolumeIds = new HashSet<string>(
                 volumeItems.Where(volume => volume.OwnerIds.Count > 0).Select(volume => volume.Id),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
 
             (ComposeVolumeLayoutResult Layout, double ForestEnd)
                 RunVolumePass(IReadOnlySet<string> passInlineVolumeIds)
@@ -196,7 +196,7 @@ namespace DockerDiagram.Diagram
                     GroupViewModel.MinimumHeight);
                 var networkById = layoutGraph.Networks.ToDictionary(
                     network => network.Id,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
                 ComposeVolumeNetworkRegion[] regions = previewNetworks.BoundsByNetwork
                     .Select(pair =>
                     {
@@ -235,7 +235,7 @@ namespace DockerDiagram.Diagram
             var volumeById = layoutGraph.Volumes.ToDictionary(
                 volume => volume.Id,
                 volume => volume.Node,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             foreach ((string volumeId, ComposeVolumeAxisPosition position) in volumeLayout.VolumePositions)
             {
                 NodeViewModel volume = volumeById[volumeId];
@@ -261,10 +261,10 @@ namespace DockerDiagram.Diagram
             ComposeGraphTopology topology)
         {
             var result = new Dictionary<string, IReadOnlySet<string>>(
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             foreach (string nodeId in topology.OrderedNodeIds)
             {
-                var descendants = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var descendants = new HashSet<string>(StringComparer.Ordinal);
                 var pending = new Stack<string>(topology.ChildrenByNode[nodeId].Reverse());
                 while (pending.Count > 0)
                 {
@@ -287,7 +287,7 @@ namespace DockerDiagram.Diagram
         {
             var networkById = layoutGraph.Networks.ToDictionary(
                 network => network.Id,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             var attachedByGroup = new Dictionary<GroupViewModel, HashSet<NodeViewModel>>(
                 ReferenceEqualityComparer.Instance);
             foreach (ComposeLayoutNetwork network in layoutGraph.Networks)
@@ -299,7 +299,7 @@ namespace DockerDiagram.Diagram
             var volumeById = layoutGraph.Volumes.ToDictionary(
                 volume => volume.Id,
                 volume => volume.Node,
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
 
             foreach ((string volumeId, IReadOnlyList<string> networkIds) in
                      volumeLayout.InternalNetworkIdsByVolume)
@@ -439,12 +439,12 @@ namespace DockerDiagram.Diagram
         {
             var orderIndex = orderedServices
                 .Select((name, index) => (name, index))
-                .ToDictionary(item => item.name, item => item.index, StringComparer.OrdinalIgnoreCase);
+                .ToDictionary(item => item.name, item => item.index, StringComparer.Ordinal);
             var primaryParent = BuildPrimaryParentMap(orderedServices, dependsOnByService, nodes);
             var children = orderedServices.ToDictionary(
                 name => name,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
 
             foreach (var pair in primaryParent)
             {
@@ -452,7 +452,7 @@ namespace DockerDiagram.Diagram
                     children[pair.Value!].Add(pair.Key);
             }
 
-            var depthCache = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var depthCache = new Dictionary<string, int>(StringComparer.Ordinal);
             int GetSubtreeDepth(string service)
             {
                 if (depthCache.TryGetValue(service, out int cached)) return cached;
@@ -569,7 +569,7 @@ namespace DockerDiagram.Diagram
                     GroupViewModel.MinimumHeight);
                 var networkById = networkGroups.ToDictionary(
                     network => network.Id,
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
                 foreach ((string networkId, ComposeNetworkLayoutRect bounds) in result.BoundsByNetwork)
                 {
                     GroupViewModel group = networkById[networkId].Group;
@@ -592,8 +592,8 @@ namespace DockerDiagram.Diagram
             IReadOnlyDictionary<string, List<string>> dependsOnByService,
             IReadOnlyDictionary<string, NodeViewModel> serviceNodes)
         {
-            var parentMap = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            var dependencyDepthCache = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var parentMap = new Dictionary<string, string?>(StringComparer.Ordinal);
+            var dependencyDepthCache = new Dictionary<string, int>(StringComparer.Ordinal);
 
             int GetDependencyDepth(string service, HashSet<string> visiting)
             {
@@ -619,19 +619,19 @@ namespace DockerDiagram.Diagram
 
                 var rankedDependencies = dependencies
                     .Where(serviceNodes.ContainsKey)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Distinct(StringComparer.Ordinal)
                     .Select((dependency, index) => new
                     {
                         Name = dependency,
                         Index = index,
-                        Depth = GetDependencyDepth(dependency, new HashSet<string>(StringComparer.OrdinalIgnoreCase))
+                        Depth = GetDependencyDepth(dependency, new HashSet<string>(StringComparer.Ordinal))
                     })
                     .OrderByDescending(item => item.Depth)
                     .ThenBy(item => item.Index);
 
                 foreach (var dependency in rankedDependencies)
                 {
-                    if (string.Equals(service, dependency.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(service, dependency.Name, StringComparison.Ordinal)) continue;
                     if (WouldCreateCycle(service, dependency.Name, parentMap)) continue;
 
                     parentMap[service] = dependency.Name;
@@ -648,11 +648,11 @@ namespace DockerDiagram.Diagram
             Dictionary<string, string?> parentMap)
         {
             string? current = candidateParent;
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<string>(StringComparer.Ordinal);
 
             while (!string.IsNullOrWhiteSpace(current) && visited.Add(current))
             {
-                if (string.Equals(current, service, StringComparison.OrdinalIgnoreCase)) return true;
+                if (string.Equals(current, service, StringComparison.Ordinal)) return true;
                 current = parentMap.TryGetValue(current, out string? parent) ? parent : null;
             }
 
@@ -676,7 +676,7 @@ namespace DockerDiagram.Diagram
                 .ToList();
             var volumes = volumesToArrange
                 .Where(IsStorageNode)
-                .OrderBy(node => node.Name, StringComparer.OrdinalIgnoreCase)
+                .OrderBy(node => node.Name, StringComparer.Ordinal)
                 .ToList();
 
             double unownedX = isHorizontal ? originX : forestEnd + ForestGap;
@@ -733,7 +733,7 @@ namespace DockerDiagram.Diagram
         {
             var volumes = volumesToArrange
                 .Where(IsStorageNode)
-                .OrderBy(node => node.Name, StringComparer.OrdinalIgnoreCase)
+                .OrderBy(node => node.Name, StringComparer.Ordinal)
                 .ToList();
             if (volumes.Count == 0) return;
 
@@ -846,7 +846,7 @@ namespace DockerDiagram.Diagram
                          .GroupBy(group => string.Join(",", group.ContainedNodes.Select(node => nodeOrder[node]).OrderBy(index => index))))
             {
                 int index = 0;
-                foreach (GroupViewModel group in coincidentGroups.OrderBy(group => group.Title, StringComparer.OrdinalIgnoreCase))
+                foreach (GroupViewModel group in coincidentGroups.OrderBy(group => group.Title, StringComparer.Ordinal))
                     coincidentIndex[group] = index++;
             }
 
@@ -888,7 +888,7 @@ namespace DockerDiagram.Diagram
             var occupiedHeaders = new List<Rect>();
             foreach (GroupViewModel group in groups
                          .OrderByDescending(group => group.Width * group.Height)
-                         .ThenBy(group => group.Title, StringComparer.OrdinalIgnoreCase))
+                         .ThenBy(group => group.Title, StringComparer.Ordinal))
             {
                 double originalBottom = group.Y + group.Height;
                 Rect header = CreateHeaderRect(group);
@@ -920,7 +920,7 @@ namespace DockerDiagram.Diagram
             var groupList = groups.ToList();
             var emptyGroups = groupList
                 .Where(group => group.ContainedNodes.Count == 0)
-                .OrderBy(group => group.Title, StringComparer.OrdinalIgnoreCase)
+                .OrderBy(group => group.Title, StringComparer.Ordinal)
                 .ToList();
             if (emptyGroups.Count == 0) return;
 

@@ -104,6 +104,7 @@ namespace DockerDiagram.ViewModels
         private List<DockerContainer> _rawKubernetesSecrets = [];
         private List<DockerContainer> _rawKubernetesIngresses = [];
         private List<DockerContainer> _rawKubernetesPersistentVolumeClaims = [];
+        private HashSet<string>? _unobservedKubernetesSections;
         private Dictionary<string, int> _usageStats = [];
         private int _availableItemsUpdateDeferral;
         private bool _availableItemsUpdatePending;
@@ -147,36 +148,39 @@ namespace DockerDiagram.ViewModels
 
         // --- 5. 비즈니스 로직 ---
 
-        internal async Task RefreshActiveKubernetesAsync(SheetViewModel sheet)
+        internal async Task RefreshActiveKubernetesAsync(SheetViewModel sheet, CancellationToken cancellationToken = default)
         {
             IDockerService service = sheet.DockerService;
             if (!IsSyncContextCurrent(sheet, service)) return;
 
             try
             {
-                List<DockerContainer> pods = await service.GetKubernetesPodsAsync();
-                List<DockerKubernetesNode> nodes = await service.GetKubernetesNodesAsync();
-                List<DockerContainer> deployments = await service.GetKubernetesDeploymentsAsync();
-                List<DockerContainer> replicaSets = await service.GetKubernetesReplicaSetsAsync();
-                List<DockerContainer> services = await service.GetKubernetesServicesAsync();
-                List<DockerContainer> configMaps = await service.GetKubernetesConfigMapsAsync();
-                List<DockerContainer> secrets = await service.GetKubernetesSecretsAsync();
-                List<DockerContainer> ingresses = await service.GetKubernetesIngressesAsync();
-                List<DockerContainer> claims = await service.GetKubernetesPersistentVolumeClaimsAsync();
+                var inventory = service is DockerApiService dockerApi
+                    ? await dockerApi.GetKubernetesInventoryAsync(cancellationToken)
+                    : await KubernetesRuntimeInventory.ReadIndividuallyAsync(service, cancellationToken);
 
+                cancellationToken.ThrowIfCancellationRequested();
                 if (!IsSyncContextCurrent(sheet, service)) return;
 
-                _rawContainers = pods;
-                SyncCollection(KubernetesNodes, nodes, node => node.Id);
-                _rawKubernetesDeployments = deployments;
-                _rawKubernetesReplicaSets = replicaSets;
-                _rawKubernetesServices = services;
-                _rawKubernetesConfigMaps = configMaps;
-                _rawKubernetesSecrets = secrets;
-                _rawKubernetesIngresses = ingresses;
-                _rawKubernetesPersistentVolumeClaims = claims;
+                if (!inventory.AnySectionAvailable)
+                    throw new InvalidOperationException("Kubernetes 리소스를 조회할 수 없습니다.");
+
+                string? partialStatus = inventory.FailedSections.Count == 0
+                    ? null
+                    : $"일부 조회 실패 · {string.Join(", ", inventory.FailedSections)}";
+                var failed = inventory.FailedSections.ToHashSet(StringComparer.Ordinal);
+                _unobservedKubernetesSections = failed;
+                if (!failed.Contains("Pods")) _rawContainers = inventory.Pods;
+                if (!failed.Contains("Nodes")) SyncCollection(KubernetesNodes, inventory.Nodes, node => node.Id);
+                if (!failed.Contains("Deployments")) _rawKubernetesDeployments = inventory.Deployments;
+                if (!failed.Contains("ReplicaSets")) _rawKubernetesReplicaSets = inventory.ReplicaSets;
+                if (!failed.Contains("Services")) _rawKubernetesServices = inventory.Services;
+                if (!failed.Contains("ConfigMaps")) _rawKubernetesConfigMaps = inventory.ConfigMaps;
+                if (!failed.Contains("Secrets")) _rawKubernetesSecrets = inventory.Secrets;
+                if (!failed.Contains("Ingresses")) _rawKubernetesIngresses = inventory.Ingresses;
+                if (!failed.Contains("PVCs")) _rawKubernetesPersistentVolumeClaims = inventory.Claims;
                 _mainVm.SheetManager.SetRuntimeConnectionState(
-                    service, RuntimeConnectionState.Connected, string.Empty, RuntimeKind.Kubernetes);
+                    service, RuntimeConnectionState.Connected, partialStatus, RuntimeKind.Kubernetes);
 
                 _rawVolumes = [];
                 _rawNetworks = [];
@@ -188,7 +192,11 @@ namespace DockerDiagram.ViewModels
                 UpdateDiagramConnectionStates();
                 await RefreshSelectedInspectorDetailsAsync(sheet);
                 if (IsSyncContextCurrent(sheet, service))
-                    LastSyncTime = $"Last updated: {DateTime.Now:HH:mm:ss}";
+                    LastSyncTime = partialStatus ?? $"Last updated: {DateTime.Now:HH:mm:ss}";
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -197,7 +205,9 @@ namespace DockerDiagram.ViewModels
                 _mainVm.SheetManager.SetRuntimeConnectionState(
                     service,
                     RuntimeConnectionState.Disconnected,
-                    "Kubernetes 런타임에 연결할 수 없습니다.",
+                    sheet.Profile.HasKubernetesTarget
+                        ? $"Kubernetes 조회 실패 · {ex.GetBaseException().Message}"
+                        : "이 시트에 연결할 Kubernetes 컨텍스트를 선택하세요.",
                     RuntimeKind.Kubernetes);
                 _rawContainers = [];
                 _rawVolumes = [];
@@ -249,6 +259,7 @@ namespace DockerDiagram.ViewModels
         /// </summary>
         internal void ResetRuntimeViewWithoutQuery()
         {
+            _unobservedKubernetesSections = null;
             _rawContainers = [];
             _rawVolumes = [];
             _rawNetworks = [];
@@ -276,10 +287,21 @@ namespace DockerDiagram.ViewModels
             LastSyncTime = "Docker 리소스 불러오는 중…";
         }
 
+        internal string? GetSelectedContainerId(SheetViewModel? sheet) =>
+            _mainVm.Inspector.SelectedElement is NodeViewModel
+            {
+                Type: NodeType.Container,
+                IsSwarmService: false,
+                IsKubernetesResource: false,
+                IsDraft: false
+            } node && ReferenceEquals(node.ParentSheet, sheet) ? node.ContainerId : null;
+
         internal async Task RefreshSelectedInspectorDetailsAsync(
             SheetViewModel? sheet,
-            DockerRuntimeInventory? observed = null)
+            DockerRuntimeInventory? observed = null,
+            bool reuseInventory = true)
         {
+            DockerRuntimeInventory? reusable = reuseInventory ? observed : null;
             object? selected = _mainVm.Inspector.SelectedElement;
             if (selected is NodeViewModel selectedNode)
             {
@@ -297,12 +319,12 @@ namespace DockerDiagram.ViewModels
                         return;
 
                     // 통계는 별도 2초 타이머가 담당하므로 중복 조회하지 않습니다.
-                    await selectedNode.RefreshDetailsAsync(refreshMonitoring: false);
+                    await selectedNode.RefreshDetailsAsync(reusable, refreshMonitoring: false);
                 }
                 else if (selectedNode.Type == NodeType.Volume &&
                          (observed == null || observed.Volumes != null))
                 {
-                    await selectedNode.RefreshDetailsAsync(refreshMonitoring: false);
+                    await selectedNode.RefreshDetailsAsync(reusable, refreshMonitoring: false);
                 }
 
                 return;
@@ -355,7 +377,7 @@ namespace DockerDiagram.ViewModels
                 .Where(v => !placed.Contains(DockerSheetResourceKey.For(v)))
                 .Where(v => string.IsNullOrEmpty(VolumeSearchText) || v.Name.Contains(VolumeSearchText, StringComparison.OrdinalIgnoreCase))
                 .ToList();
-            SyncCollection(ExistingVolumes, filteredVolumes, v => v.Name);
+            SyncCollection(ExistingVolumes, filteredVolumes, volume => $"{volume.Name}\u001f{volume.RuntimeVersion}");
 
             var filteredNetworks = _rawNetworks
                 .Where(n => !IsDockerRuntime || !n.IsComposeManaged)
@@ -437,6 +459,7 @@ namespace DockerDiagram.ViewModels
 
         private void ClearKubernetesResourceCollections(bool clearNodes)
         {
+            _unobservedKubernetesSections = null;
             if (clearNodes)
                 KubernetesNodes.Clear();
 
@@ -673,13 +696,15 @@ namespace DockerDiagram.ViewModels
                     .Concat(_rawKubernetesPersistentVolumeClaims)
                     .ToList(),
                 _rawVolumes,
-                _rawNetworks);
+                _rawNetworks,
+                _unobservedKubernetesSections);
 
         private static void UpdateDiagramConnectionStates(
             IEnumerable<SheetViewModel> sheets,
             IReadOnlyList<DockerContainer>? containers,
             IReadOnlyList<DockerVolume>? volumes,
-            IReadOnlyList<DockerNetworkGroup>? networks)
+            IReadOnlyList<DockerNetworkGroup>? networks,
+            IReadOnlySet<string>? unobservedKubernetesSections = null)
         {
             var containersById = containers?.ToLookup(container => container.Id, StringComparer.OrdinalIgnoreCase);
             var volumesByName = volumes?.ToLookup(volume => volume.Name, StringComparer.Ordinal);
@@ -694,11 +719,14 @@ namespace DockerDiagram.ViewModels
 
                 using IDisposable trackingSuppression = sheet.SuppressSynchronizationTracking();
                 var bindingsById = sheet.ResourceBindings.ToLookup(binding => binding.BindingId, StringComparer.Ordinal);
+                bool kubernetesRelationshipsChanged = false;
                 foreach (var node in sheet.Nodes)
                 {
                     if (node.BindingState == RuntimeBindingState.Applying ||
                         (node.Type == NodeType.Container && containers == null) ||
-                        (node.Type == NodeType.Volume && volumes == null))
+                        (node.Type == NodeType.Volume && volumes == null) ||
+                        (sheet.RuntimeKind == RuntimeKind.Kubernetes && node.IsKubernetesResource &&
+                         unobservedKubernetesSections?.Contains(KubernetesSection(node)) == true))
                         continue;
 
                     bool preserveDesiredState = ShouldPreserveDesiredState(node);
@@ -734,10 +762,30 @@ namespace DockerDiagram.ViewModels
                         }
                     }
 
+                    if (node.IsKubernetesResource && runtimeContainerMatch is { } resource)
+                    {
+                        node.ApplyRuntimeState(RuntimeConnectionState.Connected,
+                            resource.State is "Running" or "Available" or "Bound"
+                                ? RuntimeLifecycleState.Running : RuntimeLifecycleState.Stopped,
+                            resource.State);
+                        node.StatusColor = resource.StateColor;
+                        node.KubernetesDesiredReplicas = resource.KubernetesDesiredReplicas;
+                        node.KubernetesReadyReplicas = resource.KubernetesReadyReplicas;
+                        if (!preserveDesiredState && !string.IsNullOrWhiteSpace(resource.KubernetesRawJson) &&
+                            !string.Equals(node.KubernetesPodJsonText, resource.KubernetesRawJson, StringComparison.Ordinal))
+                        {
+                            node.KubernetesPodJsonText = resource.KubernetesRawJson;
+                            kubernetesRelationshipsChanged = true;
+                        }
+                    }
+
                     if (node.Type == NodeType.Volume)
                     {
                         volumeMatch = volumesByName?[node.DockerVolumeIdentity]
                             .FirstOrDefault(volume => MatchesOwnership(sheet, node, volume));
+                        if (volumeMatch != null && !string.IsNullOrWhiteSpace(node.VolumeRuntimeVersion) &&
+                            !string.Equals(node.VolumeRuntimeVersion, volumeMatch.RuntimeVersion, StringComparison.Ordinal))
+                            volumeMatch = null;
                         if (volumeMatch != null && !preserveDesiredState)
                             node.Driver = volumeMatch.Driver;
                     }
@@ -783,6 +831,9 @@ namespace DockerDiagram.ViewModels
                             bindingsById[node.SyncBindingId].FirstOrDefault(), runtimeId, verifiedAtUtc);
                     }
                 }
+
+                if (kubernetesRelationshipsChanged)
+                    KubernetesRelationshipService.RefreshRelationships(sheet);
 
                 foreach (var group in sheet.Groups)
                 {
@@ -833,6 +884,20 @@ namespace DockerDiagram.ViewModels
                 }
             }
         }
+
+        private static string KubernetesSection(NodeViewModel node) =>
+            node.IsKubernetesPod ? "Pods" : node.KubernetesKind switch
+            {
+                "Pod" => "Pods",
+                "Deployment" => "Deployments",
+                "ReplicaSet" => "ReplicaSets",
+                "Service" => "Services",
+                "ConfigMap" => "ConfigMaps",
+                "Secret" => "Secrets",
+                "Ingress" => "Ingresses",
+                "PersistentVolumeClaim" or "PVC" => "PVCs",
+                _ => string.Empty
+            };
 
         private static bool ShouldPreserveDesiredState(ConnectableItemViewModel item) =>
             item.BindingState is RuntimeBindingState.Draft or RuntimeBindingState.Applying ||
@@ -894,6 +959,9 @@ namespace DockerDiagram.ViewModels
 
         internal async Task DeleteContainerItemAsync(object? param)
         {
+            if (_mainVm.ActiveSheet?.IsRuntimeUnavailable == true)
+                return;
+
             if (param is DockerContainer c)
             {
                 if (c.IsSwarmService)
@@ -951,16 +1019,20 @@ namespace DockerDiagram.ViewModels
 
         private async Task DeleteVolumeItemAsync(object? param)
         {
+            if (_mainVm.ActiveSheet?.IsRuntimeUnavailable == true)
+                return;
+
             if (param is DockerVolume v)
             {
+                var service = (IVolumeService)(_mainVm.ActiveSheet?.DockerService ?? _defaultDockerService);
                 if (_dialogService.ShowConfirm($"볼륨 '{v.Name}'을 영구 삭제하시겠습니까?", "확인"))
                 {
                     try
                     {
-                        var service = (IVolumeService)(_mainVm.ActiveSheet?.DockerService ?? _defaultDockerService);
                         var decision = await _mainVm.ConfirmVolumeDockerDeleteAsync(service, v.Name, allowForceAttempt: true);
                         if (!decision.ShouldDelete) return;
 
+                        await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(service, v.Name, v.RuntimeVersion);
                         await service.RemoveVolumeAsync(v.Name, decision.Force);
                         await _mainVm.RefreshRuntimeResourcesAsync();
                     }
@@ -971,6 +1043,9 @@ namespace DockerDiagram.ViewModels
 
         internal async Task DeleteNetworkItemAsync(object? param)
         {
+            if (_mainVm.ActiveSheet?.IsRuntimeUnavailable == true)
+                return;
+
             if (param is DockerNetworkGroup n)
             {
                 if (DockerNetworkSafety.IsProtected(n.Name, n.Ingress))
@@ -996,6 +1071,9 @@ namespace DockerDiagram.ViewModels
 
         internal async Task DeleteSwarmDataResourceItemAsync(object? parameter)
         {
+            if (_mainVm.ActiveSheet?.IsRuntimeUnavailable == true)
+                return;
+
             if (parameter is not SwarmDataResourceSnapshot resource) return;
             if (!_dialogService.ShowConfirm(
                     $"Swarm {resource.Kind} '{resource.Name}'을 클러스터에서 영구 삭제하시겠습니까?",
@@ -1055,14 +1133,15 @@ namespace DockerDiagram.ViewModels
         {
             if (parameter is not DockerImage img) return;
 
-            var sourceImage = GetImageReference(img);
-            if (!_dialogService.TryShowImageTagDialog(sourceImage, img.Repository, img.Tag, out var repository, out var imageTag, out var force)) return;
+            string sourceImageId = img.Id;
+            if (string.IsNullOrWhiteSpace(sourceImageId)) return;
+            var service = (IImageService)(_mainVm.ActiveSheet?.DockerService ?? _defaultDockerService);
+            if (!_dialogService.TryShowImageTagDialog(GetImageReference(img), img.Repository, img.Tag, out var repository, out var imageTag, out var force)) return;
 
             try
             {
-                var service = (IImageService)(_mainVm.ActiveSheet?.DockerService ?? _defaultDockerService);
                 await service.TagImageAsync(
-                    sourceImage,
+                    sourceImageId,
                     repository,
                     imageTag,
                     force,
@@ -1138,7 +1217,9 @@ namespace DockerDiagram.ViewModels
         {
             if (parameter is not DockerImage img) return;
 
+            string selectedImageId = img.Id;
             var imageRef = GetImageReference(img);
+            var service = (IImageService)(_mainVm.ActiveSheet?.DockerService ?? _defaultDockerService);
             var defaultFileName = FileService.MakeSafeFileName(imageRef.Replace(':', '_'), "image") + ".tar";
             var path = _dialogService.ShowSaveFileDialog(
                 "Tar file (*.tar)|*.tar|All files (*.*)|*.*",
@@ -1150,8 +1231,7 @@ namespace DockerDiagram.ViewModels
 
             try
             {
-                var service = (IImageService)(_mainVm.ActiveSheet?.DockerService ?? _defaultDockerService);
-                await service.SaveImageAsync(imageRef, path, _mainVm.LifetimeToken);
+                await service.SaveImageAsync(imageRef, selectedImageId, path, _mainVm.LifetimeToken);
                 _dialogService.ShowInfo($"이미지를 저장했습니다.\n{path}", "Save Image");
             }
             catch (OperationCanceledException) when (_mainVm.LifetimeToken.IsCancellationRequested)
@@ -1323,68 +1403,65 @@ namespace DockerDiagram.ViewModels
                 }
             }
 
-            if (currentItem is DockerContainer currentContainer && latestItem is DockerContainer latestContainer)
+            switch (currentItem, latestItem)
             {
-                currentContainer.Image = latestContainer.Image;
-                currentContainer.ImageDigest = latestContainer.ImageDigest;
-                currentContainer.ObservedMounts = latestContainer.ObservedMounts;
-                currentContainer.ObservedNetworks = latestContainer.ObservedNetworks;
-                currentContainer.State = latestContainer.State;
-                currentContainer.Ports = latestContainer.Ports;
-                currentContainer.ComposeServiceName = latestContainer.ComposeServiceName;
-                currentContainer.ComposeContainerNumber = latestContainer.ComposeContainerNumber;
-                currentContainer.IsComposeOneOff = latestContainer.IsComposeOneOff;
-                currentContainer.IsSwarmService = latestContainer.IsSwarmService;
-                currentContainer.SwarmMode = latestContainer.SwarmMode;
-                currentContainer.SwarmDesiredReplicas = latestContainer.SwarmDesiredReplicas;
-                currentContainer.SwarmRunningReplicas = latestContainer.SwarmRunningReplicas;
-                currentContainer.IsKubernetesPod = latestContainer.IsKubernetesPod;
-                currentContainer.KubernetesKind = latestContainer.KubernetesKind;
-                currentContainer.KubernetesApiResource = latestContainer.KubernetesApiResource;
-                currentContainer.KubernetesApiVersion = latestContainer.KubernetesApiVersion;
-                currentContainer.KubernetesNamespace = latestContainer.KubernetesNamespace;
-                currentContainer.KubernetesNodeName = latestContainer.KubernetesNodeName;
-                currentContainer.KubernetesReady = latestContainer.KubernetesReady;
-                currentContainer.KubernetesRestarts = latestContainer.KubernetesRestarts;
-                currentContainer.KubernetesDesiredReplicas = latestContainer.KubernetesDesiredReplicas;
-                currentContainer.KubernetesReadyReplicas = latestContainer.KubernetesReadyReplicas;
-                currentContainer.KubernetesPodIp = latestContainer.KubernetesPodIp;
-                currentContainer.KubernetesRawJson = latestContainer.KubernetesRawJson;
-            }
-            else if (currentItem is DockerVolume currentVolume && latestItem is DockerVolume latestVolume)
-            {
-                currentVolume.Driver = latestVolume.Driver;
-            }
-            else if (currentItem is DockerNetworkGroup currentNetwork && latestItem is DockerNetworkGroup latestNetwork)
-            {
-                currentNetwork.Driver = latestNetwork.Driver;
-                currentNetwork.Scope = latestNetwork.Scope;
-                currentNetwork.Ingress = latestNetwork.Ingress;
-            }
-            else if (currentItem is DockerSwarmNode currentSwarmNode && latestItem is DockerSwarmNode latestSwarmNode)
-            {
-                currentSwarmNode.Hostname = latestSwarmNode.Hostname;
-                currentSwarmNode.Role = latestSwarmNode.Role;
-                currentSwarmNode.Availability = latestSwarmNode.Availability;
-                currentSwarmNode.Status = latestSwarmNode.Status;
-                currentSwarmNode.Address = latestSwarmNode.Address;
-                currentSwarmNode.ManagerStatus = latestSwarmNode.ManagerStatus;
-                currentSwarmNode.EngineVersion = latestSwarmNode.EngineVersion;
-            }
-            else if (currentItem is DockerKubernetesNode currentKubernetesNode && latestItem is DockerKubernetesNode latestKubernetesNode)
-            {
-                currentKubernetesNode.Role = latestKubernetesNode.Role;
-                currentKubernetesNode.Status = latestKubernetesNode.Status;
-                currentKubernetesNode.Version = latestKubernetesNode.Version;
-                currentKubernetesNode.InternalIp = latestKubernetesNode.InternalIp;
-                currentKubernetesNode.OsImage = latestKubernetesNode.OsImage;
-            }
-            else if (currentItem is DockerImage currentImage && latestItem is DockerImage latestImage)
-            {
-                currentImage.Id = latestImage.Id;
-                currentImage.Repository = latestImage.Repository;
-                currentImage.Tag = latestImage.Tag;
-                currentImage.Size = latestImage.Size;
+                case (DockerContainer currentContainer, DockerContainer latestContainer):
+                    currentContainer.Image = latestContainer.Image;
+                    currentContainer.ImageDigest = latestContainer.ImageDigest;
+                    currentContainer.ObservedMounts = latestContainer.ObservedMounts;
+                    currentContainer.ObservedNetworks = latestContainer.ObservedNetworks;
+                    currentContainer.State = latestContainer.State;
+                    currentContainer.Ports = latestContainer.Ports;
+                    currentContainer.ComposeServiceName = latestContainer.ComposeServiceName;
+                    currentContainer.ComposeContainerNumber = latestContainer.ComposeContainerNumber;
+                    currentContainer.IsComposeOneOff = latestContainer.IsComposeOneOff;
+                    currentContainer.IsSwarmService = latestContainer.IsSwarmService;
+                    currentContainer.SwarmMode = latestContainer.SwarmMode;
+                    currentContainer.SwarmDesiredReplicas = latestContainer.SwarmDesiredReplicas;
+                    currentContainer.SwarmRunningReplicas = latestContainer.SwarmRunningReplicas;
+                    currentContainer.IsKubernetesPod = latestContainer.IsKubernetesPod;
+                    currentContainer.KubernetesKind = latestContainer.KubernetesKind;
+                    currentContainer.KubernetesApiResource = latestContainer.KubernetesApiResource;
+                    currentContainer.KubernetesApiVersion = latestContainer.KubernetesApiVersion;
+                    currentContainer.KubernetesNamespace = latestContainer.KubernetesNamespace;
+                    currentContainer.KubernetesNodeName = latestContainer.KubernetesNodeName;
+                    currentContainer.KubernetesReady = latestContainer.KubernetesReady;
+                    currentContainer.KubernetesRestarts = latestContainer.KubernetesRestarts;
+                    currentContainer.KubernetesDesiredReplicas = latestContainer.KubernetesDesiredReplicas;
+                    currentContainer.KubernetesReadyReplicas = latestContainer.KubernetesReadyReplicas;
+                    currentContainer.KubernetesPodIp = latestContainer.KubernetesPodIp;
+                    currentContainer.KubernetesRawJson = latestContainer.KubernetesRawJson;
+                    break;
+                case (DockerVolume currentVolume, DockerVolume latestVolume):
+                    currentVolume.Driver = latestVolume.Driver;
+                    break;
+                case (DockerNetworkGroup currentNetwork, DockerNetworkGroup latestNetwork):
+                    currentNetwork.Driver = latestNetwork.Driver;
+                    currentNetwork.Scope = latestNetwork.Scope;
+                    currentNetwork.Ingress = latestNetwork.Ingress;
+                    break;
+                case (DockerSwarmNode currentSwarmNode, DockerSwarmNode latestSwarmNode):
+                    currentSwarmNode.Hostname = latestSwarmNode.Hostname;
+                    currentSwarmNode.Role = latestSwarmNode.Role;
+                    currentSwarmNode.Availability = latestSwarmNode.Availability;
+                    currentSwarmNode.Status = latestSwarmNode.Status;
+                    currentSwarmNode.Address = latestSwarmNode.Address;
+                    currentSwarmNode.ManagerStatus = latestSwarmNode.ManagerStatus;
+                    currentSwarmNode.EngineVersion = latestSwarmNode.EngineVersion;
+                    break;
+                case (DockerKubernetesNode currentKubernetesNode, DockerKubernetesNode latestKubernetesNode):
+                    currentKubernetesNode.Role = latestKubernetesNode.Role;
+                    currentKubernetesNode.Status = latestKubernetesNode.Status;
+                    currentKubernetesNode.Version = latestKubernetesNode.Version;
+                    currentKubernetesNode.InternalIp = latestKubernetesNode.InternalIp;
+                    currentKubernetesNode.OsImage = latestKubernetesNode.OsImage;
+                    break;
+                case (DockerImage currentImage, DockerImage latestImage):
+                    currentImage.Id = latestImage.Id;
+                    currentImage.Repository = latestImage.Repository;
+                    currentImage.Tag = latestImage.Tag;
+                    currentImage.Size = latestImage.Size;
+                    break;
             }
         }
     }

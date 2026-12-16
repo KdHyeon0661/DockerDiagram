@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Linq;
 using System.Windows;
 using DockerDiagram.ApplicationServices;
@@ -17,16 +19,66 @@ namespace DockerDiagram.ViewModels
 
     internal sealed class ConnectorCollection : ObservableCollection<ConnectorViewModel>
     {
+        private Dictionary<IConnectableItem, List<ConnectorViewModel>>? _byEndpoint;
+        private readonly ObservableCollection<ConnectorViewModel> _selected = [];
+        private readonly Dictionary<ConnectorViewModel, (DockerGroupConnections.DirectMount Mount, string Options)> _directMounts = [];
+        private int _observedMountUpdates;
+        internal bool TrackDirectMounts { get; set; } = true;
+
+        internal IDisposable UpdatingObservedMounts()
+        {
+            _observedMountUpdates++;
+            return new ObservedMountScope(this);
+        }
+
+        private sealed class ObservedMountScope(ConnectorCollection owner) : IDisposable
+        {
+            public void Dispose() => owner._observedMountUpdates--;
+        }
+
+        public ConnectorCollection() => Selected = new ReadOnlyObservableCollection<ConnectorViewModel>(_selected);
+
+        internal ReadOnlyObservableCollection<ConnectorViewModel> Selected { get; }
+
+        internal IReadOnlyList<ConnectorViewModel> ForEndpoint(IConnectableItem endpoint)
+        {
+            _byEndpoint ??= BuildEndpointIndex();
+            return _byEndpoint.TryGetValue(endpoint, out var connectors) ? connectors : [];
+        }
+
+        private Dictionary<IConnectableItem, List<ConnectorViewModel>> BuildEndpointIndex()
+        {
+            var index = new Dictionary<IConnectableItem, List<ConnectorViewModel>>(ReferenceEqualityComparer.Instance);
+            foreach (ConnectorViewModel connector in this)
+            {
+                Add(connector.Source, connector);
+                if (!ReferenceEquals(connector.Source, connector.Target))
+                    Add(connector.Target, connector);
+            }
+            return index;
+
+            void Add(IConnectableItem endpoint, ConnectorViewModel connector)
+            {
+                if (!index.TryGetValue(endpoint, out var connections))
+                    index.Add(endpoint, connections = []);
+                connections.Add(connector);
+            }
+        }
+
         protected override void InsertItem(int index, ConnectorViewModel item)
         {
             if (index < 0 || index > Count) throw new ArgumentOutOfRangeException(nameof(index));
-            item.Attach();
+            CheckReentrancy();
+            Attach(item);
+            _byEndpoint = null;
             base.InsertItem(index, item);
         }
 
         protected override void RemoveItem(int index)
         {
-            this[index].Detach();
+            CheckReentrancy();
+            Detach(this[index]);
+            _byEndpoint = null;
             base.RemoveItem(index);
         }
 
@@ -37,17 +89,137 @@ namespace DockerDiagram.ViewModels
             ConnectorViewModel previous = this[index];
             if (ReferenceEquals(previous, item)) return;
 
-            previous.Detach();
-            item.Attach();
+            CheckReentrancy();
+            Detach(previous);
+            Attach(item);
+            _byEndpoint = null;
             base.SetItem(index, item);
+        }
+
+        protected override void MoveItem(int oldIndex, int newIndex)
+        {
+            _byEndpoint = null;
+            base.MoveItem(oldIndex, newIndex);
         }
 
         protected override void ClearItems()
         {
+            CheckReentrancy();
             foreach (ConnectorViewModel connector in this)
-                connector.Detach();
+                Detach(connector);
+            _byEndpoint = null;
             base.ClearItems();
         }
+
+        private void Attach(ConnectorViewModel connector)
+        {
+            connector.Attach();
+            connector.EndpointsChanged += InvalidateEndpointIndex;
+            connector.PropertyChanged += ConnectorPropertyChanged;
+            connector.OnModified += ConnectorModified;
+            if (TrackDirectMounts && DockerGroupConnections.TryGetDirectMount(connector, out var mount))
+                _directMounts[connector] = (mount, connector.MountOptions);
+        }
+
+        private void Detach(ConnectorViewModel connector)
+        {
+            connector.EndpointsChanged -= InvalidateEndpointIndex;
+            connector.PropertyChanged -= ConnectorPropertyChanged;
+            connector.OnModified -= ConnectorModified;
+            connector.Detach();
+        }
+
+        protected override void OnCollectionChanged(NotifyCollectionChangedEventArgs args)
+        {
+            if (args.Action == NotifyCollectionChangedAction.Reset)
+            {
+                _selected.Clear();
+                foreach (ConnectorViewModel connector in _directMounts.Keys.ToArray())
+                    ForgetDirectMount(connector);
+            }
+            else
+            {
+                if (args.OldItems != null)
+                {
+                    foreach (ConnectorViewModel connector in args.OldItems)
+                    {
+                        // Moving a link within the collection keeps its mount association.
+                        if (args.Action != NotifyCollectionChangedAction.Move)
+                            ForgetDirectMount(connector);
+                        _selected.Remove(connector);
+                    }
+                }
+                if (args.NewItems != null)
+                {
+                    foreach (ConnectorViewModel connector in args.NewItems)
+                        UpdateSelected(connector);
+                }
+            }
+            base.OnCollectionChanged(args);
+        }
+
+        private void ConnectorModified(object? sender, EventArgs args)
+        {
+            if (!TrackDirectMounts || sender is not ConnectorViewModel connector)
+                return;
+
+            bool hasCurrent = DockerGroupConnections.TryGetDirectMount(connector, out var current);
+            if (_directMounts.TryGetValue(connector, out var previous) &&
+                (!hasCurrent || !ReferenceEquals(previous.Mount.Container, current.Container) ||
+                 !DockerGroupConnections.SameMountLocation(previous.Mount.Spec, current.Spec) ||
+                 previous.Options != connector.MountOptions))
+            {
+                ForgetDirectMount(connector);
+            }
+
+            if (hasCurrent)
+                _directMounts[connector] = (current, connector.MountOptions);
+        }
+
+        private void ForgetDirectMount(ConnectorViewModel connector)
+        {
+            if (!_directMounts.Remove(connector, out var entry) || _observedMountUpdates != 0 || !TrackDirectMounts)
+                return;
+
+            var previous = entry.Mount;
+            if (ForEndpoint(previous.Container).Any(other =>
+                    !ReferenceEquals(other, connector) && DockerGroupConnections.TryGetDirectMount(other, out var current) &&
+                    DockerGroupConnections.SameMountLocation(previous.Spec, current.Spec)))
+                return;
+
+            if (previous.Container.MountSpecifications.Any(mount =>
+                    DockerGroupConnections.MatchesSavedMount(previous, mount)))
+            {
+                previous.Container.SetMountSpecifications(previous.Container.MountSpecifications.Where(mount =>
+                    !DockerGroupConnections.MatchesSavedMount(previous, mount)));
+            }
+        }
+
+        private void ConnectorPropertyChanged(object? sender, PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == nameof(ConnectorViewModel.IsSelected) && sender is ConnectorViewModel connector)
+                UpdateSelected(connector);
+        }
+
+        private void UpdateSelected(ConnectorViewModel connector)
+        {
+            if (!connector.IsSelected)
+            {
+                _selected.Remove(connector);
+                return;
+            }
+
+            if (_selected.Contains(connector)) return;
+            int connectorIndex = IndexOf(connector);
+            if (connectorIndex < 0) return;
+
+            int selectedIndex = 0;
+            while (selectedIndex < _selected.Count && IndexOf(_selected[selectedIndex]) < connectorIndex)
+                selectedIndex++;
+            _selected.Insert(selectedIndex, connector);
+        }
+
+        private void InvalidateEndpointIndex(object? sender, EventArgs args) => _byEndpoint = null;
     }
 
     /// <summary>
@@ -113,14 +285,8 @@ namespace DockerDiagram.ViewModels
             if (_layoutUpdateDepth > 0 || !changed)
                 return;
 
-            foreach (ConnectorViewModel connector in Connectors)
-            {
-                if (ReferenceEquals(connector.Source, item) ||
-                    ReferenceEquals(connector.Target, item))
-                {
-                    connector.RefreshRoute();
-                }
-            }
+            foreach (ConnectorViewModel connector in _connectors.ForEndpoint(item))
+                connector.RefreshRoute();
         }
 
         internal void ApplyInteractivePositions(IEnumerable<CanvasPositionUpdate> updates)
@@ -148,14 +314,14 @@ namespace DockerDiagram.ViewModels
             if (_layoutUpdateDepth > 0 || changedItems.Count == 0)
                 return;
 
-            foreach (ConnectorViewModel connector in Connectors)
+            var routed = new HashSet<ConnectorViewModel>(ReferenceEqualityComparer.Instance);
+            foreach (ConnectableItemViewModel item in changedItems)
             {
-                bool sourceMoved = connector.Source is ConnectableItemViewModel source &&
-                                   changedItems.Contains(source);
-                bool targetMoved = connector.Target is ConnectableItemViewModel target &&
-                                   changedItems.Contains(target);
-                if (sourceMoved || targetMoved)
-                    connector.RefreshRoute();
+                foreach (ConnectorViewModel connector in _connectors.ForEndpoint(item))
+                {
+                    if (routed.Add(connector))
+                        connector.RefreshRoute();
+                }
             }
         }
 
@@ -301,6 +467,11 @@ namespace DockerDiagram.ViewModels
         public bool ShowSyncToggleAction => SupportsDockerSynchronization;
         public bool ShowPendingSynchronizationAction =>
             SupportsDockerSynchronization && IsPendingSynchronization;
+        public bool CanReviewDockerSynchronization =>
+            SupportsDockerSynchronization && IsSyncEnabled && !IsRuntimeUnavailable &&
+            SyncCondition != SheetSyncCondition.Applying;
+        public bool ShowDockerSynchronizationReview =>
+            CanReviewDockerSynchronization && (HasPendingSyncChanges || HasSynchronizationProblems);
         public bool ShowRetrySynchronizationAction =>
             SupportsDockerSynchronization && HasSynchronizationProblems;
         public bool ShowSynchronizedAction =>
@@ -368,10 +539,6 @@ namespace DockerDiagram.ViewModels
         public string SyncStatusSymbol => IsSyncEnabled ? "↔" : "×";
         public string SyncStatusShortText => IsSyncEnabled ? "동기" : "비동기";
 
-        public string LocalDeleteActionText => SupportsDockerSynchronization && IsSyncEnabled
-            ? "시트 삭제"
-            : "삭제";
-
         public ConnectionProfile Profile { get; set; } // 현재 시트가 연결된 도커 접속 정보
         public IDockerService DockerService { get; set; } // 도커 엔진 통신 서비스
         internal Action<ResidualCleanupOperation>? ResidualCleanupRequested { get; set; }
@@ -381,6 +548,7 @@ namespace DockerDiagram.ViewModels
             set
             {
                 if (!SetProperty(ref _runtimeKind, value)) return;
+                _connectors.TrackDirectMounts = value == RuntimeKind.DockerEngine;
                 OnPropertyChanged(nameof(RuntimeLabel));
                 OnPropertyChanged(nameof(RuntimeConnectionToolTip));
                 OnPropertyChanged(nameof(SupportsDockerSynchronization));
@@ -390,7 +558,6 @@ namespace DockerDiagram.ViewModels
                 OnPropertyChanged(nameof(ShowRetrySynchronizationAction));
                 OnPropertyChanged(nameof(ShowSynchronizedAction));
                 OnPropertyChanged(nameof(ShowCleanupDockerResourcesAction));
-                OnPropertyChanged(nameof(LocalDeleteActionText));
             }
         } // 현재 시트의 런타임 모델
         public string RuntimeLabel => RuntimeKind switch
@@ -402,14 +569,26 @@ namespace DockerDiagram.ViewModels
         };
         public string RuntimeConnectionToolTip => $"{RuntimeLabel} 연결 상태";
         public string ComposeRawYaml { get; set; } = string.Empty; // Compose import 원본 보존용
+        public string ComposeSourceDirectory { get; set; } = string.Empty;
 
         internal void ReportResidualCleanup(ResidualCleanupOperation operation) =>
             ResidualCleanupRequested?.Invoke(operation);
+        private long _runtimeDisconnectionRevision;
+
+        internal Func<bool> CaptureDockerDesignEdit()
+        {
+            long revision = _runtimeDisconnectionRevision;
+            bool wasOffline = IsRuntimeUnavailable;
+            return () => wasOffline || _runtimeDisconnectionRevision != revision;
+        }
+
         public bool IsRuntimeUnavailable
         {
             get => _isRuntimeUnavailable;
             set
             {
+                if (value && !_isRuntimeUnavailable)
+                    _runtimeDisconnectionRevision++;
                 if (SetProperty(ref _isRuntimeUnavailable, value))
                 {
                     OnPropertyChanged(nameof(IsRuntimeAvailable));
@@ -429,7 +608,10 @@ namespace DockerDiagram.ViewModels
 
         #region Map Data (Collections)
         public ObservableCollection<NodeViewModel> Nodes { get; set; } = []; // 도화지 위의 모든 노드(컨테이너, 볼륨 등)
-        public ObservableCollection<ConnectorViewModel> Connectors { get; } = new ConnectorCollection(); // 노드들을 연결하는 모든 선
+        private readonly ConnectorCollection _connectors = new();
+        public ObservableCollection<ConnectorViewModel> Connectors => _connectors; // 노드들을 연결하는 모든 선
+        public ReadOnlyObservableCollection<ConnectorViewModel> SelectedConnectors => _connectors.Selected;
+        internal IReadOnlyList<ConnectorViewModel> ConnectorsFor(IConnectableItem item) => _connectors.ForEndpoint(item);
         public ObservableCollection<GroupViewModel> Groups { get; set; } = []; // 노드들을 묶는 모든 그룹(네트워크 등)
         public ObservableCollection<DiagramResourceBinding> ResourceBindings { get; } = [];
         public ObservableCollection<DiagramSyncIssue> SyncIssues { get; } = [];
@@ -464,7 +646,6 @@ namespace DockerDiagram.ViewModels
             OnPropertyChanged(nameof(SyncToggleActionText));
             OnPropertyChanged(nameof(SyncStatusSymbol));
             OnPropertyChanged(nameof(SyncStatusShortText));
-            OnPropertyChanged(nameof(LocalDeleteActionText));
             SynchronizationModified?.Invoke(this, EventArgs.Empty);
         }
 
@@ -474,6 +655,8 @@ namespace DockerDiagram.ViewModels
             OnPropertyChanged(nameof(IsPendingSynchronization));
             OnPropertyChanged(nameof(IsSynchronizedSheet));
             OnPropertyChanged(nameof(ShowPendingSynchronizationAction));
+            OnPropertyChanged(nameof(CanReviewDockerSynchronization));
+            OnPropertyChanged(nameof(ShowDockerSynchronizationReview));
             OnPropertyChanged(nameof(ShowSynchronizedAction));
             OnPropertyChanged(nameof(SyncDisplayState));
             OnPropertyChanged(nameof(SyncDisplayText));
@@ -523,6 +706,7 @@ namespace DockerDiagram.ViewModels
         public double ViewportCenterX { get => _viewportCenterX; set => _viewportCenterX = value; }
         public double ViewportCenterY { get => _viewportCenterY; set => _viewportCenterY = value; }
         public bool IsViewportInitialized { get; set; } // 실행 중 최초 화면 위치 복원 여부이며 파일에는 저장하지 않음
+        internal bool FitItemsOnFirstView { get; set; }
 
         public bool CaptureViewportCenter(double viewportWidth, double viewportHeight)
         {
@@ -669,10 +853,26 @@ namespace DockerDiagram.ViewModels
             _synchronizationTracker.Start();
         }
 
-        internal void PrepareCurrentDesignForSynchronization()
+        internal void MarkSwarmTopologyChanged(NodeViewModel service)
+        {
+            service.IsSwarmDiagramDirty = true;
+            StartSynchronizationTracking();
+            _synchronizationTracker!.MarkSwarmTopologyChanged(service);
+        }
+
+        internal DiagramSynchronizationTracker.Preparation BuildSynchronizationPreparation()
         {
             StartSynchronizationTracking();
-            _synchronizationTracker!.PrepareCurrentDesign();
+            return _synchronizationTracker!.BuildPreparation();
+        }
+
+        internal void ApplySynchronizationPreparation(DiagramSynchronizationTracker.Preparation preparation) =>
+            _synchronizationTracker!.ApplyPreparation(preparation);
+
+        internal void PrepareCurrentDesignForSynchronization()
+        {
+            if (IsSyncEnabled)
+                ApplySynchronizationPreparation(BuildSynchronizationPreparation());
         }
 
         internal IDisposable SuppressSynchronizationTracking()
@@ -702,11 +902,11 @@ namespace DockerDiagram.ViewModels
                 return;
 
             SyncCondition = SheetSyncCondition.Dirty;
-            if (DesiredRevision < long.MaxValue)
-                DesiredRevision++;
-            if (DesiredRevision <= AppliedRevision && AppliedRevision < long.MaxValue)
-                DesiredRevision = AppliedRevision + 1;
+            DesiredRevision = NextDesiredRevision;
         }
+
+        internal long NextDesiredRevision =>
+            Math.Min(Math.Max(DesiredRevision, AppliedRevision), long.MaxValue - 1) + 1;
 
         internal void RecordOfflineDesignChange(string bindingId)
         {
@@ -837,6 +1037,7 @@ namespace DockerDiagram.ViewModels
                 nodeVm.StatusColor = "#E67E22";
                 nodeVm.ContainerId = "";
                 nodeVm.DockerVolumeName = volume.Name;
+                nodeVm.VolumeRuntimeVersion = volume.RuntimeVersion;
                 nodeVm.Driver = string.IsNullOrWhiteSpace(volume.Driver) ? "local" : volume.Driver;
                 nodeVm.ImageName = nodeVm.Driver;
                 nodeVm.VolumeLabels = new Dictionary<string, string>(volume.Labels, StringComparer.OrdinalIgnoreCase);
@@ -887,6 +1088,7 @@ namespace DockerDiagram.ViewModels
             if (container.Type != NodeType.Container || container.IsSwarmService || container.IsKubernetesResource)
                 return;
 
+            using IDisposable observedUpdate = _connectors.UpdatingObservedMounts();
             List<ContainerMountSpec> allMounts = mounts?.Select(mount => mount.Clone()).ToList() ?? [];
             container.SetMountSpecifications(allMounts);
             List<ContainerMountSpec> diagramMounts = allMounts
@@ -900,15 +1102,17 @@ namespace DockerDiagram.ViewModels
                 .Where(connector => GetStorageNode(connector, container)?.Type is NodeType.Volume or NodeType.HostPath)
                 .ToList();
 
+            var retainedMounts = new HashSet<(NodeViewModel Storage, string? Target)>();
             foreach (ConnectorViewModel connector in existing)
             {
                 NodeViewModel? storage = GetStorageNode(connector, container);
                 if (storage == null) continue;
-                bool stillExists = diagramMounts.Any(mount =>
+                string? mountPath = connector.MountPath;
+                bool stillExists = mountPath != null && diagramMounts.Any(mount =>
                     mount.Kind == (storage.Type == NodeType.HostPath ? MountKind.Bind : MountKind.Volume) &&
-                    string.Equals(mount.Target, connector.MountPath, StringComparison.Ordinal) &&
+                    ContainerMountParser.MountTargetsEqual(mount.Target, mountPath) &&
                     StorageSourceEquals(storage, mount.Source));
-                if (!stillExists)
+                if (!stillExists || !retainedMounts.Add((storage, ContainerMountParser.MountTargetKey(mountPath!))))
                     Connectors.Remove(connector);
             }
 
@@ -936,7 +1140,7 @@ namespace DockerDiagram.ViewModels
                     candidate.RelationType == RelationType.VolumeMount &&
                     ((ReferenceEquals(candidate.Source, container) && ReferenceEquals(candidate.Target, storage)) ||
                      (ReferenceEquals(candidate.Target, container) && ReferenceEquals(candidate.Source, storage))) &&
-                    string.Equals(candidate.MountPath, mount.Target, StringComparison.Ordinal));
+                    candidate.MountPath != null && ContainerMountParser.MountTargetsEqual(candidate.MountPath, mount.Target));
                 if (connector == null)
                 {
                     bool storageIsLeft = existingStorageOnly && storage.CenterX < container.CenterX;
@@ -1132,6 +1336,7 @@ namespace DockerDiagram.ViewModels
             Groups.Clear();
             ClearNodes();
             ComposeRawYaml = string.Empty;
+            ComposeSourceDirectory = string.Empty;
         }
 
         public void Dispose()
@@ -1207,7 +1412,6 @@ namespace DockerDiagram.ViewModels
                 bounds.X, bounds.Y, bounds.Width, bounds.Height,
                 DockerService, _dialogService, network.Name, GroupType.Network)
             {
-                Id = network.Id,
                 Driver = network.Driver,
                 ComposeNetworkName = network.Name,
                 ComposeProjectIdentity = network.IsComposeManaged
@@ -1254,12 +1458,14 @@ namespace DockerDiagram.ViewModels
         /// <summary>
         /// 도화지 위의 노드 좌표를 다시 계산하여, 특정 그룹 영역 안에 들어온 노드는 편입시키고 나간 노드는 제외시킵니다.
         /// </summary>
-        public async Task RefreshGroupContainmentAsync(GroupViewModel group)
+        public async Task RefreshGroupContainmentAsync(GroupViewModel group, bool preserveLayoutAttachments = false)
         {
             Rect groupRect = new Rect(group.X, group.Y, group.Width, group.Height);
 
-            foreach (var node in Nodes)
+            foreach (var node in Nodes.ToArray())
             {
+                if (preserveLayoutAttachments && group.IsLayoutAttached(node) && !group.ContainedNodes.Contains(node))
+                    continue;
                 Point nodeCenter = new Point(node.X + node.Width / 2, node.Y + node.Height / 2);
 
                 if (groupRect.Contains(nodeCenter))

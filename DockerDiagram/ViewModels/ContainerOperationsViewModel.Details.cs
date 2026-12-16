@@ -13,9 +13,17 @@ namespace DockerDiagram.ViewModels
 {
     public sealed partial class ContainerOperationsViewModel
     {
-        public async Task RefreshDetailsAsync(
+        public Task RefreshDetailsAsync(
             bool refreshMonitoring = true,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            bool captureAppliedConfiguration = false) =>
+            RefreshDetailsAsync(null, refreshMonitoring, cancellationToken, captureAppliedConfiguration);
+
+        internal async Task RefreshDetailsAsync(
+            DockerRuntimeInventory? observed,
+            bool refreshMonitoring,
+            CancellationToken cancellationToken = default,
+            bool captureAppliedConfiguration = false)
         {
             if (string.IsNullOrWhiteSpace(_node.ContainerId))
             {
@@ -25,12 +33,33 @@ namespace DockerDiagram.ViewModels
                 return;
             }
 
-            var info = await _containerService.InspectContainerAsync(
-                _node.ContainerId,
-                cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            string containerId = _node.ContainerId;
+            SheetViewModel? sheetAtStart = _node.ParentSheet;
+            long? revisionAtStart = sheetAtStart?.RuntimeMutationRevision;
+            var info = observed?.GetObservedInspection(_containerService, containerId) ??
+                await _containerService.InspectContainerAsync(containerId, cancellationToken);
+            if (observed != null &&
+                (!ReferenceEquals(_node.ParentSheet, sheetAtStart) || _node.ContainerId != containerId))
+                return;
+            if (_node.ParentSheet?.RuntimeMutationRevision != revisionAtStart) observed = null;
             _node.SetDockerConnection(true);
             bool preserveLocalDesign = _node.ParentSheet != null &&
                 _node.ResourceOwnership == DiagramResourceOwnership.Managed;
+
+            if (captureAppliedConfiguration && _node.ParentSheet is { } ownerSheet)
+            {
+                _node.SetMountSpecifications(DockerGroupConnections.OrdinaryObservedMounts(ownerSheet, _node,
+                    ContainerMountMapper.FromInspect(info.Mounts, info.HostConfig?.Mounts)));
+                var binding = ownerSheet.ResourceBindings.FirstOrDefault(item => item.BindingId == _node.SyncBindingId);
+                if (binding != null)
+                {
+                    binding.LastObservedRuntimeVersionToken = DiagramSynchronizationPlanner.CreateContainerRuntimeVersion(info);
+                    binding.LastAppliedFingerprint = DiagramSynchronizationPlanner.CreateContainerFingerprint(
+                        info.Name?.TrimStart('/'),
+                        ContainerReplacementRecovery.GetDesignImage(info.Config?.Image, info.Config?.Labels));
+                }
+            }
 
             string inspectedName = info.Name?.TrimStart('/') ?? string.Empty;
             if (!preserveLocalDesign && !string.IsNullOrWhiteSpace(inspectedName))
@@ -88,8 +117,9 @@ namespace DockerDiagram.ViewModels
                     Array.Empty<KeyValuePair<string, Docker.DotNet.Models.EndpointSettings>>());
             try
             {
+                bool readStillCurrent = _node.ParentSheet?.RuntimeMutationRevision == revisionAtStart;
                 await _node.Network.RefreshAvailableNetworksAsync(
-                    cancellationToken: cancellationToken);
+                    readStillCurrent ? observed : null, force: false, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -228,12 +258,14 @@ namespace DockerDiagram.ViewModels
 
         private void UpdateRestartPolicy(Docker.DotNet.Models.ContainerInspectResponse info)
         {
-            if (info.HostConfig?.RestartPolicy == null) return;
+            if (info.HostConfig?.RestartPolicy is not { } restart) return;
 
-            string policy = info.HostConfig.RestartPolicy.Name.ToString().ToLowerInvariant();
+            string policy = restart.Name.ToString().ToLowerInvariant();
             _node.RestartPolicy = policy switch
             {
                 "unlessstopped" => "unless-stopped",
+                "onfailure" when restart.MaximumRetryCount > 0 =>
+                    "on-failure:" + restart.MaximumRetryCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 "onfailure" => "on-failure",
                 _ => policy
             };
@@ -242,11 +274,11 @@ namespace DockerDiagram.ViewModels
         private void UpdateEnvironmentVariables(IList<string>? values)
         {
             var environmentVariables = values?.ToList() ?? [];
-            _node.EnvironmentVariables = environmentVariables;
+            if (!_node.EnvironmentVariables.SequenceEqual(environmentVariables))
+                _node.EnvironmentVariables = environmentVariables;
             if (HasPendingConfigurationChanges) return;
 
-            EnvironmentItems.Clear();
-
+            var rows = new List<EnvironmentVariableDisplayItem>(environmentVariables.Count);
             foreach (var entry in environmentVariables)
             {
                 int separator = entry.IndexOf('=');
@@ -256,19 +288,28 @@ namespace DockerDiagram.ViewModels
                     Value = separator >= 0 ? entry[(separator + 1)..] : string.Empty
                 };
                 item.Changed = MarkConfigurationDirty;
-                EnvironmentItems.Add(item);
+                rows.Add(item);
             }
+
+            ObservableCollectionUpdates.Update(EnvironmentItems, rows, SameEnvironmentItem);
         }
+
+        private static bool SameEnvironmentItem(EnvironmentVariableDisplayItem left, EnvironmentVariableDisplayItem right) =>
+            left.Key == right.Key && left.Value == right.Value;
 
         private void UpdateGeneralConfiguration(Docker.DotNet.Models.ContainerInspectResponse info)
         {
-            GeneralConfigurationItems.Clear();
-            LabelItems.Clear();
             var config = info.Config;
             var host = info.HostConfig;
-            if (config == null) return;
+            if (config == null)
+            {
+                ObservableCollectionUpdates.Update(GeneralConfigurationItems, []);
+                ObservableCollectionUpdates.Update(LabelItems, []);
+                return;
+            }
 
-            void Add(string name, string? value) => GeneralConfigurationItems.Add(
+            var settings = new List<ConfigurationDisplayItem>();
+            void Add(string name, string? value) => settings.Add(
                 new ConfigurationDisplayItem
                 {
                     Name = name,
@@ -293,14 +334,15 @@ namespace DockerDiagram.ViewModels
             Add("DNS", host?.DNS == null ? null : string.Join(", ", host.DNS));
             Add("종료 신호", config.StopSignal);
 
-            foreach (var pair in config.Labels ?? new Dictionary<string, string>())
+            var labels = config.Labels?.Select(pair => new EnvironmentVariableDisplayItem
             {
-                LabelItems.Add(new EnvironmentVariableDisplayItem
-                {
-                    Key = pair.Key,
-                    Value = pair.Value
-                });
-            }
+                Key = pair.Key,
+                Value = pair.Value
+            }).ToArray() ?? [];
+
+            ObservableCollectionUpdates.Update(GeneralConfigurationItems, settings,
+                (left, right) => left.Name == right.Name && left.Value == right.Value);
+            ObservableCollectionUpdates.Update(LabelItems, labels, SameEnvironmentItem);
         }
 
         private void UpdatePortBindings(Docker.DotNet.Models.ContainerInspectResponse info)
@@ -311,10 +353,10 @@ namespace DockerDiagram.ViewModels
             var livePortBindings = info.NetworkSettings?.Ports ?? info.HostConfig?.PortBindings;
             if (livePortBindings == null)
             {
-                _node.PortBindings = nodePortBindings;
+                if (_node.PortBindings.Count != 0) _node.PortBindings = nodePortBindings;
                 _node.PortInfo = string.Empty;
                 if (!HasPendingConfigurationChanges)
-                    PortItems.Clear();
+                    ObservableCollectionUpdates.Update(PortItems, []);
                 return;
             }
 
@@ -348,32 +390,54 @@ namespace DockerDiagram.ViewModels
                             : $"{hostBinding.HostIP}:";
                         portSummaries.Add(
                             $"{hostIpPrefix}{hostBinding.HostPort}->{containerPort}/{protocol}");
-                    }
-
-                    if (!string.IsNullOrEmpty(hostBinding.HostPort))
-                    {
                         draftItems.Add(new PortBindingDisplayItem
                         {
                             HostIp = string.IsNullOrWhiteSpace(hostBinding.HostIP) ? "0.0.0.0" : hostBinding.HostIP,
                             HostPort = hostBinding.HostPort,
                             ContainerPort = containerPort,
-                            Protocol = protocol
+                            Protocol = protocol,
+                            Changed = MarkConfigurationDirty
                         });
                     }
                 }
             }
 
-            _node.PortBindings = nodePortBindings;
+            if (!_node.PortBindings.SequenceEqual(nodePortBindings))
+                _node.PortBindings = nodePortBindings;
             _node.PortInfo = string.Join(", ", portSummaries.Distinct(StringComparer.OrdinalIgnoreCase));
             if (!HasPendingConfigurationChanges)
+                ObservableCollectionUpdates.Update(PortItems, draftItems, (left, right) =>
+                    left.HostIp == right.HostIp && left.HostPort == right.HostPort &&
+                    left.ContainerPort == right.ContainerPort && left.Protocol == right.Protocol);
+        }
+
+        private void UpdateMountRows(IReadOnlyList<ContainerMountSpec> specifications)
+        {
+            var namedItems = new List<MountDisplayItem>();
+            var bindItems = new List<MountDisplayItem>();
+            var tmpfsItems = new List<MountDisplayItem>();
+
+            foreach (ContainerMountSpec mount in specifications)
             {
-                PortItems.Clear();
-                foreach (var item in draftItems)
+                var item = MountDisplayItem.FromSpec(mount);
+                item.Changed = MarkStorageDirty;
+                switch (mount.Kind)
                 {
-                    item.Changed = MarkConfigurationDirty;
-                    PortItems.Add(item);
+                    case MountKind.Volume: namedItems.Add(item); break;
+                    case MountKind.Bind: bindItems.Add(item); break;
+                    case MountKind.Tmpfs: tmpfsItems.Add(item); break;
                 }
             }
+
+            ObservableCollectionUpdates.Update(NamedVolumeItems, namedItems, SameMount);
+            ObservableCollectionUpdates.Update(BindMountItems, bindItems, SameMount);
+            ObservableCollectionUpdates.Update(TmpfsMountItems, tmpfsItems, SameMount);
+
+            static bool SameMount(MountDisplayItem left, MountDisplayItem right) =>
+                left.Kind == right.Kind && left.Source == right.Source && left.Target == right.Target &&
+                left.Mode == right.Mode && left.BindPropagation == right.BindPropagation &&
+                left.VolumeNoCopy == right.VolumeNoCopy && left.TmpfsSizeBytes == right.TmpfsSizeBytes &&
+                left.TmpfsMode == right.TmpfsMode;
         }
 
         private void UpdateMounts(
@@ -382,53 +446,8 @@ namespace DockerDiagram.ViewModels
         {
             _cachedMounts = mounts?.ToList() ?? [];
             List<ContainerMountSpec> specifications = ContainerMountMapper.FromInspect(_cachedMounts, configuredMounts);
-            var namedItems = new List<MountDisplayItem>();
-            var bindItems = new List<MountDisplayItem>();
-            var tmpfsItems = new List<MountDisplayItem>();
-
-            foreach (ContainerMountSpec mount in specifications)
-            {
-                var item = new MountDisplayItem
-                {
-                    Kind = mount.Kind,
-                    Source = mount.Source,
-                    Target = mount.Target,
-                    Mode = mount.ReadOnly ? "ro" : "rw",
-                    BindPropagation = mount.BindPropagation,
-                    VolumeNoCopy = mount.VolumeNoCopy,
-                    TmpfsSizeBytes = mount.TmpfsSizeBytes,
-                    TmpfsMode = Convert.ToString(mount.TmpfsMode, 8)
-                };
-
-                if (mount.Kind == MountKind.Volume)
-                    namedItems.Add(item);
-                else if (mount.Kind == MountKind.Bind)
-                    bindItems.Add(item);
-                else if (mount.Kind == MountKind.Tmpfs)
-                    tmpfsItems.Add(item);
-            }
-
             if (!HasPendingStorageChanges)
-            {
-                NamedVolumeItems.Clear();
-                BindMountItems.Clear();
-                TmpfsMountItems.Clear();
-                foreach (var item in namedItems)
-                {
-                    item.Changed = MarkStorageDirty;
-                    NamedVolumeItems.Add(item);
-                }
-                foreach (var item in bindItems)
-                {
-                    item.Changed = MarkStorageDirty;
-                    BindMountItems.Add(item);
-                }
-                foreach (var item in tmpfsItems)
-                {
-                    item.Changed = MarkStorageDirty;
-                    TmpfsMountItems.Add(item);
-                }
-            }
+                UpdateMountRows(specifications);
 
             if (_node.ParentSheet is { } sheet)
             {
@@ -442,7 +461,7 @@ namespace DockerDiagram.ViewModels
                         var knownVolumes = _node.MountSpecifications.Where(mount => mount.Kind == MountKind.Volume)
                             .Select(mount => specifications.FirstOrDefault(inspected =>
                                 inspected.Kind == MountKind.Volume && inspected.Target == mount.Target &&
-                                string.Equals(inspected.Source, mount.Source, StringComparison.OrdinalIgnoreCase)) ?? mount);
+                                string.Equals(inspected.Source, mount.Source, StringComparison.Ordinal)) ?? mount);
                         sheet.SynchronizeContainerMounts(_node,
                             knownVolumes.Concat(specifications.Where(mount => mount.Kind != MountKind.Volume)),
                             existingStorageOnly: true, allowHostPathCreation: true);

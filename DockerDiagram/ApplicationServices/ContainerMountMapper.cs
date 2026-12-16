@@ -19,7 +19,7 @@ namespace DockerDiagram.ApplicationServices
                 string target = actual.Destination ?? string.Empty;
                 Mount? options = configured.FirstOrDefault(candidate =>
                     ParseKind(candidate.Type) == kind &&
-                    string.Equals(candidate.Target, target, StringComparison.Ordinal));
+                    candidate.Target != null && ContainerMountParser.MountTargetsEqual(candidate.Target, target));
                 string source = kind == MountKind.Volume
                     ? string.IsNullOrWhiteSpace(actual.Name) ? options?.Source ?? string.Empty : actual.Name
                     : actual.Source ?? string.Empty;
@@ -30,8 +30,10 @@ namespace DockerDiagram.ApplicationServices
                     Source = source,
                     Target = target,
                     ReadOnly = !actual.RW,
-                    BindPropagation = options?.BindOptions?.Propagation ?? "rprivate",
-                    VolumeNoCopy = options?.VolumeOptions?.NoCopy == true,
+                    BindPropagation = options?.BindOptions?.Propagation ??
+                        (kind == MountKind.Bind && !string.IsNullOrWhiteSpace(actual.Propagation) ? actual.Propagation : "rprivate"),
+                    VolumeNoCopy = options?.VolumeOptions?.NoCopy == true ||
+                        (kind == MountKind.Volume && actual.Mode?.Split(',').Contains("nocopy", StringComparer.Ordinal) == true),
                     TmpfsSizeBytes = options?.TmpfsOptions?.SizeBytes ?? 0,
                     TmpfsMode = options?.TmpfsOptions?.Mode ?? Convert.ToUInt32("1777", 8)
                 });
@@ -46,5 +48,19 @@ namespace DockerDiagram.ApplicationServices
             "tmpfs" => MountKind.Tmpfs,
             _ => null
         };
+
+        internal static List<ContainerMountSpec> InspectMounts(ContainerInspectResponse inspect)
+        {
+            List<ContainerMountSpec> mounts = FromInspect(inspect.Mounts, inspect.HostConfig?.Mounts);
+            IEnumerable<string> configuredTargets = (inspect.HostConfig?.Tmpfs?.Keys ?? [])
+                .Concat((inspect.HostConfig?.Mounts ?? []).Select(mount => mount.Target))
+                .Concat((inspect.Mounts ?? []).Select(mount => mount.Destination));
+            foreach (string target in configuredTargets.Where(target => !string.IsNullOrWhiteSpace(target)))
+            {
+                if (!mounts.Any(mount => ContainerMountParser.MountTargetsEqual(mount.Target, target)))
+                    mounts.Add(new ContainerMountSpec { Kind = MountKind.Tmpfs, Target = target });
+            }
+            return mounts;
+        }
     }
 }

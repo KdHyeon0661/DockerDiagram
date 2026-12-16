@@ -53,7 +53,7 @@ namespace DockerDiagram.Infrastructure
         }
 
         /// <summary>
-        /// Windows 설치 정보에 등록된 Docker Desktop을 실행하고,
+        /// 현재 PC에 설치된 Docker Desktop을 실행하고,
         /// 도커 엔진과 통신이 가능해질 때까지 대기합니다.
         /// </summary>
         public static async Task StartDockerAsync(
@@ -87,9 +87,9 @@ namespace DockerDiagram.Infrastructure
                     stopwatch.Elapsed,
                     "Docker Desktop 실행 파일을 찾는 중입니다."));
 
-                string dockerPath = GetRegisteredDockerExecutablePath()
+                string dockerPath = FindDockerDesktopExecutable()
                     ?? throw new FileNotFoundException(
-                        "Windows 설치 정보에 등록된 Docker Desktop 실행 파일을 찾을 수 없습니다.");
+                        "Windows 설치 정보와 기본 설치 경로에서 Docker Desktop 실행 파일을 찾을 수 없습니다.");
 
                 launchedProcess = Process.Start(new ProcessStartInfo
                 {
@@ -183,6 +183,33 @@ namespace DockerDiagram.Infrastructure
             }
         }
 
+        internal static string? FindDockerDesktopExecutable()
+        {
+            if (GetRegisteredDockerExecutablePath() is { } registeredPath)
+                return registeredPath;
+
+            (string? Root, string InstallDirectory)[] locations =
+            [
+                (Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Programs\DockerDesktop"),
+                // LocalApplicationData가 리디렉션된 환경에서도 실제 사용자 프로필의 설치를 확인합니다.
+                (Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @"AppData\Local\Programs\DockerDesktop"),
+                (Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Docker\Docker"),
+                (Environment.GetEnvironmentVariable("ProgramW6432"), @"Docker\Docker")
+            ];
+
+            foreach ((string? root, string installDirectory) in locations)
+            {
+                if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root))
+                    continue;
+
+                string candidate = Path.Combine(root, installDirectory, DOCKER_EXE_NAME);
+                if (File.Exists(candidate))
+                    return Path.GetFullPath(candidate);
+            }
+
+            return null;
+        }
+
         /// <summary>
         /// Docker Desktop 설치 프로그램이 등록한 사용자/시스템 설치 정보에서
         /// 실제 실행 파일의 절대 경로를 가져옵니다.
@@ -212,7 +239,7 @@ namespace DockerDiagram.Infrastructure
                         ? Path.Combine(resolvedPath, DOCKER_EXE_NAME)
                         : resolvedPath;
 
-                    if (File.Exists(candidate))
+                    if (Path.IsPathFullyQualified(candidate) && File.Exists(candidate))
                         return Path.GetFullPath(candidate);
                 }
                 catch (Exception ex)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Docker.DotNet.Models;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Models;
 
 namespace DockerDiagram.Contracts
@@ -57,7 +58,8 @@ namespace DockerDiagram.Contracts
             string networkName = "",
             Dictionary<string, string>? labels = null,
             IProgress<ContainerCreationProgress>? progress = null,
-            CancellationToken cancellationToken = default);
+            CancellationToken cancellationToken = default,
+            ContainerNetworkOptions? primaryNetworkOptions = null);
         Task<string> CreateContainerAsync(
             string name,
             string image,
@@ -73,7 +75,8 @@ namespace DockerDiagram.Contracts
             string networkName = "",
             Dictionary<string, string>? labels = null,
             IProgress<ContainerCreationProgress>? progress = null,
-            CancellationToken cancellationToken = default) =>
+            CancellationToken cancellationToken = default,
+            ContainerNetworkOptions? primaryNetworkOptions = null) =>
             throw new NotSupportedException("이 컨테이너 서비스는 시작하지 않는 생성을 지원하지 않습니다.");
         Task<string> RecreateContainerFromInspectAsync(
             string name,
@@ -150,7 +153,7 @@ namespace DockerDiagram.Contracts
         Task ImportImageFromTarAsync(string tarFilePath, string repository, string tag, string message, CancellationToken cancellationToken = default);
         Task TagImageAsync(string sourceImage, string repository, string tag, bool force = true, CancellationToken cancellationToken = default);
         Task PushImageAsync(string repository, string tag, string? username = null, string? password = null, string? serverAddress = null, CancellationToken cancellationToken = default);
-        Task SaveImageAsync(string image, string tarFilePath, CancellationToken cancellationToken = default);
+        Task SaveImageAsync(string image, string expectedImageId, string tarFilePath, CancellationToken cancellationToken = default);
         Task LoadImageFromTarAsync(string tarFilePath, CancellationToken cancellationToken = default);
         Task BuildImageAsync(string targetImageName, string buildContextPath, string dockerfilePath, IProgress<JSONMessage>? progress = null, CancellationToken cancellationToken = default);
         Task<List<ImageSearchResponse>> SearchImagesAsync(string term, int limit = 20);
@@ -197,10 +200,11 @@ namespace DockerDiagram.Contracts
         Task<string> GetKubernetesPodYamlAsync(string namespaceName, string podName);
         Task<string> DescribeKubernetesPodAsync(string namespaceName, string podName);
         Task<string> GetKubernetesPodLogsAsync(string namespaceName, string podName, int tailCount = 500);
-        Task ScaleKubernetesDeploymentAsync(string namespaceName, string deploymentName, int replicas);
-        Task RolloutRestartKubernetesResourceAsync(string apiResource, string namespaceName, string resourceName);
-        Task DeleteKubernetesResourceAsync(string apiResource, string namespaceName, string resourceName);
-        Task ApplyKubernetesManifestAsync(string manifestPath);
+        Task ScaleKubernetesDeploymentAsync(string namespaceName, string deploymentName, int replicas, string expectedUid);
+        Task RolloutRestartKubernetesResourceAsync(string apiResource, string namespaceName, string resourceName, string expectedUid);
+        Task DeleteKubernetesResourceAsync(string apiResource, string namespaceName, string resourceName, string expectedUid);
+        Task<KubernetesManifestReview> ReviewKubernetesManifestAsync(string manifestPath);
+        Task ApplyKubernetesManifestAsync(KubernetesManifestReview review);
         void OpenKubernetesLogsFollow(string namespaceName, string podName);
         void OpenKubernetesPortForward(string apiResource, string namespaceName, string resourceName, int localPort, int remotePort);
     }

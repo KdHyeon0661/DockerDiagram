@@ -89,6 +89,8 @@ namespace DockerDiagram.Models
         public string ImageReference { get; set; } = string.Empty;
         public string ImageDigest { get; set; } = string.Empty;
         public string LastAppliedFingerprint { get; set; } = string.Empty;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<ContainerMountSpec>? AppliedGroupMounts { get; set; }
         /// <summary>
         /// 마지막 명시적 비교에서 확인한 Docker 설정 버전입니다.
         /// 컨테이너는 inspect 설정 지문, Swarm 서비스는 service version을 저장합니다.
@@ -103,6 +105,13 @@ namespace DockerDiagram.Models
 
         [JsonIgnore]
         public bool IsPendingDeletion => SyncState == DiagramResourceSyncState.DeletePending;
+
+        internal DiagramResourceBinding Clone()
+        {
+            var copy = (DiagramResourceBinding)MemberwiseClone();
+            copy.AppliedGroupMounts = AppliedGroupMounts?.Select(mount => mount.Clone()).ToList();
+            return copy;
+        }
     }
 
     /// <summary>

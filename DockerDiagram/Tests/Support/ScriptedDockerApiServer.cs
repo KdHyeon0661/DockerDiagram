@@ -12,13 +12,26 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
 {
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _shutdown = new();
-    private readonly ConcurrentQueue<Response> _responses;
+    private readonly ConcurrentQueue<(string Request, Response Response)> _script;
+    private readonly Func<Request, Response>? _respond;
     private readonly ConcurrentQueue<Request> _requests = new();
     private readonly Task _acceptLoop;
+    private string? _scriptError;
 
-    public ScriptedDockerApiServer(params Response[] responses)
+    public ScriptedDockerApiServer(string[] expectedRequests, params Response[] responses)
+        : this(Correlate(expectedRequests, responses), null)
     {
-        _responses = new ConcurrentQueue<Response>(responses);
+    }
+
+    public ScriptedDockerApiServer(Func<Request, Response> respond)
+        : this([], respond)
+    {
+    }
+
+    private ScriptedDockerApiServer(IEnumerable<(string, Response)> script, Func<Request, Response>? respond)
+    {
+        _script = new(script);
+        _respond = respond;
         _listener.Start();
         int port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         DockerEndpoint = new Uri($"tcp://127.0.0.1:{port}");
@@ -27,6 +40,13 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
 
     public Uri DockerEndpoint { get; }
     public IReadOnlyList<Request> Requests => _requests.ToArray();
+
+    private static IEnumerable<(string, Response)> Correlate(string[] expectedRequests, Response[] responses)
+    {
+        if (expectedRequests.Length != responses.Length)
+            throw new ArgumentException("Every response must have one expected request.", nameof(expectedRequests));
+        return expectedRequests.Zip(responses);
+    }
 
     public DockerApiService CreateService(RuntimeKind runtimeKind) =>
         new(new ConnectionProfile
@@ -65,7 +85,6 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _shutdown.Cancel();
-        _listener.Stop();
         try
         {
             await _acceptLoop.ConfigureAwait(false);
@@ -75,8 +94,14 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
         }
         finally
         {
+            _listener.Stop();
             _shutdown.Dispose();
         }
+
+        if (_scriptError != null)
+            throw new InvalidOperationException(_scriptError);
+        if (_script.TryPeek(out var remaining))
+            throw new InvalidOperationException($"Expected Docker request was never received: {remaining.Request}");
     }
 
     private async Task AcceptLoopAsync()
@@ -121,17 +146,42 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
             .Select(line => line.Split(':', 2))
             .Where(parts => parts.Length == 2)
             .ToDictionary(parts => parts[0].Trim(), parts => parts[1].Trim(), StringComparer.OrdinalIgnoreCase);
-        int bodyOffset = headerEnd + 4;
-        string body = bodyOffset < received.Length
-            ? Encoding.UTF8.GetString(received, bodyOffset, received.Length - bodyOffset)
-            : string.Empty;
+        var payload = received.AsSpan(headerEnd + 4);
+        string body = headers.TryGetValue("Transfer-Encoding", out var encoding) &&
+            encoding.Contains("chunked", StringComparison.OrdinalIgnoreCase)
+            ? DecodeChunks(payload)
+            : Encoding.UTF8.GetString(payload);
         var request = new Request(requestLine[0], requestLine[1], body, headers);
         _requests.Enqueue(request);
 
-        Response response = _responses.TryDequeue(out Response? scripted)
-            ? scripted
-            : Json("{\"message\":\"unexpected request\"}", 500);
+        Response response;
+        if (_respond != null)
+        {
+            response = _respond(request);
+        }
+        else if (_script.TryDequeue(out var scripted) && MatchesRequest(scripted.Request, request))
+        {
+            response = scripted.Response;
+        }
+        else
+        {
+            _scriptError ??= $"Expected Docker request '{scripted.Request ?? "<none>"}', received '{request.Method} {request.Target}'.";
+            response = Json("{\"message\":\"unexpected request\"}", 500);
+        }
         await WriteResponseAsync(stream, response, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool MatchesRequest(string expected, Request actual)
+    {
+        string target = actual.Target;
+        int queryStart = target.IndexOf('?');
+        if (expected.EndsWith("?*", StringComparison.Ordinal))
+        {
+            // Generated names and timestamps are verified separately by their calling test.
+            return queryStart >= 0 && string.Equals(expected[..^2], $"{actual.Method} {target[..queryStart]}",
+                StringComparison.Ordinal);
+        }
+        return string.Equals(expected, $"{actual.Method} {target}", StringComparison.Ordinal);
     }
 
     private static async Task<byte[]> ReadRequestAsync(NetworkStream stream, CancellationToken cancellationToken)
@@ -184,6 +234,23 @@ internal sealed class ScriptedDockerApiServer : IAsyncDisposable
     {
         ReadOnlySpan<byte> terminator = "0\r\n\r\n"u8;
         return bytes.Length >= bodyOffset + terminator.Length && bytes.EndsWith(terminator);
+    }
+
+    private static string DecodeChunks(ReadOnlySpan<byte> bytes)
+    {
+        using var body = new MemoryStream();
+        while (!bytes.IsEmpty)
+        {
+            int divider = bytes.IndexOf("\r\n"u8);
+            if (divider < 0) throw new InvalidDataException("Missing HTTP chunk header.");
+            int size = int.Parse(Encoding.ASCII.GetString(bytes[..divider]),
+                System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+            if (size == 0) break;
+            bytes = bytes[(divider + 2)..];
+            body.Write(bytes[..size]);
+            bytes = bytes[(size + 2)..];
+        }
+        return Encoding.UTF8.GetString(body.ToArray());
     }
 
     private static int FindHeaderEnd(ReadOnlySpan<byte> bytes)

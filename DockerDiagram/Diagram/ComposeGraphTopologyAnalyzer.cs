@@ -23,14 +23,14 @@ namespace DockerDiagram.Diagram
         {
             if (ReferenceEquals(left, right)) return true;
             if (left is null || right is null) return false;
-            return string.Equals(left.SourceId, right.SourceId, StringComparison.OrdinalIgnoreCase) &&
-                   string.Equals(left.TargetId, right.TargetId, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(left.SourceId, right.SourceId, StringComparison.Ordinal) &&
+                   string.Equals(left.TargetId, right.TargetId, StringComparison.Ordinal);
         }
 
         public int GetHashCode(ComposeLayoutEdge edge) =>
             HashCode.Combine(
-                StringComparer.OrdinalIgnoreCase.GetHashCode(edge.SourceId),
-                StringComparer.OrdinalIgnoreCase.GetHashCode(edge.TargetId));
+                StringComparer.Ordinal.GetHashCode(edge.SourceId),
+                StringComparer.Ordinal.GetHashCode(edge.TargetId));
     }
 
     public sealed class ComposeGraphTopology
@@ -97,12 +97,12 @@ namespace DockerDiagram.Diagram
 
             var orderedNodeIds = nodeIds
                 .Where(id => !string.IsNullOrWhiteSpace(id))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Distinct(StringComparer.Ordinal)
                 .ToList();
-            var nodeSet = new HashSet<string>(orderedNodeIds, StringComparer.OrdinalIgnoreCase);
+            var nodeSet = new HashSet<string>(orderedNodeIds, StringComparer.Ordinal);
             var orderIndex = orderedNodeIds
                 .Select((id, index) => (id, index))
-                .ToDictionary(item => item.id, item => item.index, StringComparer.OrdinalIgnoreCase);
+                .ToDictionary(item => item.id, item => item.index, StringComparer.Ordinal);
 
             var edges = inputEdges
                 .Where(edge =>
@@ -116,11 +116,11 @@ namespace DockerDiagram.Diagram
             var parents = orderedNodeIds.ToDictionary(
                 id => id,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             var children = orderedNodeIds.ToDictionary(
                 id => id,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
 
             foreach (ComposeLayoutEdge edge in edges)
             {
@@ -135,14 +135,14 @@ namespace DockerDiagram.Diagram
 
             var connectedComponents = FindConnectedComponents(orderedNodeIds, parents, children, orderIndex);
             var stronglyConnectedComponents = FindStronglyConnectedComponents(orderedNodeIds, children, orderIndex);
-            var stronglyConnectedComponentByNode = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var stronglyConnectedComponentByNode = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int componentIndex = 0; componentIndex < stronglyConnectedComponents.Length; componentIndex++)
             {
                 foreach (string nodeId in stronglyConnectedComponents[componentIndex])
                     stronglyConnectedComponentByNode[nodeId] = componentIndex;
             }
 
-            var cycleNodeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var cycleNodeIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (IReadOnlyList<string> component in stronglyConnectedComponents)
             {
                 if (component.Count > 1)
@@ -153,8 +153,8 @@ namespace DockerDiagram.Diagram
 
                 string nodeId = component[0];
                 if (edges.Any(edge =>
-                        string.Equals(edge.SourceId, nodeId, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(edge.TargetId, nodeId, StringComparison.OrdinalIgnoreCase)))
+                        string.Equals(edge.SourceId, nodeId, StringComparison.Ordinal) &&
+                        string.Equals(edge.TargetId, nodeId, StringComparison.Ordinal)))
                 {
                     cycleNodeIds.Add(nodeId);
                 }
@@ -175,7 +175,7 @@ namespace DockerDiagram.Diagram
                     .ToArray())
                 .ToArray();
 
-            var connectedComponentByNode = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var connectedComponentByNode = new Dictionary<string, int>(StringComparer.Ordinal);
             for (int componentIndex = 0; componentIndex < connectedComponents.Count; componentIndex++)
             {
                 foreach (string nodeId in connectedComponents[componentIndex])
@@ -195,12 +195,12 @@ namespace DockerDiagram.Diagram
                 parents.ToDictionary(
                     pair => pair.Key,
                     pair => (IReadOnlyList<string>)pair.Value.ToArray(),
-                    StringComparer.OrdinalIgnoreCase),
+                    StringComparer.Ordinal),
                 children.ToDictionary(
                     pair => pair.Key,
                     pair => (IReadOnlyList<string>)pair.Value.ToArray(),
-                    StringComparer.OrdinalIgnoreCase),
-                new Dictionary<string, int>(rankByNode, StringComparer.OrdinalIgnoreCase),
+                    StringComparer.Ordinal),
+                new Dictionary<string, int>(rankByNode, StringComparer.Ordinal),
                 ranks,
                 connectedComponents,
                 stronglyConnectedComponents,
@@ -231,7 +231,7 @@ namespace DockerDiagram.Diagram
             Dictionary<string, List<string>> children,
             Dictionary<string, int> orderIndex)
         {
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visited = new HashSet<string>(StringComparer.Ordinal);
             var components = new List<IReadOnlyList<string>>();
 
             foreach (string start in orderedNodeIds)
@@ -266,10 +266,10 @@ namespace DockerDiagram.Diagram
             Dictionary<string, int> orderIndex)
         {
             int nextIndex = 0;
-            var indexByNode = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var lowLinkByNode = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var indexByNode = new Dictionary<string, int>(StringComparer.Ordinal);
+            var lowLinkByNode = new Dictionary<string, int>(StringComparer.Ordinal);
             var stack = new Stack<string>();
-            var onStack = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var onStack = new HashSet<string>(StringComparer.Ordinal);
             var components = new List<IReadOnlyList<string>>();
 
             void StrongConnect(string nodeId)
@@ -303,7 +303,7 @@ namespace DockerDiagram.Diagram
                     onStack.Remove(current);
                     component.Add(current);
                 }
-                while (!string.Equals(current, nodeId, StringComparison.OrdinalIgnoreCase));
+                while (!string.Equals(current, nodeId, StringComparison.Ordinal));
 
                 component.Sort((left, right) => orderIndex[left].CompareTo(orderIndex[right]));
                 components.Add(component.ToArray());
@@ -372,7 +372,7 @@ namespace DockerDiagram.Diagram
             return orderedNodeIds.ToDictionary(
                 nodeId => nodeId,
                 nodeId => componentRanks[stronglyConnectedComponentByNode[nodeId]],
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
         }
     }
 }

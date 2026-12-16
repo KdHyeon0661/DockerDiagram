@@ -45,7 +45,7 @@ namespace DockerDiagram.Views
                 chkAttachable.IsChecked = true;
                 btnCreate.Content = "시트에 추가";
                 btnCreate.Width = 110;
-                txtComposeName.ToolTip = "외부 네트워크이면 기존 Docker 오버레이 네트워크 이름을 입력하세요.";
+                txtComposeName.ToolTip = "외부 네트워크라면 기존 Swarm 오버레이 네트워크 이름 또는 Docker ID를 입력하세요.";
             }
 
             if (initialOptions != null)

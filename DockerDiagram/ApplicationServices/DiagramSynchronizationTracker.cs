@@ -17,7 +17,11 @@ namespace DockerDiagram.ApplicationServices
             new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<ConnectorViewModel, string> _connectorSignatures =
             new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<ConnectorViewModel, NodeViewModel> _ordinaryMountOwners =
+            new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<GroupViewModel, HashSet<NodeViewModel>> _groupMembership =
+            new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<NodeViewModel, string> _groupMountSignatures =
             new(ReferenceEqualityComparer.Instance);
         private bool _started;
         private bool _suppressTracking;
@@ -43,89 +47,95 @@ namespace DockerDiagram.ApplicationServices
                 AttachItem(group);
             foreach (ConnectorViewModel connector in _sheet.Connectors)
                 AttachConnector(connector);
+            RefreshGroupMountSignatures(trackChanges: false);
         }
 
-        public void PrepareCurrentDesign()
-        {
-            Start();
-            if (!_sheet.IsSyncEnabled)
-                return;
+        internal sealed record Preparation(
+            IReadOnlyList<DiagramResourceBinding> Bindings,
+            IReadOnlyDictionary<string, ConnectableItemViewModel> ItemsByBinding);
 
-            _suppressTracking = true;
-            try
+        internal Preparation BuildPreparation()
+        {
+            var previous = _sheet.ResourceBindings.ToDictionary(binding => binding.BindingId, StringComparer.Ordinal);
+            var bindings = new List<DiagramResourceBinding>();
+            var items = new Dictionary<string, ConnectableItemViewModel>(StringComparer.Ordinal);
+            foreach (ConnectableItemViewModel item in CurrentItems())
             {
-                var currentBindingIds = new HashSet<string>(StringComparer.Ordinal);
+                if (item is NodeViewModel { ResourceKind: RuntimeResourceKind.SwarmVolume })
+                {
+                    previous.Remove(item.SyncBindingId);
+                    continue;
+                }
+                if (!IsRuntimeResource(item))
+                    continue;
+
+                DiagramResourceBinding binding = previous.Remove(item.SyncBindingId, out var existing)
+                    ? existing.Clone()
+                    : new DiagramResourceBinding
+                    {
+                        BindingId = string.IsNullOrWhiteSpace(item.SyncBindingId)
+                            ? Guid.NewGuid().ToString("N")
+                            : item.SyncBindingId
+                    };
+                DiagramResourceOwnership ownership = ResolveInitialOwnership(item, binding);
+                DiagramResourceSyncState state = ownership switch
+                {
+                    DiagramResourceOwnership.Managed when
+                        binding.SyncState == DiagramResourceSyncState.DeletePending &&
+                        HasRuntimeAssociation(item, binding) => DiagramResourceSyncState.Synchronized,
+                    DiagramResourceOwnership.Managed when binding.SyncState is
+                        DiagramResourceSyncState.CreatePending or
+                        DiagramResourceSyncState.UpdatePending or
+                        DiagramResourceSyncState.Applying or
+                        DiagramResourceSyncState.Conflict or
+                        DiagramResourceSyncState.Failed => binding.SyncState,
+                    DiagramResourceOwnership.Managed when
+                        _sheet.OfflineChangedBindingIds.Contains(binding.BindingId) &&
+                        HasRuntimeAssociation(item, binding) => DiagramResourceSyncState.UpdatePending,
+                    DiagramResourceOwnership.Managed when HasRuntimeAssociation(item, binding) =>
+                        DiagramResourceSyncState.Synchronized,
+                    DiagramResourceOwnership.Managed => DiagramResourceSyncState.CreatePending,
+                    DiagramResourceOwnership.ExternalReference => DiagramResourceSyncState.Synchronized,
+                    _ => DiagramResourceSyncState.LocalOnly
+                };
+
+                UpdateBinding(item, binding, ownership, state);
+                bindings.Add(binding);
+                items.Add(binding.BindingId, item);
+            }
+
+            foreach (DiagramResourceBinding stale in previous.Values.Where(
+                         binding => binding.Ownership == DiagramResourceOwnership.Managed && binding.HasEverApplied))
+            {
+                DiagramResourceBinding binding = stale.Clone();
+                binding.SyncState = DiagramResourceSyncState.DeletePending;
+                bindings.Add(binding);
+            }
+
+            return new Preparation(bindings, items);
+        }
+
+        internal void ApplyPreparation(Preparation preparation)
+        {
+            using (SuppressTracking())
+            {
                 foreach (ConnectableItemViewModel item in CurrentItems())
                 {
                     if (item is NodeViewModel { ResourceKind: RuntimeResourceKind.SwarmVolume } swarmVolume)
-                    {
-                        // Swarm volume은 manager 로컬 볼륨이 아니라 service task가 실행되는
-                        // 노드에서 해석되는 mount 선언이다. 따라서 독립 Docker 리소스로
-                        // 생성/삭제하거나 manager의 동명 볼륨과 연결하지 않는다.
                         RemoveLegacySwarmVolumeBinding(swarmVolume);
-                        SetLocalOnly(swarmVolume);
-                        continue;
-                    }
-
                     if (!IsRuntimeResource(item))
-                    {
                         SetLocalOnly(item);
-                        continue;
-                    }
-
-                    DiagramResourceBinding binding = EnsureBinding(item);
-                    currentBindingIds.Add(binding.BindingId);
-                    DiagramResourceOwnership ownership = ResolveInitialOwnership(item, binding);
-                    DiagramResourceSyncState state = ownership switch
-                    {
-                        DiagramResourceOwnership.Managed when
-                            binding.SyncState == DiagramResourceSyncState.DeletePending &&
-                            HasRuntimeAssociation(item, binding) => DiagramResourceSyncState.Synchronized,
-                        DiagramResourceOwnership.Managed when binding.SyncState is
-                            DiagramResourceSyncState.CreatePending or
-                            DiagramResourceSyncState.UpdatePending or
-                            DiagramResourceSyncState.Applying or
-                            DiagramResourceSyncState.Conflict or
-                            DiagramResourceSyncState.Failed => binding.SyncState,
-                        DiagramResourceOwnership.Managed when
-                            _sheet.OfflineChangedBindingIds.Contains(binding.BindingId) &&
-                            HasRuntimeAssociation(item, binding) => DiagramResourceSyncState.UpdatePending,
-                        DiagramResourceOwnership.Managed when HasRuntimeAssociation(item, binding) =>
-                            DiagramResourceSyncState.Synchronized,
-                        DiagramResourceOwnership.Managed => DiagramResourceSyncState.CreatePending,
-                        DiagramResourceOwnership.ExternalReference => DiagramResourceSyncState.Synchronized,
-                        _ => DiagramResourceSyncState.LocalOnly
-                    };
-
-                    UpdateItemAndBinding(item, binding, ownership, state);
                 }
 
-                foreach (GroupViewModel group in _sheet.Groups)
+                _sheet.ResourceBindings.Clear();
+                foreach (DiagramResourceBinding binding in preparation.Bindings)
                 {
-                    _groupMembership[group] = group.ContainedNodes
-                        .ToHashSet<NodeViewModel>(ReferenceEqualityComparer.Instance);
+                    _sheet.ResourceBindings.Add(binding);
+                    if (preparation.ItemsByBinding.TryGetValue(binding.BindingId, out var item))
+                        ApplyBindingToItem(item, binding);
                 }
-
-                foreach (DiagramResourceBinding stale in _sheet.ResourceBindings
-                             .Where(binding => !currentBindingIds.Contains(binding.BindingId))
-                             .ToList())
-                {
-                    if (stale.Ownership == DiagramResourceOwnership.Managed && stale.HasEverApplied)
-                    {
-                        stale.SyncState = DiagramResourceSyncState.DeletePending;
-                        continue;
-                    }
-
-                    _sheet.ResourceBindings.Remove(stale);
-                }
-
                 _sheet.OfflineChangedBindingIds.Clear();
             }
-            finally
-            {
-                _suppressTracking = false;
-            }
-
             _sheet.MarkSynchronizationDirty();
         }
 
@@ -194,6 +204,7 @@ namespace DockerDiagram.ApplicationServices
                 changed |= !attached || previous != signature;
                 _connectorSignatures[connector] = signature;
             }
+            RefreshGroupMountSignatures(trackChanges: false);
             return changed;
         }
 
@@ -215,6 +226,7 @@ namespace DockerDiagram.ApplicationServices
             _itemSignatures.Clear();
             _connectorSignatures.Clear();
             _groupMembership.Clear();
+            _groupMountSignatures.Clear();
         }
 
         private void RestoreTracking(bool previous)
@@ -228,12 +240,16 @@ namespace DockerDiagram.ApplicationServices
             foreach (ConnectableItemViewModel item in _itemSignatures.Keys.ToList())
                 _itemSignatures[item] = BuildItemSignature(item);
             foreach (ConnectorViewModel connector in _connectorSignatures.Keys.ToList())
+            {
                 _connectorSignatures[connector] = BuildConnectorSignature(connector);
+                RememberOrdinaryMountOwner(connector);
+            }
             foreach (GroupViewModel group in _groupMembership.Keys.ToList())
             {
                 _groupMembership[group] = group.ContainedNodes
                     .ToHashSet<NodeViewModel>(ReferenceEqualityComparer.Instance);
             }
+            RefreshGroupMountSignatures(trackChanges: false);
         }
 
         private sealed class TrackingSuppressionScope : IDisposable
@@ -308,6 +324,7 @@ namespace DockerDiagram.ApplicationServices
                 }
             }
 
+            changed |= RefreshGroupMountSignatures(trackChanges: true);
             if (changed)
                 _sheet.MarkSynchronizationDirty();
         }
@@ -326,9 +343,8 @@ namespace DockerDiagram.ApplicationServices
                              .Where(connector => !current.Contains(connector))
                              .ToList())
                 {
-                    _ = MarkConnectorEndpointsPending(removed);
+                    changed |= TrackAddedOrRemovedConnector(removed);
                     DetachConnector(removed);
-                    changed = true;
                 }
             }
             else
@@ -337,9 +353,8 @@ namespace DockerDiagram.ApplicationServices
                 {
                     foreach (ConnectorViewModel removed in e.OldItems)
                     {
-                        _ = MarkConnectorEndpointsPending(removed);
+                        changed |= TrackAddedOrRemovedConnector(removed);
                         DetachConnector(removed);
-                        changed = true;
                     }
                 }
 
@@ -348,13 +363,13 @@ namespace DockerDiagram.ApplicationServices
                     foreach (ConnectorViewModel added in e.NewItems)
                     {
                         AttachConnector(added);
-                        _ = MarkConnectorEndpointsPending(added);
-                        changed = true;
+                        changed |= TrackAddedOrRemovedConnector(added);
                     }
                 }
             }
 
-            if (_sheet.IsSyncEnabled && changed)
+            changed |= RefreshGroupMountSignatures(trackChanges: true);
+            if (_sheet.IsSyncEnabled && (changed || _sheet.RuntimeKind != RuntimeKind.DockerEngine))
                 _sheet.MarkSynchronizationDirty();
         }
 
@@ -386,6 +401,7 @@ namespace DockerDiagram.ApplicationServices
                 return;
 
             _connectorSignatures[connector] = BuildConnectorSignature(connector);
+            RememberOrdinaryMountOwner(connector);
             connector.OnModified += Connector_OnModified;
         }
 
@@ -393,6 +409,25 @@ namespace DockerDiagram.ApplicationServices
         {
             connector.OnModified -= Connector_OnModified;
             _connectorSignatures.Remove(connector);
+            _ordinaryMountOwners.Remove(connector);
+        }
+
+        private void RememberOrdinaryMountOwner(ConnectorViewModel connector)
+        {
+            if (_sheet.RuntimeKind == RuntimeKind.DockerEngine &&
+                DockerGroupConnections.TryGetDirectMount(connector, out var mount))
+                _ordinaryMountOwners[connector] = mount.Container;
+            else
+                _ordinaryMountOwners.Remove(connector);
+        }
+
+        private bool TrackAddedOrRemovedConnector(ConnectorViewModel connector)
+        {
+            if (_sheet.IsSyncEnabled)
+                return MarkConnectorEndpointsPending(connector);
+
+            RecordOfflineConnectorChange(connector);
+            return false;
         }
 
         private void Item_OnModified(object? sender, EventArgs e)
@@ -408,6 +443,8 @@ namespace DockerDiagram.ApplicationServices
             }
 
             _itemSignatures[item] = currentSignature;
+            if (item is GroupViewModel or NodeViewModel { Type: NodeType.Volume })
+                RefreshGroupMountSignatures(trackChanges: true);
             if (!_sheet.IsSyncEnabled)
             {
                 RecordOfflineItemChange(item);
@@ -434,14 +471,22 @@ namespace DockerDiagram.ApplicationServices
             }
 
             _connectorSignatures[connector] = currentSignature;
-            if (!_sheet.IsSyncEnabled)
+            _ordinaryMountOwners.TryGetValue(connector, out NodeViewModel? formerOwner);
+            RememberOrdinaryMountOwner(connector);
+            bool groupMountsChanged = RefreshGroupMountSignatures(trackChanges: true);
+            bool changed = TrackAddedOrRemovedConnector(connector);
+            if (formerOwner != null && !ReferenceEquals(formerOwner, _ordinaryMountOwners.GetValueOrDefault(connector)) &&
+                _sheet.Nodes.Contains(formerOwner))
             {
-                RecordOfflineConnectorChange(connector);
-                return;
+                if (_sheet.IsSyncEnabled)
+                    changed |= MarkCurrentItemPending(formerOwner);
+                else
+                    RecordOfflineItemChange(formerOwner);
             }
 
-            _ = MarkConnectorEndpointsPending(connector);
-            _sheet.MarkSynchronizationDirty();
+            if (_sheet.IsSyncEnabled &&
+                (changed || groupMountsChanged || _sheet.RuntimeKind != RuntimeKind.DockerEngine))
+                _sheet.MarkSynchronizationDirty();
         }
 
         private bool HandleAddedItem(ConnectableItemViewModel item)
@@ -492,7 +537,7 @@ namespace DockerDiagram.ApplicationServices
             return true;
         }
 
-        private bool MarkCurrentItemPending(ConnectableItemViewModel item)
+        private bool MarkCurrentItemPending(ConnectableItemViewModel item, bool groupMountsChanged = false)
         {
             if (!IsRuntimeResource(item))
                 return false;
@@ -513,12 +558,16 @@ namespace DockerDiagram.ApplicationServices
                     DiagramResourceOwnership.Managed when HasRuntimeAssociation(item, binding) =>
                         DiagramResourceSyncState.UpdatePending,
                     DiagramResourceOwnership.Managed => DiagramResourceSyncState.CreatePending,
+                    DiagramResourceOwnership.ExternalReference when groupMountsChanged ||
+                        binding.SyncState == DiagramResourceSyncState.UpdatePending =>
+                        DiagramResourceSyncState.UpdatePending,
                     DiagramResourceOwnership.ExternalReference => DiagramResourceSyncState.Synchronized,
                     _ => DiagramResourceSyncState.LocalOnly
                 };
 
                 UpdateItemAndBinding(item, binding, ownership, state);
-                return ownership == DiagramResourceOwnership.Managed;
+                return ownership == DiagramResourceOwnership.Managed ||
+                       (groupMountsChanged && ownership == DiagramResourceOwnership.ExternalReference);
             }
             finally
             {
@@ -553,6 +602,9 @@ namespace DockerDiagram.ApplicationServices
             affectedMembers.UnionWith(currentMembers);
             _groupMembership[group] = currentMembers;
 
+            if (_sheet.RuntimeKind == RuntimeKind.DockerEngine && group.Type == GroupType.General)
+                return false;
+
             bool affected = false;
             foreach (NodeViewModel member in affectedMembers)
                 affected |= MarkCurrentItemPending(member);
@@ -566,6 +618,9 @@ namespace DockerDiagram.ApplicationServices
             if (!_sheet.IsSyncEnabled)
                 return false;
 
+            if (_sheet.RuntimeKind == RuntimeKind.DockerEngine && connector.RelationType != RelationType.VolumeMount)
+                return false;
+
             MarkSwarmReferenceTopologyManaged(connector);
             bool affected = false;
             if (connector.Source is ConnectableItemViewModel source && !ReferenceEquals(source, excluded))
@@ -573,6 +628,17 @@ namespace DockerDiagram.ApplicationServices
             if (connector.Target is ConnectableItemViewModel target && !ReferenceEquals(target, excluded))
                 affected |= MarkCurrentItemPending(target);
             return affected;
+        }
+
+        internal void MarkSwarmTopologyChanged(NodeViewModel service)
+        {
+            if (_sheet.IsSyncEnabled)
+            {
+                if (MarkCurrentItemPending(service))
+                    _sheet.MarkSynchronizationDirty();
+            }
+            else
+                RecordOfflineItemChange(service);
         }
 
         private static void MarkSwarmReferenceTopologyManaged(ConnectorViewModel connector)
@@ -612,10 +678,61 @@ namespace DockerDiagram.ApplicationServices
 
         private void RecordOfflineConnectorChange(ConnectorViewModel connector)
         {
+            if (_sheet.RuntimeKind == RuntimeKind.DockerEngine && connector.RelationType != RelationType.VolumeMount)
+                return;
+
             if (connector.Source is ConnectableItemViewModel source)
                 RecordOfflineItemChange(source);
             if (connector.Target is ConnectableItemViewModel target)
                 RecordOfflineItemChange(target);
+        }
+
+        private bool RefreshGroupMountSignatures(bool trackChanges)
+        {
+            if (_sheet.RuntimeKind != RuntimeKind.DockerEngine ||
+                (_groupMountSignatures.Count == 0 && !_sheet.Connectors.Any(connector =>
+                    connector.RelationType is RelationType.ContainerToGroup or RelationType.GroupVolumeMount)))
+                return false;
+
+            var current = new Dictionary<NodeViewModel, string>(ReferenceEqualityComparer.Instance);
+            foreach (NodeViewModel container in _sheet.Nodes.Where(node => node.Type == NodeType.Container))
+            {
+                var signature = new StringBuilder();
+                foreach (ContainerMountSpec mount in DockerGroupConnections.GroupMounts(_sheet, container)
+                             .OrderBy(mount => mount.Target, StringComparer.Ordinal)
+                             .ThenBy(mount => mount.Source, StringComparer.Ordinal)
+                             .ThenBy(mount => mount.ReadOnly)
+                             .ThenBy(mount => mount.VolumeNoCopy))
+                {
+                    Append(signature, mount.Target);
+                    Append(signature, mount.Source);
+                    Append(signature, mount.ReadOnly);
+                    Append(signature, mount.VolumeNoCopy);
+                }
+                if (signature.Length != 0)
+                    current.Add(container, signature.ToString());
+            }
+
+            bool changed = false;
+            if (trackChanges)
+            {
+                foreach (NodeViewModel container in _groupMountSignatures.Keys.Union(current.Keys))
+                {
+                    if (!_sheet.Nodes.Contains(container) ||
+                        _groupMountSignatures.GetValueOrDefault(container) == current.GetValueOrDefault(container))
+                        continue;
+
+                    if (!_sheet.IsSyncEnabled)
+                        RecordOfflineItemChange(container);
+                    else
+                        changed |= MarkCurrentItemPending(container, groupMountsChanged: true);
+                }
+            }
+
+            _groupMountSignatures.Clear();
+            foreach (var (container, signature) in current)
+                _groupMountSignatures.Add(container, signature);
+            return changed;
         }
 
         private DiagramResourceBinding EnsureBinding(ConnectableItemViewModel item)
@@ -638,11 +755,8 @@ namespace DockerDiagram.ApplicationServices
         }
 
         private DiagramResourceBinding? FindBinding(ConnectableItemViewModel item) =>
-            _sheet.ResourceBindings.FirstOrDefault(binding =>
-                string.Equals(binding.BindingId, item.SyncBindingId, StringComparison.Ordinal))
-            ?? _sheet.ResourceBindings.FirstOrDefault(binding =>
-                string.Equals(binding.LocalResourceId, item.Id, StringComparison.Ordinal) &&
-                binding.ResourceKind == ResolveResourceKind(item));
+                        _sheet.ResourceBindings.FirstOrDefault(binding =>
+                string.Equals(binding.BindingId, item.SyncBindingId, StringComparison.Ordinal));
 
         private static DiagramResourceOwnership ResolveInitialOwnership(
             ConnectableItemViewModel item,
@@ -696,9 +810,16 @@ namespace DockerDiagram.ApplicationServices
             DiagramResourceOwnership ownership,
             DiagramResourceSyncState state)
         {
-            item.SyncBindingId = binding.BindingId;
-            item.ResourceOwnership = ownership;
-            item.ResourceSyncState = state;
+            UpdateBinding(item, binding, ownership, state);
+            ApplyBindingToItem(item, binding);
+        }
+
+        private static void UpdateBinding(
+            ConnectableItemViewModel item,
+            DiagramResourceBinding binding,
+            DiagramResourceOwnership ownership,
+            DiagramResourceSyncState state)
+        {
             binding.LocalResourceId = item.Id;
             binding.ResourceKind = ResolveResourceKind(item);
             binding.Ownership = ownership;
@@ -717,17 +838,25 @@ namespace DockerDiagram.ApplicationServices
             CopyRuntimeIdentity(item, binding);
 
             if (!string.IsNullOrWhiteSpace(binding.RuntimeResourceId))
-            {
-                item.RuntimeResourceId = binding.RuntimeResourceId;
                 binding.HasEverApplied = true;
-                item.HasEverApplied = true;
-            }
 
             binding.ExternalReference = ownership == DiagramResourceOwnership.ExternalReference
                 ? !string.IsNullOrWhiteSpace(binding.RuntimeResourceId)
                     ? binding.RuntimeResourceId
                     : binding.RuntimeResourceName
                 : string.Empty;
+        }
+
+        private static void ApplyBindingToItem(ConnectableItemViewModel item, DiagramResourceBinding binding)
+        {
+            item.SyncBindingId = binding.BindingId;
+            item.ResourceOwnership = binding.Ownership;
+            item.ResourceSyncState = binding.SyncState;
+            if (!string.IsNullOrWhiteSpace(binding.RuntimeResourceId))
+            {
+                item.RuntimeResourceId = binding.RuntimeResourceId;
+                item.HasEverApplied = true;
+            }
         }
 
         private static void SetLocalOnly(ConnectableItemViewModel item)
@@ -749,6 +878,7 @@ namespace DockerDiagram.ApplicationServices
             }
 
             volume.RuntimeResourceId = string.Empty;
+            volume.VolumeRuntimeVersion = string.Empty;
             volume.ContainerId = string.Empty;
             volume.OwnershipLabel = string.Empty;
             volume.HasEverApplied = false;

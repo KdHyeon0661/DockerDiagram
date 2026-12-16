@@ -106,6 +106,18 @@ namespace DockerDiagram.ViewModels
         public bool VolumeNoCopy { get => _volumeNoCopy; set { if (SetProperty(ref _volumeNoCopy, value)) Changed?.Invoke(); } }
         public long TmpfsSizeBytes { get => _tmpfsSizeBytes; set { if (SetProperty(ref _tmpfsSizeBytes, value)) Changed?.Invoke(); } }
         public string TmpfsMode { get => _tmpfsMode; set { if (SetProperty(ref _tmpfsMode, value)) Changed?.Invoke(); } }
+
+        internal static MountDisplayItem FromSpec(ContainerMountSpec mount) => new()
+        {
+            Kind = mount.Kind,
+            Source = mount.Source,
+            Target = mount.Target,
+            Mode = mount.ReadOnly ? "ro" : "rw",
+            BindPropagation = mount.BindPropagation,
+            VolumeNoCopy = mount.VolumeNoCopy,
+            TmpfsSizeBytes = mount.TmpfsSizeBytes,
+            TmpfsMode = Convert.ToString(mount.TmpfsMode, 8)
+        };
     }
 
     /// <summary>
@@ -344,6 +356,7 @@ namespace DockerDiagram.ViewModels
             _node.Type == NodeType.Container &&
             !_node.IsSwarmService &&
             !_node.IsKubernetesResource &&
+            !_node.IsRuntimeUnavailable &&
             _node.IsDockerConnected &&
             !string.IsNullOrWhiteSpace(_node.ContainerId);
 
@@ -354,10 +367,17 @@ namespace DockerDiagram.ViewModels
             !_node.IsKubernetesResource &&
             _node.ParentSheet != null;
 
+        private Func<bool>? _keepDetailEditLocal;
+
+        internal void BeginDetailEditing() => _keepDetailEditLocal = _node.ParentSheet?.CaptureDockerDesignEdit();
+        internal void EndDetailEditing() => _keepDetailEditLocal = null;
+
         private bool UsesLocalContainerDesign =>
             _node.ParentSheet is SheetViewModel sheet &&
             (sheet.IsRuntimeUnavailable ||
+             _keepDetailEditLocal?.Invoke() == true ||
              _node.IsDraft ||
+             _node.HasPendingSyncChange ||
              _node.ResourceOwnership == DiagramResourceOwnership.LocalOnly);
 
         private bool IsConnectedSwarmService =>

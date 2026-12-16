@@ -29,9 +29,10 @@ namespace DockerDiagram.ViewModels
 
         private ConnectionWorkspaceViewModel? _activeWorkspace;
         private bool _isWorkspaceLayer = true;
-        private bool _suppressCreationSwitchPrompt;
         private SheetViewModel? _sheetPendingDeletion;
+        private bool _duplicatingSheet;
         private bool _disposed;
+        internal bool IsProjectFileBusy { get; private set; }
 
         public bool IsWorkspaceLayer
         {
@@ -52,34 +53,13 @@ namespace DockerDiagram.ViewModels
             get => _activeWorkspace;
             set
             {
-                if (!_suppressCreationSwitchPrompt && value != _activeWorkspace && HasActiveCreationTasks && !ConfirmLeaveActiveCreationTasks("작업 중인 시트를 벗어나시겠습니까?"))
-                {
+                if (value != null && !TryActivate(value, GetRememberedSheet(value)))
                     OnPropertyChanged();
-                    return;
-                }
-
-                if (SetProperty(ref _activeWorkspace, value))
-                {
-                    OnPropertyChanged(nameof(Sheets));
-                    _suppressCreationSwitchPrompt = true;
-                    try
-                    {
-                        ActiveSheet = _activeWorkspace?.ActiveSheet ?? _activeWorkspace?.Sheets.FirstOrDefault();
-                    }
-                    finally
-                    {
-                        _suppressCreationSwitchPrompt = false;
-                    }
-                    _mainVm.Explorer?.UpdateAvailableItems();
-                }
             }
         }
 
-        public void EnterWorkspace(ConnectionWorkspaceViewModel workspace)
-        {
-            ActiveWorkspace = workspace;
-            IsWorkspaceLayer = false;
-        }
+        public bool EnterWorkspace(ConnectionWorkspaceViewModel workspace) =>
+            TryActivate(workspace, GetRememberedSheet(workspace), showSheetLayer: true);
 
         public void ShowWorkspaceLayer()
         {
@@ -97,46 +77,73 @@ namespace DockerDiagram.ViewModels
             get => _activeSheet;
             set
             {
-                if (!_suppressCreationSwitchPrompt && value != _activeSheet && HasActiveCreationTasks && !ConfirmLeaveActiveCreationTasks("다른 시트로 이동하시겠습니까?"))
-                {
+                if (value != null && !TrySelectSheet(value))
                     OnPropertyChanged();
-                    return;
-                }
+            }
+        }
 
-                if (value != null)
-                {
-                    var owner = FindWorkspaceContaining(value);
-                    if (owner != null && owner != ActiveWorkspace)
-                    {
-                        ActiveWorkspace = owner;
-                    }
-                }
+        internal bool TrySelectSheet(SheetViewModel sheet, bool showSheetLayer = false) =>
+            FindWorkspaceContaining(sheet) is { } workspace && TryActivate(workspace, sheet, showSheetLayer);
 
-                if (_activeSheet != null) UnsubscribeSheetEvents(_activeSheet);
+        private static SheetViewModel? GetRememberedSheet(ConnectionWorkspaceViewModel workspace) =>
+            workspace.ActiveSheet is { } sheet && workspace.Sheets.Contains(sheet)
+                ? sheet : workspace.Sheets.FirstOrDefault();
 
-                _activeSheet = value;
-                OnPropertyChanged();
+        private bool TryActivate(ConnectionWorkspaceViewModel workspace, SheetViewModel? sheet, bool showSheetLayer = false)
+        {
+            if (!Workspaces.Contains(workspace) || (sheet != null && !workspace.Sheets.Contains(sheet)))
+                return false;
+
+            if ((workspace != ActiveWorkspace || sheet != ActiveSheet) && !ConfirmSelectionChange())
+                return false;
+
+            ApplySelection(workspace, sheet);
+            if (showSheetLayer)
+                IsWorkspaceLayer = false;
+            return true;
+        }
+
+        private bool ConfirmSelectionChange() => !HasActiveCreationTasks ||
+            ConfirmLeaveActiveCreationTasks("다른 시트로 이동하시겠습니까?");
+
+        private void ApplySelection(ConnectionWorkspaceViewModel? workspace, SheetViewModel? sheet)
+        {
+            bool workspaceChanged = workspace != _activeWorkspace;
+            bool sheetChanged = sheet != _activeSheet;
+            if (!workspaceChanged && !sheetChanged)
+                return;
+
+            if (sheetChanged && _activeSheet != null)
+                UnsubscribeSheetEvents(_activeSheet);
+
+            _activeWorkspace = workspace;
+            _activeSheet = sheet;
+            if (workspace != null)
+                workspace.ActiveSheet = sheet;
+
+            if (sheetChanged)
+            {
+                _mainVm.History.SetActiveSheet(sheet);
+                _mainVm.Inspector?.ClearSelection();
+                AttachSheetEvents();
+                sheet?.UpdateGroupLayering();
+            }
+
+            if (workspaceChanged)
+            {
+                OnPropertyChanged(nameof(ActiveWorkspace));
+                OnPropertyChanged(nameof(Sheets));
+            }
+
+            if (sheetChanged)
+            {
+                OnPropertyChanged(nameof(ActiveSheet));
                 OnPropertyChanged(nameof(MapWidth));
                 OnPropertyChanged(nameof(MapHeight));
                 _mainVm.RefreshRuntimeUiProfile();
-                _mainVm.History?.Clear();
-
-                if (_activeSheet != null && ActiveWorkspace != null && ActiveWorkspace.Sheets.Contains(_activeSheet))
-                {
-                    ActiveWorkspace.ActiveSheet = _activeSheet;
-                }
-
-                if (_mainVm.Inspector != null) _mainVm.Inspector.ClearSelection();
-
-                if (_activeSheet != null)
-                {
-                    AttachSheetEvents();
-                    // DockerSyncCoordinator가 ActiveSheet 변경 알림을 받아 현재 연결의
-                    // 인벤토리를 다시 조회합니다. 초기 생성 중에는 로컬 필터만 갱신합니다.
-                    _mainVm.Explorer?.UpdateAvailableItems();
-                    _activeSheet.UpdateGroupLayering();
-                }
             }
+
+            _mainVm.Explorer?.UpdateAvailableItems();
         }
 
         private bool _isModified;
@@ -153,6 +160,18 @@ namespace DockerDiagram.ViewModels
         }
 
         internal long ModificationVersion => Interlocked.Read(ref _modificationVersion);
+
+        internal Guid EditSessionId { get; private set; } = Guid.NewGuid();
+        internal DiagramFileBaseline? FileBaseline { get; set; }
+        internal IReadOnlyList<DiagramEditRevision> RecoveredRevisions { get; private set; } = [];
+
+        internal void BeginFileSession(DiagramFileBaseline? baseline,
+            IReadOnlyList<DiagramEditRevision>? recoveredRevisions = null)
+        {
+            EditSessionId = Guid.NewGuid();
+            FileBaseline = baseline;
+            RecoveredRevisions = recoveredRevisions ?? [];
+        }
 
         internal void MarkSavedIfCurrent(long savedVersion)
         {
@@ -193,53 +212,133 @@ namespace DockerDiagram.ViewModels
             AddSheetCommand = new RelayCommand(_ => AddSheet());
             PrevSheetCommand = new RelayCommand(_ => NavigateSheet(-1));
             NextSheetCommand = new RelayCommand(_ => NavigateSheet(1));
-            ResetProjectCommand = new RelayCommand(ExecuteResetProject);
-
-            SaveCommand = new RelayCommand(SaveAction);
-            SaveAsCommand = new RelayCommand(SaveAsAction);
-            LoadCommand = new AsyncRelayCommand(LoadActionAsync);
+            ResetProjectCommand = CreateProjectFileCommand(ExecuteResetProjectAsync);
+            SaveCommand = CreateProjectFileCommand(() => SaveProjectAsync(showQuickSaveSuccess: true));
+            SaveAsCommand = CreateProjectFileCommand(() => SaveProjectAsync(saveAs: true));
+            LoadCommand = CreateProjectFileCommand(LoadActionAsync);
         }
 
         // --- 3. 파일 입출력 로직 ---
-        private void SaveAction(object? obj)
+        private AsyncRelayCommand CreateProjectFileCommand(Func<Task> operation)
+            => new(() => RunProjectFileOperationAsync(operation), () => !IsProjectFileBusy);
+
+        private async Task RunProjectFileOperationAsync(Func<Task> operation)
         {
-            if (!string.IsNullOrEmpty(CurrentFilePath))
+            if (IsProjectFileBusy)
+                return;
+
+            IsProjectFileBusy = true;
+            try
             {
-                DiagramSaveResult result = FileService.QuickSaveWithResult(_mainVm, CurrentFilePath);
-                if (result.Success)
+                RaiseProjectFileCanExecuteChanged();
+                await operation();
+            }
+            finally
+            {
+                IsProjectFileBusy = false;
+                RaiseProjectFileCanExecuteChanged();
+            }
+        }
+
+        private void RaiseProjectFileCanExecuteChanged()
+        {
+            ((AsyncRelayCommand)SaveCommand).RaiseCanExecuteChanged();
+            ((AsyncRelayCommand)SaveAsCommand).RaiseCanExecuteChanged();
+            ((AsyncRelayCommand)LoadCommand).RaiseCanExecuteChanged();
+            ((AsyncRelayCommand)ResetProjectCommand).RaiseCanExecuteChanged();
+        }
+
+        internal async Task<bool> SaveProjectForClosingAsync()
+        {
+            bool saved = false;
+            await RunProjectFileOperationAsync(async () => { saved = await SaveProjectAsync(); });
+            return saved;
+        }
+
+        private async Task<bool> SaveProjectAsync(bool showQuickSaveSuccess = false, bool saveAs = false)
+        {
+            if (!saveAs && CurrentFilePath is { Length: > 0 } path)
+            {
+                DiagramSaveResult result = await FileService.QuickSaveWithResultAsync(_mainVm, path);
+                if (result.HasConflict)
                 {
+                    if (!_dialogService.ShowConfirm(
+                            $"파일이 다른 곳에서 변경되었거나 삭제되었습니다.\n{path}\n\n현재 작업을 다른 이름으로 저장하시겠습니까?",
+                            "저장 충돌"))
+                        return false;
+
+                    return await SaveProjectAsync(saveAs: true);
+                }
+                if (!result.Success)
+                {
+                    _dialogService.ShowError(result.GetUserMessage(path), "저장 실패");
+                    return false;
+                }
+
+                if (showQuickSaveSuccess)
                     _dialogService.ShowMessage("저장되었습니다.");
-                    IsModified = false;
-                }
-                else
-                {
-                    _dialogService.ShowError(result.GetUserMessage(CurrentFilePath), "저장 실패");
-                }
+                return true;
             }
+
+            string? savedPath = await FileService.SaveDiagramAsAsync(_mainVm, _dialogService);
+            if (string.IsNullOrEmpty(savedPath))
+                return false;
+
+            CurrentFilePath = savedPath;
+            return true;
+        }
+
+        internal Task ExportPortableProjectAsync(Func<string?> requestPassword) => RunProjectFileOperationAsync(async () =>
+        {
+            string defaultName = string.IsNullOrEmpty(CurrentFilePath)
+                ? "프로젝트.vdm.json"
+                : System.IO.Path.GetFileNameWithoutExtension(CurrentFilePath) + ".vdm.json";
+            string? path = _dialogService.ShowSaveFileDialog(
+                PortableProjectEncryption.FileFilter, ".vdm.json", defaultName, "암호화 프로젝트 내보내기");
+            if (string.IsNullOrEmpty(path)) return;
+
+            string? password = requestPassword();
+            if (password == null) return;
+
+            DiagramSaveResult result = await FileService.ExportPortableProjectAsync(_mainVm, path, password);
+            if (result.Success)
+                _dialogService.ShowInfo("암호화 프로젝트를 내보냈습니다.", "프로젝트 내보내기");
             else
-            {
-                SaveAsAction(obj);
-            }
-        }
+                _dialogService.ShowError(result.GetUserMessage(path), "프로젝트 내보내기 실패");
+        });
 
-        private void SaveAsAction(object? obj)
+        internal Task ImportPortableProjectAsync(Func<string?> requestPassword) => RunProjectFileOperationAsync(async () =>
         {
-            string? savedPath = FileService.SaveDiagramAs(_mainVm, _dialogService);
-            if (!string.IsNullOrEmpty(savedPath))
+            long approvedVersion = ModificationVersion;
+            if (IsModified && !_dialogService.ShowConfirm(
+                    "현재 프로젝트에 저장되지 않은 변경 사항이 있습니다. 가져오기를 계속하시겠습니까?", "프로젝트 가져오기"))
+                return;
+
+            string? path = _dialogService.ShowOpenFileDialog(
+                PortableProjectEncryption.FileFilter, "암호화 프로젝트 가져오기");
+            if (string.IsNullOrEmpty(path)) return;
+
+            string? password = requestPassword();
+            if (password == null) return;
+
+            if (await FileService.ImportPortableProjectAsync(_mainVm, path, password, _dialogService, approvedVersion))
             {
-                CurrentFilePath = savedPath;
                 IsModified = false;
+                CurrentFilePath = null;
+                IsModified = true;
             }
-        }
+        });
 
-        private async Task LoadActionAsync(object? obj)
+        private async Task LoadActionAsync()
         {
+            long approvedModificationVersion = ModificationVersion;
             if (IsModified && !_dialogService.ShowConfirm("변경 사항이 저장되지 않았습니다. 계속하시겠습니까?", "확인"))
                 return;
 
             var activeService = ActiveSheet?.DockerService ?? _defaultDockerService;
             string? loadedPath = await FileService.LoadDiagramWithDialogAsync(
-                _mainVm, (IContainerService)activeService, (IVolumeService)activeService, (INetworkService)activeService, _dialogService);
+                _mainVm, (IContainerService)activeService, (IVolumeService)activeService, (INetworkService)activeService,
+                _dialogService, approvedModificationVersion);
 
             if (!string.IsNullOrEmpty(loadedPath))
             {
@@ -294,7 +393,9 @@ namespace DockerDiagram.ViewModels
 
                 // 비동기화 시트는 파일을 열었다는 이유만으로 Docker에 접근하지 않습니다.
                 // 사용자가 동기화 대상으로 전환하고 비교를 요청할 때만 런타임을 조회합니다.
-                if (!sheet.IsSyncEnabled)
+                if (!sheet.IsSyncEnabled || sheet.Profile.RequiresRuntimeAttachment ||
+                    sheet.SupportsDockerSynchronization &&
+                    sheet.Profile.Type == EndpointType.SshRemote && !sheet.Profile.HasLiveSshTunnel)
                     continue;
 
                 // Kubernetes 저장 노드는 런타임 조회 없이 저장된 스냅샷 상태를 복원합니다.
@@ -342,7 +443,7 @@ namespace DockerDiagram.ViewModels
                 foreach (GroupViewModel group in sheet.Groups.Where(group =>
                              group.Type == GroupType.Network &&
                              !group.IsDraft &&
-                             !string.IsNullOrWhiteSpace(group.Id)))
+                             !string.IsNullOrWhiteSpace(group.DockerNetworkId)))
                 {
                     await group.RefreshNetworkDetailsAsync();
                 }
@@ -357,7 +458,8 @@ namespace DockerDiagram.ViewModels
         {
             string workspaceStatus = state switch
             {
-                RuntimeConnectionState.Connected => "온라인",
+                RuntimeConnectionState.Connected =>
+                    string.IsNullOrWhiteSpace(statusMessage) ? "온라인" : statusMessage,
                 RuntimeConnectionState.Disconnected => "오프라인",
                 _ => "확인 중"
             };
@@ -382,7 +484,7 @@ namespace DockerDiagram.ViewModels
                     else if (state == RuntimeConnectionState.Connected)
                     {
                         sheet.IsRuntimeUnavailable = false;
-                        sheet.RuntimeStatusMessage = string.Empty;
+                        sheet.RuntimeStatusMessage = statusMessage ?? string.Empty;
                     }
                 }
             }
@@ -427,20 +529,78 @@ namespace DockerDiagram.ViewModels
                 return;
             }
 
-            AddSheetToWorkspace(workspace, $"Sheet {workspace.Sheets.Count + 1}", activate: true);
+            AddSheetToWorkspace(workspace, GetNextNumberedTitle(workspace, "Sheet"), activate: true);
             if (markModified)
                 MarkAsModified();
         }
 
-        public void AddSwarmStackSheet(bool markModified = true)
-        {
-            var workspace = ActiveWorkspace;
-            if (workspace?.RuntimeKind != RuntimeKind.DockerSwarm) return;
+        public void AddSwarmStackSheet(bool markModified = true) =>
+            AddSwarmStackSheet(ActiveWorkspace, markModified);
 
-            int ordinal = workspace.Sheets.Count(sheet => sheet.RuntimeKind == RuntimeKind.DockerSwarm) + 1;
-            AddSheetToWorkspace(workspace, $"Stack {ordinal}", activate: true);
+        internal SheetViewModel? AddSwarmStackSheet(ConnectionWorkspaceViewModel? workspace, bool markModified = true)
+        {
+            if (workspace?.RuntimeKind != RuntimeKind.DockerSwarm || !Workspaces.Contains(workspace))
+                return null;
+
+            SheetViewModel sheet = AddSheetToWorkspace(workspace, GetNextNumberedTitle(workspace, "Stack"), activate: true);
             if (markModified)
                 MarkAsModified();
+            return sheet;
+        }
+
+        private static string GetNextNumberedTitle(ConnectionWorkspaceViewModel workspace, string prefix)
+        {
+            var titles = workspace.Sheets.Select(sheet => sheet.Title).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            int number = workspace.Sheets.Count + 1;
+            while (titles.Contains($"{prefix} {number}"))
+                number++;
+            return $"{prefix} {number}";
+        }
+
+        internal async Task<bool> DuplicateSheetAsync(SheetViewModel source)
+        {
+            if (_duplicatingSheet || _sheetPendingDeletion == source || IsSheetInUse(source) ||
+                FindWorkspaceContaining(source) is not { } workspace || !ConfirmSelectionChange())
+                return false;
+
+            _duplicatingSheet = true;
+            SheetViewModel? previousSelection = ActiveSheet;
+            try
+            {
+                SheetViewModel duplicate = await SheetDuplicationService.CreateDraftAsync(source, workspace, _dialogService);
+                int sourceIndex = workspace.Sheets.IndexOf(source);
+                if (sourceIndex < 0 || !Workspaces.Contains(workspace))
+                {
+                    duplicate.Dispose();
+                    return false;
+                }
+
+                ConfigureRuntimeRefresh(duplicate);
+                RestorePendingConnectionStatus(workspace, duplicate);
+                workspace.Sheets.Insert(sourceIndex + 1, duplicate);
+                if (ActiveSheet == previousSelection)
+                {
+                    ApplySelection(workspace, duplicate);
+                    IsWorkspaceLayer = false;
+                }
+                MarkAsModified();
+                return true;
+            }
+            finally
+            {
+                _duplicatingSheet = false;
+            }
+        }
+
+        internal sealed record SheetSearchResult(SheetViewModel Sheet, string WorkspaceName);
+
+        internal IEnumerable<SheetSearchResult> SearchSheets(string query)
+        {
+            string[] terms = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            return Workspaces.OrderByDescending(workspace => workspace == ActiveWorkspace)
+                .SelectMany(workspace => workspace.Sheets.Select(sheet => new SheetSearchResult(sheet, workspace.DisplayName)))
+                .Where(result => terms.All(term => result.Sheet.Title.Contains(term, StringComparison.CurrentCultureIgnoreCase) ||
+                    result.WorkspaceName.Contains(term, StringComparison.CurrentCultureIgnoreCase)));
         }
 
         public ConnectionWorkspaceViewModel AddWorkspace(
@@ -453,14 +613,22 @@ namespace DockerDiagram.ViewModels
             var existing = FindWorkspaceByProfile(profile);
             if (existing != null)
             {
-                if (dockerService != existing.DockerService &&
+                if (existing.RequiresSshConnection && profile.HasLiveSshTunnel &&
+                    dockerService is DockerApiService verified)
+                {
+                    BindRestoredSshConnection(existing, verified);
+                    if (!_mainVm.DockerServiceFactory.Release(verified))
+                        verified.Dispose();
+                }
+                else if (dockerService != existing.DockerService &&
                     dockerService != _defaultDockerService &&
                     !IsServiceUsedByAnyWorkspace(dockerService))
                 {
                     DisposeUnownedConnection(profile, dockerService);
                 }
 
-                if (activate) ActiveWorkspace = existing;
+                if (activate)
+                    TryActivate(existing, GetRememberedSheet(existing));
                 return existing;
             }
 
@@ -475,7 +643,7 @@ namespace DockerDiagram.ViewModels
 
             if (activate)
             {
-                ActiveWorkspace = workspace;
+                TryActivate(workspace, GetRememberedSheet(workspace));
             }
 
             if (markModified)
@@ -492,19 +660,19 @@ namespace DockerDiagram.ViewModels
             if (sourceWorkspace.RuntimeKind == runtimeKind)
             {
                 if (activate)
-                {
-                    ActiveWorkspace = sourceWorkspace;
-                    ActiveSheet = sourceWorkspace.ActiveSheet ?? sourceWorkspace.Sheets.FirstOrDefault();
-                }
+                    TryActivate(sourceWorkspace, GetRememberedSheet(sourceWorkspace));
                 return sourceWorkspace;
             }
 
             ConnectionProfile profile = sourceWorkspace.Profile.CopyForRuntime(
                 Guid.NewGuid().ToString(), runtimeKind);
 
+            IDockerService service = runtimeKind == RuntimeKind.Kubernetes && sourceWorkspace.DockerService is DockerApiService
+                ? new DockerApiService(profile)
+                : sourceWorkspace.DockerService;
             var workspace = AddWorkspace(
                 profile,
-                sourceWorkspace.DockerService,
+                service,
                 activate: false,
                 createInitialSheet: false,
                 markModified: false);
@@ -518,21 +686,19 @@ namespace DockerDiagram.ViewModels
             }
 
             if (activate)
-            {
-                ActiveWorkspace = workspace;
-                ActiveSheet = workspace.ActiveSheet ?? workspace.Sheets.FirstOrDefault();
-                IsWorkspaceLayer = false;
-            }
+                EnterWorkspace(workspace);
 
             MarkAsModified();
             return workspace;
         }
 
-        public void AddExistingSheet(SheetViewModel sheet, bool activate = true)
+        public void AddExistingSheet(SheetViewModel sheet, bool activate = true, bool preserveWorkspaceId = false)
         {
             ConfigureRuntimeRefresh(sheet);
             sheet.Profile.RuntimeKind = sheet.RuntimeKind;
-            var workspace = FindWorkspaceByProfile(sheet.Profile);
+            var workspace = preserveWorkspaceId
+                ? Workspaces.FirstOrDefault(item => string.Equals(item.Profile.ProfileId, sheet.Profile.ProfileId, StringComparison.Ordinal))
+                : FindWorkspaceByProfile(sheet.Profile);
             if (workspace == null)
             {
                 workspace = new ConnectionWorkspaceViewModel(sheet.Profile, sheet.DockerService);
@@ -546,12 +712,10 @@ namespace DockerDiagram.ViewModels
 
             workspace.Sheets.Add(sheet);
             workspace.ActiveSheet ??= sheet;
+            RestorePendingConnectionStatus(workspace, sheet);
 
             if (activate)
-            {
-                ActiveWorkspace = workspace;
-                ActiveSheet = sheet;
-            }
+                TryActivate(workspace, sheet);
 
             OnPropertyChanged(nameof(Sheets));
         }
@@ -561,20 +725,70 @@ namespace DockerDiagram.ViewModels
             var newSheet = new SheetViewModel(title, workspace.Profile, workspace.DockerService, _dialogService, workspace.RuntimeKind);
             ConfigureRuntimeRefresh(newSheet);
             workspace.Sheets.Add(newSheet);
-            workspace.ActiveSheet = newSheet;
+            workspace.ActiveSheet ??= newSheet;
+            RestorePendingConnectionStatus(workspace, newSheet);
 
             if (activate)
-            {
-                ActiveWorkspace = workspace;
-                ActiveSheet = newSheet;
-            }
+                TryActivate(workspace, newSheet);
 
             OnPropertyChanged(nameof(Sheets));
             return newSheet;
         }
 
+        private static void RestorePendingConnectionStatus(ConnectionWorkspaceViewModel workspace, SheetViewModel sheet)
+        {
+            if (!workspace.RequiresSshConnection && !workspace.Profile.RequiresRuntimeAttachment) return;
+            workspace.StatusText = workspace.RequiresSshConnection ? "SSH 연결 필요" : "연결 필요";
+            workspace.ConnectionState = RuntimeConnectionState.Disconnected;
+            string message = workspace.RequiresSshConnection
+                ? ConnectionWorkspaceViewModel.SshConnectionRequiredMessage
+                : workspace.Profile.RuntimeAttachmentError ??
+                  (workspace.RuntimeKind == RuntimeKind.Kubernetes
+                    ? "Kubernetes 배포 설계에서 이 프로젝트의 컨텍스트를 연결해 주세요."
+                    : "연결 관리에서 이 프로젝트의 Docker 대상을 연결해 주세요.");
+            MarkSheetRuntimeUnavailable(sheet, message);
+        }
+
+        internal void BindRestoredSshConnection(ConnectionWorkspaceViewModel workspace, DockerApiService verified)
+        {
+            if (!Workspaces.Contains(workspace) || !workspace.RequiresSshConnection ||
+                workspace.DockerService is not DockerApiService deferred)
+                throw new InvalidOperationException("다시 연결할 저장된 SSH 워크스페이스를 찾을 수 없습니다.");
+
+            ConnectionProfile verifiedProfile = verified.CurrentProfile;
+            bool attachmentChanged = workspace.Profile.RequiresRuntimeAttachment ||
+                !ConnectionProfile.IsSameSshConnection(workspace.Profile, verifiedProfile);
+            deferred.AdoptVerifiedSshConnection(verified);
+            foreach (ConnectionWorkspaceViewModel connection in Workspaces.Where(item => ReferenceEquals(item.DockerService, deferred)))
+            {
+                foreach (ConnectionProfile profile in connection.Sheets.Select(sheet => sheet.Profile).Prepend(connection.Profile))
+                {
+                    profile.ApplySshAttachment(deferred.CurrentProfile);
+                }
+                connection.NotifySshConnectionChanged();
+            }
+
+            SetRuntimeConnectionState(deferred, RuntimeConnectionState.Connected, runtimeKind: workspace.RuntimeKind);
+            if (attachmentChanged) MarkAsModified();
+        }
+
+        internal void BindRestoredDockerConnection(ConnectionWorkspaceViewModel workspace, DockerApiService verified)
+        {
+            if (!Workspaces.Contains(workspace) || workspace.DockerService is not DockerApiService deferred)
+                throw new InvalidOperationException("다시 연결할 워크스페이스를 찾을 수 없습니다.");
+
+            deferred.AdoptVerifiedDockerConnection(verified);
+            foreach (SheetViewModel sheet in workspace.Sheets)
+                sheet.Profile.ApplyDockerAttachment(verified.CurrentProfile);
+            workspace.Profile.ApplyDockerAttachment(verified.CurrentProfile);
+            workspace.NotifySshConnectionChanged();
+            SetRuntimeConnectionState(deferred, RuntimeConnectionState.Connected, runtimeKind: workspace.RuntimeKind);
+            MarkAsModified();
+        }
+
         private void ConfigureRuntimeRefresh(SheetViewModel sheet)
         {
+            _mainVm.History.RegisterSheet(sheet);
             sheet.SynchronizationModified -= Sheet_SynchronizationModified;
             sheet.SynchronizationModified += Sheet_SynchronizationModified;
             sheet.StartSynchronizationTracking();
@@ -588,36 +802,35 @@ namespace DockerDiagram.ViewModels
         internal bool CanDeleteSheet(SheetViewModel sheet) =>
             FindWorkspaceContaining(sheet) is { Sheets.Count: > 1 };
 
-        public bool DeleteSheet(SheetViewModel sheet) =>
-            _sheetPendingDeletion == null && DeleteSheetCore(sheet);
+        internal bool IsSheetInUse(SheetViewModel sheet) =>
+            sheet.IsRuntimeMutationInProgress || sheet.SyncCondition == SheetSyncCondition.Applying ||
+            sheet.Nodes.Any(node => node.IsBusyCreating) || _mainVm.History.IsSheetBusy(sheet);
+
+        public bool DeleteSheet(SheetViewModel sheet)
+        {
+            if (!CanStartSheetDeletion(sheet))
+                return false;
+            return DeleteSheetCore(sheet);
+        }
+
+        private bool CanStartSheetDeletion(SheetViewModel sheet) =>
+            _sheetPendingDeletion == null && CanDeleteSheet(sheet) && !IsSheetInUse(sheet) &&
+            (sheet != ActiveSheet || ConfirmSelectionChange());
 
         internal async Task<bool> DeleteSheetWithCleanupAsync(
             SheetViewModel sheet,
             Func<Task<bool>> cleanupAsync)
         {
-            if (_sheetPendingDeletion != null || !CanDeleteSheet(sheet))
+            if (!CanStartSheetDeletion(sheet))
                 return false;
 
             _sheetPendingDeletion = sheet;
             try
             {
-                if (ReferenceEquals(ActiveSheet, sheet) && HasActiveCreationTasks &&
-                    !ConfirmLeaveActiveCreationTasks("다른 시트로 이동하시겠습니까?"))
-                    return false;
-
                 if (!await cleanupAsync())
                     return false;
 
-                bool wasPromptSuppressed = _suppressCreationSwitchPrompt;
-                _suppressCreationSwitchPrompt = true;
-                try
-                {
-                    return DeleteSheetCore(sheet);
-                }
-                finally
-                {
-                    _suppressCreationSwitchPrompt = wasPromptSuppressed;
-                }
+                return DeleteSheetCore(sheet);
             }
             finally
             {
@@ -630,15 +843,15 @@ namespace DockerDiagram.ViewModels
             var workspace = FindWorkspaceContaining(sheet);
             if (workspace == null || workspace.Sheets.Count <= 1) return false;
 
-            if (ActiveSheet == sheet)
+            if (ActiveSheet == sheet || workspace.ActiveSheet == sheet)
             {
                 int index = workspace.Sheets.IndexOf(sheet);
                 int nextIndex = index > 0 ? index - 1 : index + 1;
                 SheetViewModel nextSheet = workspace.Sheets[nextIndex];
-                ActiveSheet = nextSheet;
-                // 진행 중 작업 때문에 시트 전환을 사용자가 취소했다면 삭제도 중단합니다.
-                if (!ReferenceEquals(ActiveSheet, nextSheet))
-                    return false;
+                if (ActiveSheet == sheet)
+                    ApplySelection(workspace, nextSheet);
+                else
+                    workspace.ActiveSheet = nextSheet;
             }
 
             DetachSheet(sheet);
@@ -689,26 +902,21 @@ namespace DockerDiagram.ViewModels
         {
             if (ActiveSheet == null || Sheets.Count <= 1) return;
             int currentIndex = Sheets.IndexOf(ActiveSheet);
-            int newIndex = currentIndex + direction;
-            if (newIndex >= 0 && newIndex < Sheets.Count) ActiveSheet = Sheets[newIndex];
+            if (currentIndex < 0) return;
+            int newIndex = (currentIndex + direction + Sheets.Count) % Sheets.Count;
+            TrySelectSheet(Sheets[newIndex], showSheetLayer: true);
         }
 
-        private void ExecuteResetProject(object? obj)
+        private async Task ExecuteResetProjectAsync()
         {
-            if (AllSheets.Any(sheet =>
-                    sheet.SupportsDockerSynchronization && sheet.HasDockerResources))
-            {
-                _dialogService.ShowInfo(
-                    "Docker 리소스가 남아 있는 시트는 먼저 '현재 시트 비우기'로 Docker와 함께 정리해 주세요.",
-                    "모든 시트 비우기");
+            if (WarnIfDockerResourcesRemain())
                 return;
-            }
 
-            if (HasActiveCreationTasks)
+            int activeCreationTaskCount = ActiveCreationTaskCount;
+            if (activeCreationTaskCount > 0)
             {
-                int count = ActiveCreationTaskCount;
                 bool continueReset = _dialogService.ShowConfirm(
-                    $"현재 생성 작업이 진행 중입니다. ({count}개)\n" +
+                    $"현재 생성 작업이 진행 중입니다. ({activeCreationTaskCount}개)\n" +
                     "모든 시트를 비우면 Docker 리소스가 일부 생성된 상태로 남을 수 있습니다. 계속하시겠습니까?",
                     "작업 진행 중");
                 if (!continueReset)
@@ -727,8 +935,22 @@ namespace DockerDiagram.ViewModels
                 if (choice == DialogChoice.Cancel)
                     return;
 
-                if (choice == DialogChoice.Yes && !SaveBeforeProjectReset())
-                    return;
+                if (choice == DialogChoice.Yes)
+                {
+                    if (!await SaveProjectAsync())
+                        return;
+
+                    if (IsModified || ActiveCreationTaskCount > activeCreationTaskCount)
+                    {
+                        _dialogService.ShowInfo(
+                            "저장 중 프로젝트 상태가 변경되어 시트를 비우지 않았습니다.",
+                            "모든 시트 비우기");
+                        return;
+                    }
+
+                    if (WarnIfDockerResourcesRemain())
+                        return;
+                }
             }
             else if (!_dialogService.ShowConfirm(
                          "모든 Docker Engine, Swarm, Kubernetes 시트와 워크스페이스를 비우고 " +
@@ -741,6 +963,7 @@ namespace DockerDiagram.ViewModels
             ClearAllWorkspaces();
             AddSheet(markModified: false);
             IsWorkspaceLayer = true;
+            BeginFileSession(baseline: null);
             CurrentFilePath = null;
             FileService.ClearLastFilePath();
             IsModified = false;
@@ -772,19 +995,15 @@ namespace DockerDiagram.ViewModels
             return true;
         }
 
-        private bool SaveBeforeProjectReset()
+        private bool WarnIfDockerResourcesRemain()
         {
-            if (!string.IsNullOrWhiteSpace(CurrentFilePath))
-            {
-                DiagramSaveResult result = FileService.QuickSaveWithResult(_mainVm, CurrentFilePath);
-                if (result.Success)
-                    return true;
-
-                _dialogService.ShowError(result.GetUserMessage(CurrentFilePath), "저장 실패");
+            if (!AllSheets.Any(sheet => sheet.SupportsDockerSynchronization && sheet.HasDockerResources))
                 return false;
-            }
 
-            return !string.IsNullOrWhiteSpace(FileService.SaveDiagramAs(_mainVm, _dialogService));
+            _dialogService.ShowInfo(
+                "Docker 리소스가 남아 있는 시트는 먼저 '현재 시트 비우기'로 Docker와 함께 정리해 주세요.",
+                "모든 시트 비우기");
+            return true;
         }
 
         // --- 5. 이벤트 감시 (Dirty Tracking) ---
@@ -944,7 +1163,8 @@ namespace DockerDiagram.ViewModels
 
         public bool RemoveWorkspace(ConnectionWorkspaceViewModel workspace)
         {
-            if (workspace == null || Workspaces.Count <= 1)
+            int workspaceIndex = Workspaces.IndexOf(workspace);
+            if (workspaceIndex < 0 || Workspaces.Count <= 1)
                 return false;
 
             if (_sheetPendingDeletion != null && workspace.Sheets.Contains(_sheetPendingDeletion))
@@ -954,48 +1174,29 @@ namespace DockerDiagram.ViewModels
                 workspace.RuntimeKind == RuntimeKind.DockerEngine)
                 return false;
 
-            foreach (var sheet in workspace.Sheets.ToList())
+            if (workspace.Sheets.Any(IsSheetInUse))
+                return false;
+
+            if (ActiveWorkspace == workspace)
             {
-                DetachSheet(sheet);
+                ConnectionWorkspaceViewModel nextWorkspace = Workspaces[workspaceIndex > 0 ? workspaceIndex - 1 : workspaceIndex + 1];
+                if (!TryActivate(nextWorkspace, GetRememberedSheet(nextWorkspace)))
+                    return false;
             }
 
-            bool serviceUsedElsewhere = Workspaces.Any(w =>
-                w != workspace && ReferenceEquals(w.DockerService, workspace.DockerService));
-
-            if (!serviceUsedElsewhere &&
-                workspace.Profile.Type == EndpointType.SshRemote &&
-                !string.IsNullOrWhiteSpace(workspace.Profile.HostIp))
-            {
-                SshTunnelManager.ReleaseTunnel(
-                    workspace.Profile.HostIp,
-                    workspace.Profile.SshPort,
-                    workspace.Profile.SshUsername ?? "root",
-                    workspace.Profile.RemoteDockerSocketPath
-                );
-            }
-
-            if (!serviceUsedElsewhere && workspace.DockerService != _defaultDockerService)
-            {
-                _mainVm.DockerServiceFactory.Release(workspace.DockerService);
-            }
-
-            bool wasActive = ActiveWorkspace == workspace;
             Workspaces.Remove(workspace);
-
-            if (wasActive)
-            {
-                ActiveWorkspace = Workspaces.FirstOrDefault();
-                ActiveSheet = ActiveWorkspace?.ActiveSheet ?? ActiveWorkspace?.Sheets.FirstOrDefault();
-            }
-
-            OnPropertyChanged(nameof(Sheets));
             MarkAsModified();
+            foreach (SheetViewModel sheet in workspace.Sheets.ToList())
+                DetachSheet(sheet);
+
+            if (!IsServiceUsedByAnyWorkspace(workspace.DockerService))
+                ReleaseWorkspaceConnection(workspace);
             return true;
         }
 
         public void ClearAllWorkspaces()
         {
-            _mainVm.Inspector?.ClearSelection();
+            ApplySelection(null, null);
 
             var workspaces = Workspaces.ToList();
             var ownedConnections = workspaces
@@ -1010,20 +1211,38 @@ namespace DockerDiagram.ViewModels
             }
 
             Workspaces.Clear();
-            _activeWorkspace = null;
-            ActiveSheet = null;
-            OnPropertyChanged(nameof(ActiveWorkspace));
-            OnPropertyChanged(nameof(Sheets));
 
             foreach (var workspace in ownedConnections)
+                ReleaseWorkspaceConnection(workspace);
+        }
+
+        private void ReleaseWorkspaceConnection(ConnectionWorkspaceViewModel workspace)
+        {
+            try
             {
                 ReleaseTunnel(workspace.Profile);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warning("워크스페이스의 SSH 터널을 정리하지 못했습니다.", ex);
+            }
+
+            if (workspace.DockerService == _defaultDockerService)
+                return;
+
+            try
+            {
                 _mainVm.DockerServiceFactory.Release(workspace.DockerService);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warning("워크스페이스의 런타임 연결을 정리하지 못했습니다.", ex);
             }
         }
 
         private void DetachSheet(SheetViewModel sheet)
         {
+            _mainVm.History.RemoveSheet(sheet);
             UnsubscribeSheetEvents(sheet);
             sheet.SynchronizationModified -= Sheet_SynchronizationModified;
             sheet.RuntimeResourcesChangedAsync = null;
@@ -1046,7 +1265,7 @@ namespace DockerDiagram.ViewModels
         public IDockerService? FindDockerServiceForConnection(ConnectionProfile profile)
         {
             return Workspaces
-                .FirstOrDefault(workspace => IsSameConnection(workspace.Profile, profile))
+                .FirstOrDefault(workspace => ConnectionProfile.IsSameConnection(workspace.Profile, profile))
                 ?.DockerService;
         }
 
@@ -1071,50 +1290,26 @@ namespace DockerDiagram.ViewModels
             return Workspaces.FirstOrDefault(w => IsSameProfile(w.Profile, profile));
         }
 
-        private static bool IsSameProfile(ConnectionProfile left, ConnectionProfile right)
+        internal static bool IsSameProfile(ConnectionProfile left, ConnectionProfile right)
         {
-            if (left.Type != right.Type) return false;
             if (left.RuntimeKind != right.RuntimeKind) return false;
+            if (left.RuntimeKind == RuntimeKind.Kubernetes)
+                return left.IsSameKubernetesTarget(right);
+            if (left.Type != right.Type) return false;
             if (left.Type == EndpointType.Local) return true;
             if (left.Type == EndpointType.DockerContext)
             {
                 return string.Equals(left.Name, right.Name, StringComparison.OrdinalIgnoreCase)
-                    && IsSameDockerContextConnection(left, right);
+                    && ConnectionProfile.IsSameDockerContextConnection(left, right);
             }
 
             return string.Equals(left.Name, right.Name, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(left.HostIp, right.HostIp, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(left.SshUsername, right.SshUsername, StringComparison.OrdinalIgnoreCase)
-                && left.SshPort == right.SshPort
-                && string.Equals(GetRemoteDockerSocketPath(left), GetRemoteDockerSocketPath(right), StringComparison.Ordinal);
+                && ConnectionProfile.IsSameSshConnection(left, right);
         }
 
         private bool IsServiceUsedByAnyWorkspace(IDockerService dockerService)
         {
             return Workspaces.Any(workspace => ReferenceEquals(workspace.DockerService, dockerService));
-        }
-
-        private static string GetRemoteDockerSocketPath(ConnectionProfile profile)
-            => string.IsNullOrWhiteSpace(profile.RemoteDockerSocketPath)
-                ? SshTunnelManager.DefaultRemoteDockerSocketPath
-                : profile.RemoteDockerSocketPath.Trim();
-
-        private static bool IsSameConnection(ConnectionProfile left, ConnectionProfile right)
-        {
-            if (left.Type != right.Type) return false;
-
-            return left.Type switch
-            {
-                EndpointType.Local => true,
-                EndpointType.SshRemote =>
-                    string.Equals(left.HostIp, right.HostIp, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(left.SshUsername ?? "root", right.SshUsername ?? "root", StringComparison.OrdinalIgnoreCase) &&
-                    left.SshPort == right.SshPort &&
-                    string.Equals(GetRemoteDockerSocketPath(left), GetRemoteDockerSocketPath(right), StringComparison.Ordinal),
-                EndpointType.DockerContext =>
-                    IsSameDockerContextConnection(left, right),
-                _ => false
-            };
         }
 
         private static void DisposeUnownedConnection(ConnectionProfile profile, IDockerService dockerService)
@@ -1123,24 +1318,7 @@ namespace DockerDiagram.ViewModels
             dockerService.Dispose();
         }
 
-        private static void ReleaseTunnel(ConnectionProfile profile)
-        {
-            if (profile.Type != EndpointType.SshRemote || string.IsNullOrWhiteSpace(profile.HostIp)) return;
-
-            SshTunnelManager.ReleaseTunnel(
-                profile.HostIp,
-                profile.SshPort,
-                profile.SshUsername ?? "root",
-                profile.RemoteDockerSocketPath);
-        }
-
-        private static bool IsSameDockerContextConnection(ConnectionProfile left, ConnectionProfile right) =>
-            string.Equals(left.DockerEndpoint, right.DockerEndpoint, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(left.DockerTlsCaPath, right.DockerTlsCaPath, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(left.DockerTlsCertPath, right.DockerTlsCertPath, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(left.DockerTlsKeyPath, right.DockerTlsKeyPath, StringComparison.OrdinalIgnoreCase) &&
-            left.DockerTlsEnabled == right.DockerTlsEnabled &&
-            left.DockerTlsSkipVerify == right.DockerTlsSkipVerify;
+        private static void ReleaseTunnel(ConnectionProfile profile) => profile.SshTunnel?.Dispose();
 
         private static string GetRuntimeLabel(RuntimeKind runtimeKind) => runtimeKind switch
         {

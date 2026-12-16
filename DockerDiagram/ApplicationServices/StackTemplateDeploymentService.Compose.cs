@@ -218,7 +218,6 @@ namespace DockerDiagram.ApplicationServices
                     switch (item)
                     {
                         case GroupViewModel group:
-                            group.Id = resource.Id;
                             group.Labels = new Dictionary<string, string>(resource.Labels, StringComparer.OrdinalIgnoreCase);
                             group.ComposeProjectIdentity = projectIdentity;
                             group.IsDockerConnected = true;

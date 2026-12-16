@@ -2,6 +2,7 @@ using Docker.DotNet.Models;
 using System.Security.Cryptography;
 using System.Text;
 using DockerDiagram.Contracts;
+using DockerDiagram.Infrastructure;
 using DockerDiagram.Models;
 using DockerDiagram.ViewModels;
 
@@ -13,19 +14,29 @@ namespace DockerDiagram.ApplicationServices
     /// </summary>
     public sealed class DiagramSynchronizationPlanner
     {
+        private const int ConcurrentInspectLimit = 4;
+
         [System.Diagnostics.CodeAnalysis.SuppressMessage(
             "Performance",
             "CA1822:Mark members as static",
             Justification = "Planner instances are injected into the executor and UI as a synchronization service boundary.")]
-        public async Task<DiagramSyncPlan> BuildPlanAsync(
+        public Task<DiagramSyncPlan> BuildPlanAsync(
             SheetViewModel sheet,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default) =>
+            BuildPlanAsync(sheet, preparation: null, cancellationToken);
+
+        internal async Task<DiagramSyncPlan> BuildPlanAsync(
+            SheetViewModel sheet,
+            DiagramSynchronizationTracker.Preparation? preparation,
+            CancellationToken cancellationToken,
+            IReadOnlySet<string>? deletionBindingIds = null)
         {
             ArgumentNullException.ThrowIfNull(sheet);
             long sourceDesiredRevision = sheet.DesiredRevision;
             long sourceAppliedRevision = sheet.AppliedRevision;
+            long plannedDesiredRevision = preparation == null ? sourceDesiredRevision : sheet.NextDesiredRevision;
 
-            if (!sheet.IsSyncEnabled)
+            if (!sheet.IsSyncEnabled && preparation == null)
             {
                 return CreatePlan(
                     sheet,
@@ -63,42 +74,45 @@ namespace DockerDiagram.ApplicationServices
                     "Docker에 연결할 수 없어 비교를 실행하지 못했습니다.");
             }
 
-            List<DiagramResourceBinding> bindings = sheet.ResourceBindings
+            IEnumerable<DiagramResourceBinding> candidates = preparation == null
+                ? sheet.ResourceBindings
+                : preparation.Bindings;
+            List<DiagramResourceBinding> bindings = candidates
                 .Where(binding => binding.ResourceKind != RuntimeResourceKind.SwarmVolume)
+                .Where(binding => deletionBindingIds == null ||
+                    (deletionBindingIds.Contains(binding.BindingId) && binding.Ownership == DiagramResourceOwnership.Managed))
                 .OrderBy(binding => binding.ResourceKind)
                 .ThenBy(binding => binding.RuntimeResourceName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            var currentItems = sheet.Nodes.Cast<ConnectableItemViewModel>()
+            var currentItems = preparation?.ItemsByBinding ?? sheet.Nodes.Cast<ConnectableItemViewModel>()
                 .Concat(sheet.Groups)
                 .GroupBy(item => item.SyncBindingId, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
-
+            string sheetId = sheet.SheetId;
             RuntimeCatalog catalog = await LoadRuntimeCatalogAsync(
                 sheet.DockerService,
                 bindings.Select(binding => binding.ResourceKind).ToHashSet(),
-                bindings
-                    .Where(binding => binding.ResourceKind == RuntimeResourceKind.DockerContainer &&
-                                      !string.IsNullOrWhiteSpace(binding.RuntimeResourceId))
-                    .Select(binding => binding.RuntimeResourceId)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase),
-                bindings
-                    .Where(binding => binding.ResourceKind == RuntimeResourceKind.SwarmService &&
-                                      !string.IsNullOrWhiteSpace(binding.RuntimeResourceId))
-                    .Select(binding => binding.RuntimeResourceId)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase),
                 cancellationToken);
+            await InspectCurrentPlanResourcesAsync(
+                sheet.DockerService, catalog, sheetId, bindings, currentItems, cancellationToken);
 
             var planItems = new List<DiagramSyncPlanItem>(bindings.Count);
             foreach (DiagramResourceBinding binding in bindings)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 currentItems.TryGetValue(binding.BindingId, out ConnectableItemViewModel? item);
+                DiagramResourceBinding plannedBinding = binding;
+                if (deletionBindingIds != null)
+                {
+                    plannedBinding = binding.Clone();
+                    plannedBinding.SyncState = DiagramResourceSyncState.DeletePending;
+                }
                 planItems.Add(BuildPlanItem(
-                    binding,
+                    plannedBinding,
                     item,
                     catalog,
                     sheet.DockerService,
-                    sheet.SheetId));
+                    sheetId));
             }
 
             planItems = planItems
@@ -107,7 +121,8 @@ namespace DockerDiagram.ApplicationServices
                 .ThenBy(item => item.ResourceName, StringComparer.CurrentCultureIgnoreCase)
                 .ToList();
 
-            string message = catalog.Errors.Count == 0
+            string message = catalog.Errors.Count == 0 &&
+                planItems.All(item => item.Action != DiagramSyncPlanAction.Unavailable)
                 ? "Docker 상태를 읽어 동기화 계획을 만들었습니다. 아직 어떤 리소스도 변경하지 않았습니다."
                 : "일부 Docker 리소스를 조회하지 못했습니다. 해당 항목은 계획에서 확인이 필요한 상태로 표시됩니다.";
             return CreatePlan(
@@ -116,7 +131,44 @@ namespace DockerDiagram.ApplicationServices
                 sourceAppliedRevision,
                 true,
                 message,
-                planItems);
+                planItems,
+                plannedDesiredRevision);
+        }
+
+        internal async Task<bool> RecordReviewedLegacyNetworkBaselinesAsync(
+            SheetViewModel sheet,
+            DiagramSyncPlan reviewedPlan,
+            IReadOnlySet<string> approvedBindingIds,
+            CancellationToken cancellationToken = default)
+        {
+            if (approvedBindingIds.Count == 0 || reviewedPlan.IsStale || reviewedPlan.SheetId != sheet.SheetId)
+                return false;
+
+            var approved = reviewedPlan.Items.Where(item => approvedBindingIds.Contains(item.BindingId) &&
+                    item.LegacyNetworkBaselineDetails != null)
+                .ToDictionary(item => item.BindingId, StringComparer.Ordinal);
+            if (approved.Count != approvedBindingIds.Count) return false;
+
+            DiagramSyncPlan current = await BuildPlanAsync(sheet, cancellationToken);
+            if (!current.IsConnectionAvailable || current.IsStale || sheet.IsRuntimeMutationInProgress ||
+                current.DesiredRevision != reviewedPlan.DesiredRevision ||
+                current.AppliedRevision != reviewedPlan.AppliedRevision)
+                return false;
+
+            var currentItems = current.Items.ToDictionary(item => item.BindingId, StringComparer.Ordinal);
+            var bindings = sheet.ResourceBindings.ToDictionary(binding => binding.BindingId, StringComparer.Ordinal);
+            foreach (DiagramSyncPlanItem item in approved.Values)
+            {
+                if (!currentItems.TryGetValue(item.BindingId, out var fresh) || fresh.LegacyNetworkBaselineDetails == null ||
+                    fresh.RuntimeResourceId != item.RuntimeResourceId || fresh.RuntimeVersionToken != item.RuntimeVersionToken ||
+                    !bindings.TryGetValue(item.BindingId, out var binding) ||
+                    !MatchesLegacyContainerVersion(binding, item.RuntimeVersionToken))
+                    return false;
+            }
+
+            foreach (DiagramSyncPlanItem item in approved.Values)
+                bindings[item.BindingId].LastObservedRuntimeVersionToken = item.RuntimeVersionToken;
+            return true;
         }
 
         private static DiagramSyncPlanItem BuildPlanItem(
@@ -128,13 +180,26 @@ namespace DockerDiagram.ApplicationServices
         {
             RuntimeResourceKind kind = binding.ResourceKind;
             string resourceName = GetResourceName(item, binding);
-            string runtimeId = !string.IsNullOrWhiteSpace(binding.RuntimeResourceId)
-                ? binding.RuntimeResourceId
-                : item?.RuntimeResourceId ?? string.Empty;
+            string runtimeId = GetRuntimeId(binding, item);
             string desiredFingerprint = CreateDesiredFingerprint(item, binding, resourceName);
             string updateSummary = kind == RuntimeResourceKind.DockerContainer
                 ? "writable layer를 snapshot 이미지로 보존한 뒤 로컬 설계 설정으로 컨테이너를 안전하게 교체할 계획입니다."
                 : "현재 Docker 리소스에 로컬 설계 변경을 반영할 계획입니다.";
+
+            if (kind == RuntimeResourceKind.DockerContainer &&
+                (binding.SyncState is DiagramResourceSyncState.CreatePending or DiagramResourceSyncState.UpdatePending) &&
+                item is NodeViewModel { ParentSheet: { } owner } container)
+            {
+                try
+                {
+                    _ = DockerGroupConnections.ResolveRuntimeMounts(owner, container, out _);
+                }
+                catch (Exception ex) when (ex is FormatException or InvalidOperationException)
+                {
+                    return CreateItem(binding, item, resourceName, runtimeId, DiagramSyncPlanAction.Conflict,
+                        ex.Message, desiredFingerprint);
+                }
+            }
 
             if (kind == RuntimeResourceKind.SwarmService &&
                 binding.SyncState == DiagramResourceSyncState.CreatePending &&
@@ -245,6 +310,15 @@ namespace DockerDiagram.ApplicationServices
             }
 
             RuntimeSnapshot? actual = match.Resource;
+            if (actual?.InspectionError is { } inspectionError &&
+                ShouldInspectResource(binding, actual, sheetId, runtimeId, match.ReboundByName))
+            {
+                return CreateItem(
+                    binding, item, resourceName, actual.Id,
+                    DiagramSyncPlanAction.Unavailable, inspectionError,
+                    desiredFingerprint);
+            }
+
             string actualFingerprint = actual?.Fingerprint ?? string.Empty;
 
             if (binding.Ownership == DiagramResourceOwnership.ExternalReference)
@@ -289,6 +363,38 @@ namespace DockerDiagram.ApplicationServices
                         actualFingerprint);
                 }
 
+                if (kind == RuntimeResourceKind.DockerContainer && item is NodeViewModel { ParentSheet: { } memberSheet } member &&
+                    (binding.AppliedGroupMounts is { Count: > 0 } || DockerGroupConnections.GroupMounts(memberSheet, member).Any()))
+                {
+                    try
+                    {
+                        ContainerInspectResponse inspect = actual.ContainerInspection ??
+                            throw new InvalidOperationException("기존 Docker 컨테이너의 마운트를 확인하지 못했습니다.");
+                        var change = DockerGroupConnections.CompareExternalGroupMounts(memberSheet, member,
+                            ContainerMountMapper.InspectMounts(inspect), binding.AppliedGroupMounts);
+                        if (change.HasChanges)
+                        {
+                            if (DiagramSynchronizationOwnership.HasManagementLabels(inspect.Config?.Labels))
+                                throw new InvalidOperationException("DockerDiagram 관리 컨테이너는 원래 시트에서 마운트를 변경해 주세요.");
+                            if (inspect.Config == null || inspect.HostConfig == null || inspect.HostConfig.AutoRemove == true ||
+                                inspect.HostConfig.VolumesFrom is { Count: > 0 })
+                                throw new InvalidOperationException("이 컨테이너의 설정으로는 기존 마운트를 보존하며 교체할 수 없습니다.");
+
+                            string details = string.Join("\n", change.Added.Select(mount => DescribeMount("추가", mount))
+                                .Concat(change.Removed.Select(mount => DescribeMount("해제", mount)))
+                                .OrderBy(description => description, StringComparer.Ordinal));
+                            return CreateItem(binding, item, resourceName, actual.Id, DiagramSyncPlanAction.Update,
+                                "기존 설정과 데이터를 보존하고 그룹 마운트를 변경하려면 컨테이너를 교체합니다.\n" + details,
+                                Fingerprint(kind, desiredFingerprint, details), actualFingerprint, actual.VersionToken);
+                        }
+                    }
+                    catch (Exception ex) when (ex is FormatException or InvalidOperationException or ArgumentException)
+                    {
+                        return CreateItem(binding, item, resourceName, actual.Id, DiagramSyncPlanAction.Conflict,
+                            ex.Message, desiredFingerprint, actualFingerprint, actual.VersionToken);
+                    }
+                }
+
                 return CreateItem(
                     binding,
                     item,
@@ -315,9 +421,7 @@ namespace DockerDiagram.ApplicationServices
             }
 
             if (actual != null &&
-                (!string.Equals(actual.ManagedSheetId, sheetId, StringComparison.Ordinal) ||
-                 !string.Equals(actual.ManagedBindingId, binding.BindingId, StringComparison.Ordinal)) &&
-                !DiagramSynchronizationOwnership.IsExplicitlyClaimed(binding, actual.Id))
+                !MatchesManagedOwnership(actual, sheetId, binding))
             {
                 return CreateItem(
                     binding,
@@ -331,51 +435,35 @@ namespace DockerDiagram.ApplicationServices
                     actual.VersionToken);
             }
 
-            bool runtimeChangedOutsideDiagram = actual != null &&
-                                                HasRuntimeChangedOutsideDiagram(
-                                                    binding,
-                                                    actualFingerprint,
-                                                    actual.VersionToken);
-            if (runtimeChangedOutsideDiagram &&
-                binding.SyncState == DiagramResourceSyncState.UpdatePending)
+            if (actual != null && string.Equals(actual.Id, runtimeId, StringComparison.OrdinalIgnoreCase) &&
+                MatchesLegacyContainerVersion(binding, actual.VersionToken))
             {
-                return CreateItem(
-                    binding,
-                    item,
-                    resourceName,
-                    actual!.Id,
-                    DiagramSyncPlanAction.Conflict,
+                return CreateItem(binding, item, resourceName, actual.Id, DiagramSyncPlanAction.Conflict,
+                    "구버전 기록으로는 이전 네트워크 설정을 확인할 수 없습니다. 시트 설정에서 현재 네트워크 기준을 검토해 주세요.",
+                    desiredFingerprint, actualFingerprint, actual.VersionToken,
+                    legacyNetworkBaselineDetails: actual.ContainerNetworkDetails);
+            }
+
+            string? externalChangeSummary = binding.SyncState switch
+            {
+                DiagramResourceSyncState.UpdatePending =>
                     "마지막 확인 이후 로컬 설계와 Docker 설정이 모두 변경되었습니다. 자동 병합하거나 어느 쪽도 덮어쓰지 않습니다.",
-                    desiredFingerprint,
-                    actualFingerprint,
-                    actual.VersionToken);
-            }
-
-            if (runtimeChangedOutsideDiagram &&
-                binding.SyncState == DiagramResourceSyncState.DeletePending)
-            {
-                return CreateItem(
-                    binding,
-                    item,
-                    resourceName,
-                    actual!.Id,
-                    DiagramSyncPlanAction.Conflict,
+                DiagramResourceSyncState.DeletePending =>
                     "삭제 예정 리소스가 Docker에서 별도로 변경되었습니다. 변경된 리소스를 자동 삭제하지 않습니다.",
-                    desiredFingerprint,
-                    actualFingerprint,
-                    actual.VersionToken);
-            }
-
-            if (runtimeChangedOutsideDiagram &&
-                binding.SyncState == DiagramResourceSyncState.Synchronized)
+                DiagramResourceSyncState.Synchronized =>
+                    "Docker 설정이 마지막 반영·확인 기준에서 변경되었습니다. 로컬 다이어그램을 자동으로 덮어쓰지 않습니다.",
+                _ => null
+            };
+            if (externalChangeSummary != null && actual != null &&
+                HasRuntimeChangedOutsideDiagram(binding, actualFingerprint, actual.VersionToken))
             {
                 return CreateItem(
                     binding,
                     item,
                     resourceName,
-                    actual!.Id,
+                    actual.Id,
                     DiagramSyncPlanAction.Conflict,
-                    "Docker 설정이 마지막 반영·확인 기준에서 변경되었습니다. 로컬 다이어그램을 자동으로 덮어쓰지 않습니다.",
+                    externalChangeSummary,
                     desiredFingerprint,
                     actualFingerprint,
                     actual.VersionToken);
@@ -423,6 +511,14 @@ namespace DockerDiagram.ApplicationServices
                         actualFingerprint);
                 }
 
+                if (kind == RuntimeResourceKind.DockerVolume &&
+                    !DiagramSynchronizationOwnership.HasVolumeCreationTime(actual.VolumeVersion))
+                {
+                    return CreateItem(binding, item, resourceName, actual.Id, DiagramSyncPlanAction.Unavailable,
+                        "볼륨의 생성 시각을 확인할 수 없어 삭제할 대상을 검증하지 못했습니다.",
+                        desiredFingerprint, actualFingerprint);
+                }
+
                 return CreateItem(
                     binding,
                     item,
@@ -432,7 +528,7 @@ namespace DockerDiagram.ApplicationServices
                     "DockerDiagram이 관리하던 리소스를 Docker에서 삭제할 계획입니다.",
                     desiredFingerprint,
                     actualFingerprint,
-                    actual.VersionToken);
+                    kind == RuntimeResourceKind.DockerVolume ? actual.VolumeVersion : actual.VersionToken);
             }
 
             if (binding.SyncState == DiagramResourceSyncState.CreatePending &&
@@ -617,6 +713,9 @@ namespace DockerDiagram.ApplicationServices
                 actual.VersionToken);
         }
 
+        private static string DescribeMount(string action, ContainerMountSpec mount) =>
+            $"{action} {mount.Source} → {mount.Target} ({mount.OptionSummary})";
+
         private static bool HasRuntimeChangedOutsideDiagram(
             DiagramResourceBinding binding,
             string actualFingerprint,
@@ -641,6 +740,20 @@ namespace DockerDiagram.ApplicationServices
             return fingerprintChanged || versionChanged || missingVersionBaseline;
         }
 
+        private static string GetRuntimeId(DiagramResourceBinding binding, ConnectableItemViewModel? item) =>
+            !string.IsNullOrWhiteSpace(binding.RuntimeResourceId)
+                ? binding.RuntimeResourceId
+                : item?.RuntimeResourceId ?? string.Empty;
+
+        private static bool HasLegacyContainerVersion(DiagramResourceBinding binding) =>
+            binding.ResourceKind == RuntimeResourceKind.DockerContainer &&
+            binding.LastObservedRuntimeVersionToken?.Length == 64;
+
+        private static bool MatchesLegacyContainerVersion(DiagramResourceBinding binding, string actualVersionToken) =>
+            HasLegacyContainerVersion(binding) &&
+            actualVersionToken.Length > 64 && actualVersionToken[64] == ':' &&
+            actualVersionToken.StartsWith(binding.LastObservedRuntimeVersionToken, StringComparison.Ordinal);
+
         private static DiagramSyncPlanItem CreateItem(
             DiagramResourceBinding binding,
             ConnectableItemViewModel? item,
@@ -651,7 +764,8 @@ namespace DockerDiagram.ApplicationServices
             string desiredFingerprint,
             string actualFingerprint = "",
             string runtimeVersionToken = "",
-            bool runtimeResourceMissing = false) => new()
+            bool runtimeResourceMissing = false,
+            string? legacyNetworkBaselineDetails = null) => new()
         {
             BindingId = binding.BindingId,
             LocalResourceId = binding.LocalResourceId,
@@ -659,13 +773,14 @@ namespace DockerDiagram.ApplicationServices
             ResourceName = resourceName,
             RuntimeResourceId = runtimeId,
             Ownership = binding.Ownership,
-            CurrentState = item?.ResourceSyncState ?? binding.SyncState,
+            CurrentState = binding.SyncState,
             Action = action,
             Summary = summary,
             DesiredFingerprint = desiredFingerprint,
             ActualFingerprint = actualFingerprint,
             RuntimeVersionToken = runtimeVersionToken,
-            RuntimeResourceMissing = runtimeResourceMissing
+            RuntimeResourceMissing = runtimeResourceMissing,
+            LegacyNetworkBaselineDetails = legacyNetworkBaselineDetails
         };
 
         private static DiagramSyncPlan CreateUnavailablePlan(
@@ -692,12 +807,13 @@ namespace DockerDiagram.ApplicationServices
             long appliedRevision,
             bool connectionAvailable,
             string message,
-            IReadOnlyList<DiagramSyncPlanItem> items) => new()
+            IReadOnlyList<DiagramSyncPlanItem> items,
+            long? plannedDesiredRevision = null) => new()
         {
             PlanId = Guid.NewGuid().ToString("N"),
             SheetId = sheet.SheetId,
             SheetTitle = sheet.Title,
-            DesiredRevision = desiredRevision,
+            DesiredRevision = plannedDesiredRevision ?? desiredRevision,
             AppliedRevision = appliedRevision,
             IsStale = sheet.DesiredRevision != desiredRevision || sheet.AppliedRevision != appliedRevision,
             GeneratedAtUtc = DateTime.UtcNow,
@@ -711,8 +827,6 @@ namespace DockerDiagram.ApplicationServices
         private static async Task<RuntimeCatalog> LoadRuntimeCatalogAsync(
             IDockerService dockerService,
             HashSet<RuntimeResourceKind> requestedKinds,
-            HashSet<string> requestedDockerContainerIds,
-            HashSet<string> requestedSwarmServiceIds,
             CancellationToken cancellationToken)
         {
             var tasks = new List<Task<CatalogSegment>>();
@@ -720,37 +834,15 @@ namespace DockerDiagram.ApplicationServices
             {
                 tasks.Add(LoadSegmentAsync(
                     [RuntimeResourceKind.DockerContainer],
-                    async () =>
-                    {
-                        List<DockerContainer> containers = await dockerService.GetContainersAsync(cancellationToken);
-                        var snapshots = new List<RuntimeSnapshot>(containers.Count);
-                        foreach (DockerContainer container in containers)
-                        {
-                            string versionToken = string.Empty;
-                            if (requestedDockerContainerIds.Contains(container.Id) ||
-                                (!string.IsNullOrWhiteSpace(GetLabel(
-                                     container.Labels,
-                                     "com.dockerdiagram.sheet")) &&
-                                 !string.IsNullOrWhiteSpace(GetLabel(
-                                     container.Labels,
-                                     "com.dockerdiagram.binding"))))
-                            {
-                                ContainerInspectResponse inspect = await dockerService.InspectContainerAsync(
-                                    container.Id,
-                                    cancellationToken);
-                                versionToken = CreateContainerRuntimeVersion(inspect);
-                            }
-                            snapshots.Add(SnapshotWithVersion(
-                                RuntimeResourceKind.DockerContainer,
-                                container.Id,
-                                container.Name,
-                                versionToken,
-                                container.Labels,
-                                container.Name,
-                                container.Image));
-                        }
-                        return snapshots;
-                    }));
+                    async () => (await dockerService.GetContainersAsync(cancellationToken))
+                        .Select(container => Snapshot(
+                            RuntimeResourceKind.DockerContainer,
+                            container.Id,
+                            container.Name,
+                            container.Labels,
+                            container.Name,
+                            ContainerReplacementRecovery.GetDesignImage(container.Image, container.Labels)))
+                        .ToList()));
             }
 
             RuntimeResourceKind[] volumeKinds = [RuntimeResourceKind.DockerVolume];
@@ -770,7 +862,7 @@ namespace DockerDiagram.ApplicationServices
                             volume.Name,
                             volume.Labels,
                             volume.Name,
-                            volume.Driver))).ToList();
+                            volume.Driver) with { VolumeVersion = volume.RuntimeVersion })).ToList();
                     }));
             }
 
@@ -805,39 +897,17 @@ namespace DockerDiagram.ApplicationServices
                         cancellationToken.ThrowIfCancellationRequested();
                         List<DockerContainer> services = await dockerService.GetSwarmServicesAsync();
                         cancellationToken.ThrowIfCancellationRequested();
-                        var snapshots = new List<RuntimeSnapshot>(services.Count);
-                        foreach (DockerContainer service in services)
-                        {
-                            string versionToken = string.Empty;
-                            if (requestedSwarmServiceIds.Contains(service.Id) ||
-                                (!string.IsNullOrWhiteSpace(GetLabel(
-                                     service.Labels,
-                                     "com.dockerdiagram.sheet")) &&
-                                 !string.IsNullOrWhiteSpace(GetLabel(
-                                     service.Labels,
-                                     "com.dockerdiagram.binding"))))
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                object raw = await dockerService.InspectSwarmServiceRawAsync(service.Id);
-                                cancellationToken.ThrowIfCancellationRequested();
-                                versionToken = SwarmServiceSpecReader.Read(raw).Version
-                                    .ToString(System.Globalization.CultureInfo.InvariantCulture);
-                            }
-
-                            snapshots.Add(SnapshotWithVersion(
-                                RuntimeResourceKind.SwarmService,
-                                service.Id,
-                                service.Name,
-                                versionToken,
-                                service.Labels,
-                                service.Name,
-                                service.Image,
-                                service.SwarmMode,
-                                service.SwarmMode.Equals("global", StringComparison.OrdinalIgnoreCase)
-                                    ? 0UL
-                                    : service.SwarmDesiredReplicas));
-                        }
-                        return snapshots;
+                        return services.Select(service => Snapshot(
+                            RuntimeResourceKind.SwarmService,
+                            service.Id,
+                            service.Name,
+                            service.Labels,
+                            service.Name,
+                            service.Image,
+                            service.SwarmMode,
+                            service.SwarmMode.Equals("global", StringComparison.OrdinalIgnoreCase)
+                                ? 0UL
+                                : service.SwarmDesiredReplicas)).ToList();
                     }));
             }
 
@@ -866,12 +936,89 @@ namespace DockerDiagram.ApplicationServices
                         .ToList()));
             }
 
-            var catalog = new RuntimeCatalog();
-            CatalogSegment[] segments = await Task.WhenAll(tasks);
-            foreach (CatalogSegment segment in segments)
-                catalog.Merge(segment);
-            return catalog;
+            return new RuntimeCatalog(await Task.WhenAll(tasks));
         }
+
+        private static bool MatchesManagedOwnership(
+            RuntimeSnapshot resource, string sheetId, DiagramResourceBinding binding) =>
+            (string.Equals(resource.ManagedSheetId, sheetId, StringComparison.Ordinal) &&
+             string.Equals(resource.ManagedBindingId, binding.BindingId, StringComparison.Ordinal)) ||
+            DiagramSynchronizationOwnership.IsExplicitlyClaimed(binding, resource.Id);
+
+        private static async Task InspectCurrentPlanResourcesAsync(
+            IDockerService dockerService,
+            RuntimeCatalog catalog,
+            string sheetId,
+            IReadOnlyList<DiagramResourceBinding> bindings,
+            IReadOnlyDictionary<string, ConnectableItemViewModel> currentItems,
+            CancellationToken cancellationToken)
+        {
+            var targets = new Dictionary<RuntimeSnapshot, bool>(ReferenceEqualityComparer.Instance);
+            foreach (DiagramResourceBinding binding in bindings)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (binding.ResourceKind is not (RuntimeResourceKind.DockerContainer or RuntimeResourceKind.SwarmService))
+                    continue;
+
+                ConnectableItemViewModel? item = currentItems.GetValueOrDefault(binding.BindingId);
+                string runtimeId = GetRuntimeId(binding, item);
+                RuntimeMatch match = catalog.Match(
+                    binding.ResourceKind, runtimeId, GetResourceName(item, binding), sheetId, binding.BindingId);
+                if (match.Resource is not { } resource || string.IsNullOrWhiteSpace(resource.Id) ||
+                    !ShouldInspectResource(binding, resource, sheetId, runtimeId, match.ReboundByName))
+                    continue;
+
+                bool includeNetworkDetails = HasLegacyContainerVersion(binding) &&
+                    string.Equals(resource.Id, runtimeId, StringComparison.OrdinalIgnoreCase);
+                targets[resource] = targets.GetValueOrDefault(resource) || includeNetworkDetails;
+            }
+
+            var options = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = ConcurrentInspectLimit,
+                CancellationToken = cancellationToken
+            };
+            await Parallel.ForEachAsync(targets, options, async (target, token) =>
+            {
+                RuntimeSnapshot resource = target.Key;
+                try
+                {
+                    if (resource.Kind == RuntimeResourceKind.DockerContainer)
+                    {
+                        ContainerInspectResponse inspect = await dockerService.InspectContainerAsync(resource.Id, token);
+                        resource.VersionToken = CreateContainerRuntimeVersion(inspect);
+                        resource.ContainerInspection = inspect;
+                        if (target.Value)
+                            resource.ContainerNetworkDetails = DescribeContainerNetworks(inspect);
+                    }
+                    else
+                    {
+                        object raw = dockerService is DockerApiService api
+                            ? await api.InspectSwarmServiceRawAsync(resource.Id, token)
+                            : await dockerService.InspectSwarmServiceRawAsync(resource.Id);
+                        token.ThrowIfCancellationRequested();
+                        resource.VersionToken = SwarmServiceSpecReader.Read(raw).Version
+                            .ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    }
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested)
+                {
+                    resource.InspectionError = $"Docker 상세 조회 실패: {ex.GetBaseException().Message}";
+                }
+            });
+        }
+
+        private static bool ShouldInspectResource(
+            DiagramResourceBinding binding,
+            RuntimeSnapshot resource,
+            string sheetId,
+            string runtimeId,
+            bool reboundByName) => binding.Ownership switch
+            {
+                DiagramResourceOwnership.Managed => MatchesManagedOwnership(resource, sheetId, binding),
+                DiagramResourceOwnership.ExternalReference => !string.IsNullOrWhiteSpace(runtimeId) && !reboundByName,
+                _ => false
+            };
 
         private static async Task<CatalogSegment> LoadSegmentAsync(
             IReadOnlyList<RuntimeResourceKind> kinds,
@@ -903,22 +1050,6 @@ namespace DockerDiagram.ApplicationServices
                 id ?? string.Empty,
                 name ?? string.Empty,
                 Fingerprint(kind, fingerprintParts),
-                string.Empty,
-                GetLabel(labels, "com.dockerdiagram.sheet"),
-                GetLabel(labels, "com.dockerdiagram.binding"));
-
-        private static RuntimeSnapshot SnapshotWithVersion(
-            RuntimeResourceKind kind,
-            string id,
-            string name,
-            string versionToken,
-            IReadOnlyDictionary<string, string>? labels,
-            params object?[] fingerprintParts) => new(
-                kind,
-                id ?? string.Empty,
-                name ?? string.Empty,
-                Fingerprint(kind, fingerprintParts),
-                versionToken ?? string.Empty,
                 GetLabel(labels, "com.dockerdiagram.sheet"),
                 GetLabel(labels, "com.dockerdiagram.binding"));
 
@@ -951,7 +1082,7 @@ namespace DockerDiagram.ApplicationServices
             return item switch
             {
                 NodeViewModel node when binding.ResourceKind == RuntimeResourceKind.DockerContainer =>
-                    Fingerprint(binding.ResourceKind, node.Name, node.ImageName),
+                    CreateContainerFingerprint(node.Name, node.ImageName),
                 NodeViewModel node when binding.ResourceKind == RuntimeResourceKind.DockerVolume =>
                     Fingerprint(binding.ResourceKind, node.EffectiveVolumeName, node.Driver),
                 NodeViewModel node when binding.ResourceKind == RuntimeResourceKind.SwarmService =>
@@ -970,6 +1101,9 @@ namespace DockerDiagram.ApplicationServices
                 _ => Fingerprint(binding.ResourceKind, resourceName)
             };
         }
+
+        internal static string CreateContainerFingerprint(string? name, string? image) =>
+            Fingerprint(RuntimeResourceKind.DockerContainer, name, image);
 
         internal static string CreateContainerRuntimeVersion(ContainerInspectResponse inspect)
         {
@@ -1009,13 +1143,50 @@ namespace DockerDiagram.ApplicationServices
                     builder,
                     $"{mount.Type}:{mount.Source}:{mount.Destination}:{mount.RW}:{mount.Propagation}");
             }
-            foreach (string networkName in (inspect.NetworkSettings?.Networks?.Keys ?? [])
-                         .OrderBy(value => value, StringComparer.OrdinalIgnoreCase))
+            // The first hash retains the old comparison so existing diagrams can establish a new baseline.
+            var networks = (inspect.NetworkSettings?.Networks ?? new Dictionary<string, EndpointSettings>())
+                .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase).ToArray();
+            foreach (var network in networks)
             {
-                AppendFingerprintPart(builder, networkName);
+                AppendFingerprintPart(builder, network.Key);
             }
+            string legacyHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString())));
 
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString())));
+            builder.Clear();
+            foreach (var (name, endpoint) in networks.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+            {
+                AppendFingerprintPart(builder, name);
+                AppendFingerprintPart(builder, endpoint.NetworkID);
+                // IPAMConfig holds requested addresses. Auto-assigned addresses can change on restart.
+                AppendFingerprintPart(builder, endpoint.IPAMConfig?.IPv4Address);
+                AppendFingerprintPart(builder, endpoint.IPAMConfig?.IPv6Address);
+                AppendVersionValues(builder, endpoint.IPAMConfig?.LinkLocalIPs);
+                AppendVersionValues(builder, endpoint.Aliases);
+            }
+            string endpointHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString())));
+            return $"{legacyHash}:{endpointHash}";
+        }
+
+        private static void AppendVersionValues(StringBuilder builder, IEnumerable<string>? values)
+        {
+            string[] ordered = (values ?? []).OrderBy(value => value, StringComparer.Ordinal).ToArray();
+            AppendFingerprintPart(builder, ordered.Length);
+            foreach (string value in ordered)
+                AppendFingerprintPart(builder, value);
+        }
+
+        private static string DescribeContainerNetworks(ContainerInspectResponse inspect)
+        {
+            var networks = inspect.NetworkSettings?.Networks;
+            if (networks == null || networks.Count == 0) return "연결된 네트워크 없음";
+
+            return string.Join("\n", networks.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                .Select(pair => $"{pair.Key} ({pair.Value.NetworkID}) · " +
+                    $"고정 IPv4 {Value(pair.Value.IPAMConfig?.IPv4Address)}, IPv6 {Value(pair.Value.IPAMConfig?.IPv6Address)} · " +
+                    $"링크 로컬 주소 {Values(pair.Value.IPAMConfig?.LinkLocalIPs)} · 별칭 {Values(pair.Value.Aliases)}"));
+
+            static string Value(string? value) => string.IsNullOrWhiteSpace(value) ? "없음" : value;
+            static string Values(IEnumerable<string>? values) => Value(string.Join(", ", values ?? []));
         }
 
         private static void AppendFingerprintPart(StringBuilder builder, object? value)
@@ -1061,9 +1232,15 @@ namespace DockerDiagram.ApplicationServices
             string Id,
             string Name,
             string Fingerprint,
-            string VersionToken,
             string ManagedSheetId,
-            string ManagedBindingId);
+            string ManagedBindingId)
+        {
+            public string VersionToken { get; set; } = string.Empty;
+            public string VolumeVersion { get; init; } = string.Empty;
+            public string? ContainerNetworkDetails { get; set; }
+            public string? InspectionError { get; set; }
+            public ContainerInspectResponse? ContainerInspection { get; set; }
+        }
 
         private sealed record RuntimeMatch(
             RuntimeSnapshot? Resource,
@@ -1072,25 +1249,22 @@ namespace DockerDiagram.ApplicationServices
 
         private sealed class RuntimeCatalog
         {
-            private readonly Dictionary<RuntimeResourceKind, List<RuntimeSnapshot>> _resources = [];
+            private readonly Dictionary<RuntimeResourceKind, ResourceIndex> _resources;
             public Dictionary<RuntimeResourceKind, string> Errors { get; } = [];
             public HashSet<RuntimeResourceKind> UnsupportedKinds { get; } = [];
 
-            public void Merge(CatalogSegment segment)
+            public RuntimeCatalog(IReadOnlyList<CatalogSegment> segments)
             {
-                foreach (RuntimeResourceKind unsupported in segment.UnsupportedKinds)
-                    UnsupportedKinds.Add(unsupported);
-                foreach ((RuntimeResourceKind kind, string error) in segment.Errors)
-                    Errors[kind] = error;
-                foreach (RuntimeSnapshot resource in segment.Resources)
+                foreach (CatalogSegment segment in segments)
                 {
-                    if (!_resources.TryGetValue(resource.Kind, out List<RuntimeSnapshot>? values))
-                    {
-                        values = [];
-                        _resources[resource.Kind] = values;
-                    }
-                    values.Add(resource);
+                    UnsupportedKinds.UnionWith(segment.UnsupportedKinds);
+                    foreach ((RuntimeResourceKind kind, string error) in segment.Errors)
+                        Errors[kind] = error;
                 }
+
+                _resources = segments.SelectMany(segment => segment.Resources)
+                    .GroupBy(resource => resource.Kind)
+                    .ToDictionary(group => group.Key, group => new ResourceIndex(group, IdentityComparer(group.Key)));
             }
 
             public RuntimeMatch Match(
@@ -1100,38 +1274,24 @@ namespace DockerDiagram.ApplicationServices
                 string sheetId,
                 string bindingId)
             {
-                if (!_resources.TryGetValue(kind, out List<RuntimeSnapshot>? resources))
+                if (!_resources.TryGetValue(kind, out ResourceIndex? resources))
                     return new RuntimeMatch(null, false, false);
 
-                // DockerDiagram이 직접 기록한 시트/바인딩 라벨은 이름보다 강한
-                // 식별자입니다. 컨테이너 재생성처럼 Docker ID가 바뀐 경우에도
-                // 이름 추측 없이 동일한 관리 리소스를 다시 찾을 수 있습니다.
-                List<RuntimeSnapshot> managedMatches = resources.Where(resource =>
-                        string.Equals(resource.ManagedSheetId, sheetId, StringComparison.Ordinal) &&
-                        string.Equals(resource.ManagedBindingId, bindingId, StringComparison.Ordinal))
-                    .Take(2)
-                    .ToList();
-                if (managedMatches.Count > 1)
-                    return new RuntimeMatch(null, false, true);
-                if (managedMatches.Count == 1)
-                    return new RuntimeMatch(managedMatches[0], false, false);
+                // 관리 라벨은 컨테이너 재생성으로 Docker ID가 바뀐 경우에도 우선합니다.
+                IEnumerable<RuntimeSnapshot> managed = resources.ByLabel[(sheetId, bindingId)];
+                int managedCount = managed.Count();
+                if (managedCount > 1) return new RuntimeMatch(null, false, true);
+                if (managedCount == 1) return new RuntimeMatch(managed.First(), false, false);
 
-                if (!string.IsNullOrWhiteSpace(id))
-                {
-                    RuntimeSnapshot? idMatch = resources.FirstOrDefault(resource =>
-                        string.Equals(resource.Id, id, IdentityComparison(kind)));
-                    if (idMatch != null)
-                        return new RuntimeMatch(idMatch, false, false);
-                }
+                bool hasId = !string.IsNullOrWhiteSpace(id);
+                if (hasId && resources.ById[id].FirstOrDefault() is { } idMatch)
+                    return new RuntimeMatch(idMatch, false, false);
 
-                List<RuntimeSnapshot> nameMatches = resources.Where(resource =>
-                        string.Equals(resource.Name, name, IdentityComparison(kind)))
-                    .Take(2)
-                    .ToList();
-                return nameMatches.Count switch
+                IEnumerable<RuntimeSnapshot> names = resources.ByName[name];
+                return names.Count() switch
                 {
                     0 => new RuntimeMatch(null, false, false),
-                    1 => new RuntimeMatch(nameMatches[0], !string.IsNullOrWhiteSpace(id), false),
+                    1 => new RuntimeMatch(names.First(), hasId, false),
                     _ => new RuntimeMatch(null, false, true)
                 };
             }
@@ -1140,16 +1300,23 @@ namespace DockerDiagram.ApplicationServices
                 RuntimeResourceKind kind,
                 string name,
                 string currentResourceId) =>
-                _resources.TryGetValue(kind, out List<RuntimeSnapshot>? resources) &&
-                resources.Any(resource =>
-                    !string.Equals(
-                        resource.Id,
-                        currentResourceId,
-                        IdentityComparison(kind)) &&
-                    string.Equals(resource.Name, name, IdentityComparison(kind)));
+                _resources.TryGetValue(kind, out ResourceIndex? resources) &&
+                resources.ByName[name].Any(resource => !IdentityComparer(kind).Equals(resource.Id, currentResourceId));
 
-            private static StringComparison IdentityComparison(RuntimeResourceKind kind) =>
-                kind == RuntimeResourceKind.DockerVolume ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            private static StringComparer IdentityComparer(RuntimeResourceKind kind) =>
+                kind == RuntimeResourceKind.DockerVolume ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+
+            private sealed class ResourceIndex(IEnumerable<RuntimeSnapshot> resources, StringComparer comparer)
+            {
+                public ILookup<(string SheetId, string BindingId), RuntimeSnapshot> ByLabel { get; } =
+                    resources.ToLookup(resource => (resource.ManagedSheetId, resource.ManagedBindingId));
+
+                public ILookup<string, RuntimeSnapshot> ById { get; } =
+                    resources.ToLookup(resource => resource.Id, comparer);
+
+                public ILookup<string, RuntimeSnapshot> ByName { get; } =
+                    resources.ToLookup(resource => resource.Name, comparer);
+            }
         }
 
         private sealed class CatalogSegment

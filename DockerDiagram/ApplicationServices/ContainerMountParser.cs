@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Text.RegularExpressions;
 using DockerDiagram.Models;
 
@@ -123,40 +124,27 @@ namespace DockerDiagram.ApplicationServices
             for (int index = 0; index < tokens.Count; index++)
             {
                 string token = tokens[index];
-                if (token is "-v" or "--volume")
+                ContainerMountSpec? mount = token switch
                 {
-                    if (++index >= tokens.Count) throw new FormatException($"{token} 다음에 마운트 값이 필요합니다.");
-                    result.Add(ParseLegacy(tokens[index]));
-                }
-                else if (token.StartsWith("--volume=", StringComparison.OrdinalIgnoreCase))
+                    "-v" or "--volume" => ParseLegacy(NextValue($"{token} 다음에 마운트 값이 필요합니다.")),
+                    _ when token.StartsWith("--volume=", StringComparison.OrdinalIgnoreCase) =>
+                        ParseLegacy(token["--volume=".Length..]),
+                    _ when token.StartsWith("-v=", StringComparison.OrdinalIgnoreCase) => ParseLegacy(token[3..]),
+                    _ when token.StartsWith("-v", StringComparison.Ordinal) && token.Length > 2 => ParseLegacy(token[2..]),
+                    "--mount" => ParseLongMount(NextValue("--mount 다음에 설정값이 필요합니다.")),
+                    _ when token.StartsWith("--mount=", StringComparison.OrdinalIgnoreCase) =>
+                        ParseLongMount(token["--mount=".Length..]),
+                    "--tmpfs" => ParseTmpfs(NextValue("--tmpfs 다음에 대상 경로가 필요합니다.")),
+                    _ when token.StartsWith("--tmpfs=", StringComparison.OrdinalIgnoreCase) =>
+                        ParseTmpfs(token["--tmpfs=".Length..]),
+                    _ => null
+                };
+                if (mount != null) result.Add(mount);
+
+                string NextValue(string error)
                 {
-                    result.Add(ParseLegacy(token["--volume=".Length..]));
-                }
-                else if (token.StartsWith("-v=", StringComparison.OrdinalIgnoreCase))
-                {
-                    result.Add(ParseLegacy(token[3..]));
-                }
-                else if (token.StartsWith("-v", StringComparison.Ordinal) && token.Length > 2)
-                {
-                    result.Add(ParseLegacy(token[2..]));
-                }
-                else if (token is "--mount")
-                {
-                    if (++index >= tokens.Count) throw new FormatException("--mount 다음에 설정값이 필요합니다.");
-                    result.Add(ParseLongMount(tokens[index]));
-                }
-                else if (token.StartsWith("--mount=", StringComparison.OrdinalIgnoreCase))
-                {
-                    result.Add(ParseLongMount(token["--mount=".Length..]));
-                }
-                else if (token is "--tmpfs")
-                {
-                    if (++index >= tokens.Count) throw new FormatException("--tmpfs 다음에 대상 경로가 필요합니다.");
-                    result.Add(ParseTmpfs(tokens[index]));
-                }
-                else if (token.StartsWith("--tmpfs=", StringComparison.OrdinalIgnoreCase))
-                {
-                    result.Add(ParseTmpfs(token["--tmpfs=".Length..]));
+                    if (++index >= tokens.Count) throw new FormatException(error);
+                    return tokens[index];
                 }
             }
 
@@ -169,7 +157,7 @@ namespace DockerDiagram.ApplicationServices
             }
 
             string? duplicateTarget = result
-                .GroupBy(mount => mount.Target, StringComparer.Ordinal)
+                .GroupBy(mount => MountTargetKey(mount.Target), StringComparer.Ordinal)
                 .FirstOrDefault(group => group.Count() > 1)
                 ?.Key;
             if (!string.IsNullOrWhiteSpace(duplicateTarget))
@@ -199,6 +187,33 @@ namespace DockerDiagram.ApplicationServices
             WindowsExtendedPathRegex().IsMatch(target) ||
             target.StartsWith("\\\\", StringComparison.Ordinal) ||
             target.StartsWith('/');
+
+        internal static string NormalizeMountTarget(string target)
+        {
+            target = target.Trim();
+            if (!target.StartsWith('/'))
+                return IsAbsoluteContainerPath(target)
+                    ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(target))
+                    : target;
+
+            var segments = new List<string>();
+            foreach (string segment in target.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (segment == ".") continue;
+                if (segment != "..") segments.Add(segment);
+                else if (segments.Count > 0) segments.RemoveAt(segments.Count - 1);
+            }
+            return "/" + string.Join('/', segments);
+        }
+
+        internal static string MountTargetKey(string target)
+        {
+            string normalized = NormalizeMountTarget(target);
+            return IsWindowsHostPath(normalized) ? normalized.ToUpperInvariant() : normalized;
+        }
+
+        internal static bool MountTargetsEqual(string left, string right) =>
+            string.Equals(MountTargetKey(left), MountTargetKey(right), StringComparison.Ordinal);
 
         public static bool IsWindowsHostPath(string source) =>
             WindowsPathRegex().IsMatch(source) ||

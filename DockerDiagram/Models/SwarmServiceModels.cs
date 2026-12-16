@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using DockerDiagram.Common;
 
 namespace DockerDiagram.Models
 {
@@ -146,13 +147,13 @@ namespace DockerDiagram.Models
             foreach (SwarmMountOptions mount in Mounts) mount.Validate();
             foreach (SwarmNetworkAttachmentOptions network in Networks) network.Validate();
 
-            if (PublishedPorts.Where(port => port.PublishedPort.HasValue)
-                .GroupBy(port => new { port.PublishedPort, port.Protocol, port.PublishMode })
-                .Any(group => group.Count() > 1))
+            if (CollectionChecks.HasDuplicates(PublishedPorts
+                .Where(port => port.PublishedPort.HasValue)
+                .Select(port => (port.PublishedPort, port.Protocol, port.PublishMode))))
                 throw new ArgumentException("같은 publish mode와 protocol에 중복된 published port가 있습니다.", nameof(PublishedPorts));
-            if (Mounts.GroupBy(mount => mount.Target.Trim(), StringComparer.Ordinal).Any(group => group.Count() > 1))
+            if (CollectionChecks.HasDuplicates(Mounts.Select(mount => mount.Target.Trim()), StringComparer.Ordinal))
                 throw new ArgumentException("중복된 mount target이 있습니다.", nameof(Mounts));
-            if (Networks.GroupBy(network => network.Target.Trim(), StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1))
+            if (CollectionChecks.HasDuplicates(Networks.Select(network => network.Target.Trim()), StringComparer.OrdinalIgnoreCase))
                 throw new ArgumentException("중복된 network 연결이 있습니다.", nameof(Networks));
 
             RestartPolicy.Validate();
@@ -182,12 +183,7 @@ namespace DockerDiagram.Models
             Spec.Validate();
             if (PlacementConstraints.Any(string.IsNullOrWhiteSpace))
                 throw new ArgumentException("Placement constraint에 빈 항목이 있습니다.", nameof(PlacementConstraints));
-            foreach (SwarmServiceResourceReferenceOptions reference in Secrets) reference.Validate();
-            foreach (SwarmServiceResourceReferenceOptions reference in Configs) reference.Validate();
-            if (Secrets.GroupBy(reference => reference.FileName, StringComparer.Ordinal).Any(group => group.Count() > 1))
-                throw new ArgumentException("중복된 Secret target 이름이 있습니다.", nameof(Secrets));
-            if (Configs.GroupBy(reference => reference.FileName, StringComparer.Ordinal).Any(group => group.Count() > 1))
-                throw new ArgumentException("중복된 Config target 이름이 있습니다.", nameof(Configs));
+            SwarmServiceResourceReferenceOptions.ValidateReferences(Secrets, Configs);
         }
     }
 

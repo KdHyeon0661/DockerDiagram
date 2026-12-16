@@ -185,7 +185,6 @@ namespace DockerDiagram.ViewModels
                 if (!SwarmResourceFilter.IsOverlayNetwork(match))
                     throw new InvalidOperationException($"'{match.Name}' is not a user-managed overlay network.");
 
-                group.Id = match.Id;
                 group.RuntimeResourceId = match.Id;
 
                 group.Driver = "overlay";
@@ -213,7 +212,7 @@ namespace DockerDiagram.ViewModels
                 Mounts = mountConnectors.Select(ParseMount).ToArray(),
                 HasDiagramNetworks = SwarmDiagramManagesNetworks || overlayGroups.Length > 0,
                 Networks = overlayGroups.Select(group => new SwarmNetworkAttachmentOptions(
-                    string.IsNullOrWhiteSpace(group.Id) ? group.Title : group.Id)).ToArray()
+                    group.DockerNetworkId)).ToArray()
             };
         }
 

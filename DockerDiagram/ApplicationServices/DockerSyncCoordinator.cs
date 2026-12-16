@@ -1,5 +1,6 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Windows.Threading;
 using Docker.DotNet.Models;
@@ -12,7 +13,7 @@ using DockerDiagram.ViewModels;
 namespace DockerDiagram.ApplicationServices
 {
     /// <summary>
-    /// 동기화 시트가 있는 Docker 연결의 읽기 전용 리소스 갱신을 관리합니다.
+    /// Docker 연결 상태와 동기화 시트의 읽기 전용 리소스 갱신을 관리합니다.
     /// </summary>
     public sealed class DockerSyncCoordinator : IDisposable
     {
@@ -33,7 +34,7 @@ namespace DockerDiagram.ApplicationServices
             _explorer = explorer ?? throw new ArgumentNullException(nameof(explorer));
             _sheetManager = sheetManager ?? throw new ArgumentNullException(nameof(sheetManager));
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
-            _autoSyncTimer = new DispatcherTimer { Interval = RuntimeSyncTiming.FullSyncInterval };
+            _autoSyncTimer = new DispatcherTimer { Interval = RuntimeSyncTiming.RuntimePollInterval };
             _autoSyncTimer.Tick += AutoSyncTimer_Tick;
             _sheetManager.PropertyChanged += SheetManager_PropertyChanged;
             _sheetManager.Workspaces.CollectionChanged += Workspaces_CollectionChanged;
@@ -72,8 +73,67 @@ namespace DockerDiagram.ApplicationServices
 
             Start();
             ReconcileWatchers();
-            if (available && CanRefresh(connection))
-                await connection.Pump.RequestAsync();
+            if (available && CanProbe(connection))
+                await connection.RequestAsync(CanRefresh(connection) ? DockerInventorySections.All : DockerInventorySections.None);
+        }
+
+        internal async Task<bool> ReconnectAsync(SheetViewModel sheet)
+        {
+            if (_disposed || !sheet.SupportsDockerSynchronization)
+                return false;
+
+            ConnectionWorkspaceViewModel? workspace = _sheetManager.Workspaces
+                .FirstOrDefault(candidate => candidate.Sheets.Contains(sheet));
+            if (workspace == null || workspace.RequiresSshConnection || workspace.Profile.RequiresRuntimeAttachment)
+                return false;
+
+            WorkspaceSync connection = GetOrCreateConnection(workspace);
+            connection.IsPaused = false;
+            Start();
+
+            bool available;
+            if (CanProbe(connection))
+            {
+                await connection.RequestAsync(
+                    CanRefresh(connection) ? DockerInventorySections.All : DockerInventorySections.None,
+                    requireImmediateHealthCheck: true);
+                available = workspace.ConnectionState == RuntimeConnectionState.Connected;
+            }
+            else
+            {
+                // Explicit reconnect also checks a previously excluded sheet without loading its inventory.
+                available = await workspace.DockerService.PingAsync(connection.Token);
+                if (_disposed || connection.Token.IsCancellationRequested || !workspace.Sheets.Contains(sheet))
+                    return false;
+
+                if (available)
+                {
+                    workspace.ConnectionState = RuntimeConnectionState.Connected;
+                    workspace.StatusText = "온라인";
+                }
+                else
+                {
+                    MarkUnavailable(connection, "Docker 엔진에 연결할 수 없습니다.");
+                }
+            }
+
+            if (_disposed || connection.Token.IsCancellationRequested || !workspace.Sheets.Contains(sheet))
+                return false;
+
+            if (!sheet.IsSyncEnabled)
+            {
+                if (available)
+                {
+                    sheet.IsRuntimeUnavailable = false;
+                    sheet.RuntimeStatusMessage = string.Empty;
+                }
+                else
+                {
+                    SheetManagerViewModel.MarkSheetRuntimeUnavailable(sheet, connection.Status);
+                }
+            }
+
+            return available;
         }
 
         public Task RequestSyncAsync()
@@ -84,7 +144,7 @@ namespace DockerDiagram.ApplicationServices
                    _sheetManager.ActiveSheet?.IsSyncEnabled == true &&
                    _connections.TryGetValue(workspace, out WorkspaceSync? connection) &&
                    CanRefresh(connection)
-                ? connection.Pump.RequestAsync()
+                ? connection.RequestAsync(DockerInventorySections.All)
                 : Task.CompletedTask;
         }
 
@@ -132,9 +192,24 @@ namespace DockerDiagram.ApplicationServices
 
             foreach (ConnectionWorkspaceViewModel workspace in _sheetManager.Workspaces)
             {
-                if (!_connections.TryGetValue(workspace, out WorkspaceSync? connection))
+                if (workspace.RequiresSshConnection)
                 {
-                    if (!ShouldObserve(workspace)) continue;
+                    WorkspaceSync disconnected = GetOrCreateConnection(workspace);
+                    if (disconnected.Status != ConnectionWorkspaceViewModel.SshConnectionRequiredMessage ||
+                        workspace.ConnectionState != RuntimeConnectionState.Disconnected)
+                    {
+                        MarkUnavailable(disconnected, ConnectionWorkspaceViewModel.SshConnectionRequiredMessage);
+                        workspace.StatusText = "SSH 연결 필요";
+                        workspace.NotifySshConnectionChanged();
+                    }
+                    disconnected.IsRefreshingInventory = false;
+                    continue;
+                }
+
+                bool newConnection = !_connections.TryGetValue(workspace, out WorkspaceSync? connection);
+                if (connection == null)
+                {
+                    if (!workspace.IsLocalDocker && !ShouldRefreshInventory(workspace)) continue;
                     connection = GetOrCreateConnection(workspace);
                 }
 
@@ -145,22 +220,30 @@ namespace DockerDiagram.ApplicationServices
                 else if (!refresh)
                     connection.StopEventMonitor();
 
-                if (refresh && !connection.IsObserving)
-                    _ = connection.Pump.RequestAsync();
-                connection.IsObserving = refresh;
+                if (refresh && !connection.IsRefreshingInventory)
+                    _ = connection.RequestAsync(DockerInventorySections.All);
+                else if (newConnection && CanProbe(connection))
+                    _ = connection.RequestAsync(DockerInventorySections.None);
+                connection.IsRefreshingInventory = refresh;
             }
         }
 
-        private bool ShouldObserve(ConnectionWorkspaceViewModel workspace) =>
+        private bool ShouldRefreshInventory(ConnectionWorkspaceViewModel workspace) =>
             workspace.RuntimeKind == RuntimeKind.Kubernetes
                 ? ReferenceEquals(_sheetManager.ActiveWorkspace, workspace) &&
                   _sheetManager.ActiveSheet?.IsSyncEnabled == true
                 : workspace.Sheets.Any(sheet => sheet.IsSyncEnabled);
 
-        private bool CanRefresh(WorkspaceSync connection) =>
+        private bool CanUseConnection(WorkspaceSync connection) =>
             !_disposed && _started && !connection.IsPaused && !connection.Token.IsCancellationRequested &&
-            _sheetManager.Workspaces.Contains(connection.Workspace) &&
-            ShouldObserve(connection.Workspace);
+            !connection.Workspace.RequiresSshConnection && !connection.Workspace.Profile.RequiresRuntimeAttachment &&
+            _sheetManager.Workspaces.Contains(connection.Workspace);
+
+        private bool CanProbe(WorkspaceSync connection) => CanUseConnection(connection) &&
+            (connection.Workspace.IsLocalDocker || ShouldRefreshInventory(connection.Workspace));
+
+        private bool CanRefresh(WorkspaceSync connection) =>
+            CanUseConnection(connection) && ShouldRefreshInventory(connection.Workspace);
 
         private bool IsVisible(WorkspaceSync connection) =>
             ReferenceEquals(_sheetManager.ActiveWorkspace, connection.Workspace) &&
@@ -169,76 +252,115 @@ namespace DockerDiagram.ApplicationServices
 
         private async Task RefreshConnectionAsync(WorkspaceSync connection)
         {
-            if (!CanRefresh(connection)) return;
+            if (!CanProbe(connection)) return;
 
             ConnectionWorkspaceViewModel workspace = connection.Workspace;
             CancellationToken cancellationToken = connection.Token;
+            DockerInventorySections requested = connection.TakeRequestedSections();
+            bool immediateHealthCheck = connection.TakeImmediateHealthCheck();
+            bool checkingHealth = false;
 
             try
             {
                 if (workspace.RuntimeKind == RuntimeKind.Kubernetes)
                 {
+                    if (requested == DockerInventorySections.None &&
+                        workspace.ConnectionState == RuntimeConnectionState.Connected &&
+                        !connection.IsKubernetesRefreshDue)
+                        return;
+
                     if (_sheetManager.ActiveSheet is { } activeSheet)
-                        await _explorer.RefreshActiveKubernetesAsync(activeSheet);
+                    {
+                        await _explorer.RefreshActiveKubernetesAsync(activeSheet, cancellationToken);
+                        connection.RecordKubernetesRefresh();
+                    }
                     return;
                 }
 
-                if (workspace.Profile.Type == EndpointType.Local &&
-                    OperatingSystem.IsWindows() && !DockerServiceHelper.IsDockerRunning())
-                {
-                    MarkUnavailable(connection, "Docker stopped");
-                    return;
-                }
-
+                checkingHealth = true;
                 bool available = await workspace.DockerService.PingAsync(cancellationToken);
-                if (!CanRefresh(connection)) return;
+                checkingHealth = false;
+                if (!CanProbe(connection)) return;
                 if (!available)
                 {
-                    MarkUnavailable(connection, "Docker 엔진에 연결할 수 없습니다.");
+                    ReportHealthFailure(connection, immediateHealthCheck, requested);
+                    return;
+                }
+                connection.ConsecutiveHealthFailures = 0;
+
+                if (!CanRefresh(connection))
+                {
+                    MarkConnected(workspace, string.Empty);
                     return;
                 }
 
                 bool isSwarm = workspace.RuntimeKind == RuntimeKind.DockerSwarm;
-                var before = isSwarm ? null : DockerSheetTopologyService.Capture(workspace.Sheets);
-                DockerRuntimeInventory observed = await DockerRuntimeInventory.ReadAsync(
-                    workspace.DockerService, isSwarm, cancellationToken);
-                if (!CanRefresh(connection)) return;
-                if (before?.Values.Any(snapshot => snapshot.Items.Values.Any(key => key.IsValid)) == true)
+                DockerInventorySections all = isSwarm ? DockerInventorySections.Swarm : DockerInventorySections.Engine;
+                if (workspace.ConnectionState != RuntimeConnectionState.Connected || connection.IsFullRefreshDue)
+                    requested = all;
+                else if (requested == DockerInventorySections.None)
                 {
-                    await observed.CompleteContainerAttachmentsAsync(workspace.DockerService, cancellationToken);
+                    requested = connection.FailedSections;
+                    // Worker의 task 전환은 Manager의 이벤트 스트림만으로 모두 관찰할 수 없습니다.
+                    if (isSwarm)
+                        requested |= DockerInventorySections.Containers;
+                }
+
+                requested &= all;
+                if (requested == DockerInventorySections.None)
+                    return;
+
+                const DockerInventorySections topology = DockerInventorySections.EngineTopology;
+                // 다른 리소스와의 연결을 재배치할 때만 컨테이너, 볼륨, 네트워크를 함께 관찰합니다.
+                if (!isSwarm && (requested & (DockerInventorySections.Volumes | DockerInventorySections.Networks)) != 0)
+                    requested |= topology;
+                bool reconcileTopology = !isSwarm && (requested & topology) == topology;
+                var before = !isSwarm && (requested & topology) != 0
+                    ? DockerSheetTopologyService.Capture(workspace.Sheets)
+                    : null;
+                DockerRuntimeInventory observed = await DockerRuntimeInventory.ReadAsync(
+                    workspace.DockerService, isSwarm, requested, cancellationToken);
+                if (!CanRefresh(connection)) return;
+                if (reconcileTopology && before!.Values.Any(snapshot => snapshot.Items.Values.Any(key => key.IsValid)))
+                {
+                    string? selectedContainerId = IsVisible(connection)
+                        ? _explorer.GetSelectedContainerId(_sheetManager.ActiveSheet)
+                        : null;
+                    await observed.CompleteContainerAttachmentsAsync(
+                        workspace.DockerService, selectedContainerId, cancellationToken);
                     if (!CanRefresh(connection)) return;
                 }
 
+                if (requested == all)
+                    connection.RecordFullRefresh();
+
+                DockerInventorySections failed = observed.GetFailedSections(requested);
+                connection.FailedSections = (connection.FailedSections & ~requested) | failed;
                 connection.Inventory = observed.RetainFailedSections(connection.Inventory);
-                if (isSwarm && observed.Containers == null && observed.SwarmNodes == null)
+                const DockerInventorySections manager = DockerInventorySections.Containers | DockerInventorySections.Nodes;
+                if (isSwarm && (failed & manager) == manager)
                 {
                     MarkUnavailable(connection, "Swarm Manager API에 연결할 수 없습니다.");
                     return;
                 }
 
-                List<string> failures = observed.GetFailedSections(isSwarm);
+                List<string> failures = DockerRuntimeInventory.GetFailedSectionNames(connection.FailedSections, isSwarm);
                 connection.Status = failures.Count == 0
                     ? $"Last updated: {DateTime.Now:HH:mm:ss}"
                     : $"Partial sync: {string.Join(", ", failures)}";
-                workspace.ConnectionState = RuntimeConnectionState.Connected;
-                workspace.StatusText = "온라인";
+                MarkConnected(workspace, failures.Count == 0 ? string.Empty : connection.Status);
                 connection.StartEventMonitor();
-
-                foreach (SheetViewModel sheet in workspace.Sheets.Where(sheet => sheet.IsSyncEnabled))
-                {
-                    sheet.IsRuntimeUnavailable = false;
-                    sheet.RuntimeStatusMessage = failures.Count == 0 ? string.Empty : connection.Status;
-                }
 
                 using (_explorer.DeferAvailableItemsUpdates())
                 {
-                    _explorer.UpdateDockerDiagramStates(workspace, observed);
+                    if ((requested & topology) != 0)
+                        _explorer.UpdateDockerDiagramStates(workspace, observed);
                     if (isSwarm)
                     {
                         foreach (SheetViewModel sheet in workspace.Sheets.Where(sheet => sheet.IsSyncEnabled))
                             SwarmRuntimeRecoveryService.Reconcile(sheet, observed);
                     }
-                    else
+                    else if (reconcileTopology)
                     {
                         connection.Topology.Reconcile(workspace.Sheets, before!, observed, connection.Inventory);
                         if (IsVisible(connection) && _sheetManager.ActiveSheet is { } activeSheet)
@@ -247,11 +369,15 @@ namespace DockerDiagram.ApplicationServices
                     ShowInventoryIfActive(connection);
                 }
 
-                if (IsVisible(connection))
+                if (IsVisible(connection) && (requested & topology) != 0)
                 {
                     try
                     {
-                        await _explorer.RefreshSelectedInspectorDetailsAsync(_sheetManager.ActiveSheet, observed);
+                        SheetViewModel? detailSheet = _sheetManager.ActiveSheet;
+                        bool readStillCurrent = before == null ||
+                            (detailSheet != null && before.TryGetValue(detailSheet, out var start) &&
+                             start.Revision == detailSheet.RuntimeMutationRevision);
+                        await _explorer.RefreshSelectedInspectorDetailsAsync(detailSheet, observed, readStillCurrent);
                     }
                     catch (Exception ex)
                     {
@@ -265,10 +391,26 @@ namespace DockerDiagram.ApplicationServices
             }
             catch (Exception ex)
             {
-                if (!CanRefresh(connection)) return;
-                MarkUnavailable(connection, "Docker 연결 확인 실패 · 마지막 화면 유지");
+                if (checkingHealth)
+                {
+                    if (!CanProbe(connection)) return;
+                    ReportHealthFailure(connection, immediateHealthCheck, requested);
+                }
+                else if (CanRefresh(connection))
+                {
+                    MarkUnavailable(connection, "Docker 연결 확인 실패 · 마지막 화면 유지");
+                }
                 AppLog.WarningThrottled("docker-sync-refresh", "Docker 리소스 목록 갱신 실패", ex);
             }
+        }
+
+        private void ReportHealthFailure(WorkspaceSync connection, bool immediate, DockerInventorySections requested)
+        {
+            if (immediate || !connection.Workspace.IsOnline ||
+                ++connection.ConsecutiveHealthFailures >= DockerConnectionTiming.HealthFailureThreshold)
+                MarkUnavailable(connection, "Docker 엔진에 연결할 수 없습니다.");
+            else
+                connection.QueueSections(requested);
         }
 
         private void ShowInventoryIfActive(WorkspaceSync connection)
@@ -283,21 +425,43 @@ namespace DockerDiagram.ApplicationServices
 
         private void MarkUnavailable(WorkspaceSync connection, string message)
         {
+            connection.ConsecutiveHealthFailures = 0;
             connection.StopEventMonitor();
-            connection.Workspace.ConnectionState = RuntimeConnectionState.Disconnected;
-            connection.Workspace.StatusText = "오프라인";
             connection.Status = message;
-            foreach (SheetViewModel sheet in connection.Workspace.Sheets.Where(sheet => sheet.IsSyncEnabled))
-                SheetManagerViewModel.MarkSheetRuntimeUnavailable(sheet, message);
+            ConnectionWorkspaceViewModel workspace = connection.Workspace;
+            foreach (SheetViewModel sheet in workspace.Sheets)
+            {
+                if (sheet.IsSyncEnabled)
+                    SheetManagerViewModel.MarkSheetRuntimeUnavailable(sheet, message);
+                else if (workspace.IsLocalDocker)
+                {
+                    sheet.RuntimeStatusMessage = message;
+                    sheet.IsRuntimeUnavailable = true;
+                }
+            }
+            workspace.StatusText = "오프라인";
+            workspace.ConnectionState = RuntimeConnectionState.Disconnected;
             ShowInventoryIfActive(connection);
+        }
+
+        private static void MarkConnected(ConnectionWorkspaceViewModel workspace, string inventoryStatus)
+        {
+            foreach (SheetViewModel sheet in workspace.Sheets)
+            {
+                if (!sheet.IsSyncEnabled && !workspace.IsLocalDocker) continue;
+                sheet.RuntimeStatusMessage = sheet.IsSyncEnabled ? inventoryStatus : string.Empty;
+                sheet.IsRuntimeUnavailable = false;
+            }
+            workspace.StatusText = "온라인";
+            workspace.ConnectionState = RuntimeConnectionState.Connected;
         }
 
         private async void AutoSyncTimer_Tick(object? sender, EventArgs e)
         {
             if (_disposed || !_started) return;
             ReconcileWatchers();
-            await Task.WhenAll(_connections.Values.Where(CanRefresh)
-                .Select(connection => connection.Pump.RequestAsync()).ToArray());
+            await Task.WhenAll(_connections.Values.Where(CanProbe)
+                .Select(connection => connection.RequestAsync(DockerInventorySections.None)).ToArray());
         }
 
         private void SheetManager_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -314,12 +478,22 @@ namespace DockerDiagram.ApplicationServices
         private async Task MonitorEventsLoopAsync(WorkspaceSync connection, CancellationToken cancellationToken)
         {
             var progress = new Progress<Message>(message => OnDockerEventReceived(connection, message, cancellationToken));
+            bool reconcileAfterReconnect = false;
+            bool recoveryRequested = false;
             while (!cancellationToken.IsCancellationRequested)
             {
+                long subscriptionStart = Stopwatch.GetTimestamp();
                 TimeSpan delay = RuntimeSyncTiming.InitialRetryDelay;
                 try
                 {
-                    await connection.Workspace.DockerService.MonitorDockerEventsAsync(progress, cancellationToken);
+                    Task monitor = connection.Workspace.DockerService.MonitorDockerEventsAsync(progress, cancellationToken);
+                    if (reconcileAfterReconnect)
+                    {
+                        connection.QueueSections(DockerInventorySections.All);
+                        reconcileAfterReconnect = false;
+                        recoveryRequested = true;
+                    }
+                    await monitor;
                 }
                 catch (Exception ex) when (cancellationToken.IsCancellationRequested &&
                     ex is OperationCanceledException or IOException or ObjectDisposedException)
@@ -332,6 +506,9 @@ namespace DockerDiagram.ApplicationServices
                     delay = RuntimeSyncTiming.FailureRetryDelay;
                 }
 
+                // 빠르게 실패하는 이벤트 스트림은 재시도마다 전체 조회를 반복하지 않습니다.
+                if (!recoveryRequested || Stopwatch.GetElapsedTime(subscriptionStart) >= RuntimeSyncTiming.RuntimePollInterval)
+                    reconcileAfterReconnect = true;
                 try
                 {
                     await Task.Delay(delay, cancellationToken);
@@ -349,11 +526,44 @@ namespace DockerDiagram.ApplicationServices
             CancellationToken cancellationToken)
         {
             if (cancellationToken.IsCancellationRequested || !IsDiagramRelevantDockerEvent(message)) return;
+            DockerInventorySections sections = SectionsForEvent(
+                message, connection.Workspace.RuntimeKind == RuntimeKind.DockerSwarm);
+            if (sections == DockerInventorySections.None) return;
             _dialogService.BeginInvokeOnUiThread(() =>
             {
                 if (cancellationToken.IsCancellationRequested || !CanRefresh(connection)) return;
-                connection.ScheduleEventRefresh();
+                connection.ScheduleEventRefresh(sections);
             });
+        }
+
+        internal static DockerInventorySections SectionsForEvent(Message message, bool isSwarm)
+        {
+            string type = (message.Type ?? string.Empty).ToLowerInvariant();
+            if (isSwarm)
+            {
+                return type switch
+                {
+                    "container" or "service" or "task" => DockerInventorySections.Containers,
+                    "node" => DockerInventorySections.Nodes | DockerInventorySections.Containers,
+                    "network" => DockerInventorySections.Networks,
+                    "volume" => DockerInventorySections.Volumes,
+                    "secret" => DockerInventorySections.Secrets,
+                    "config" => DockerInventorySections.Configs,
+                    "swarm" => DockerInventorySections.Swarm,
+                    _ => DockerInventorySections.None
+                };
+            }
+
+            string action = (message.Action ?? string.Empty).ToLowerInvariant();
+            return type switch
+            {
+                "container" when action is "start" or "stop" or "die" or "kill" or "restart" or "pause" or "unpause" or "oom" ||
+                                 action.StartsWith("health_status", StringComparison.Ordinal)
+                    => DockerInventorySections.Containers,
+                "container" or "network" or "volume" => DockerInventorySections.EngineTopology,
+                "image" => DockerInventorySections.Images,
+                _ => DockerInventorySections.None
+            };
         }
 
         public static bool IsDiagramRelevantDockerEvent(Message message)
@@ -395,6 +605,11 @@ namespace DockerDiagram.ApplicationServices
             private readonly DispatcherTimer _eventTimer;
             private CancellationTokenSource? _events;
             private Task? _eventTask;
+            private int _requestedSections;
+            private int _immediateHealthCheck;
+            private DockerInventorySections _eventSections;
+            private long? _lastFullRefresh;
+            private long? _lastKubernetesRefresh;
 
             public WorkspaceSync(DockerSyncCoordinator owner, ConnectionWorkspaceViewModel workspace)
             {
@@ -408,12 +623,19 @@ namespace DockerDiagram.ApplicationServices
 
             public ConnectionWorkspaceViewModel Workspace { get; }
             public CancellationToken Token { get; }
-            public CoalescingAsyncRequestPump Pump { get; }
+            private CoalescingAsyncRequestPump Pump { get; }
+            public DockerInventorySections FailedSections { get; set; }
+            public int ConsecutiveHealthFailures { get; set; }
+            public bool IsFullRefreshDue => _lastFullRefresh is not { } last ||
+                Stopwatch.GetElapsedTime(last) >= RuntimeSyncTiming.DockerFullReconciliationInterval;
+            public bool IsKubernetesRefreshDue => _lastKubernetesRefresh is not { } last ||
+                Stopwatch.GetElapsedTime(last) >= RuntimeSyncTiming.KubernetesInventoryInterval;
+
             public DockerRuntimeInventory Inventory { get; set; } = new();
             public DockerSheetTopologyService Topology { get; } = new();
             public string Status { get; set; } = "Docker 리소스 불러오는 중…";
             public bool IsPaused { get; set; }
-            public bool IsObserving { get; set; }
+            public bool IsRefreshingInventory { get; set; }
 
             public void StartEventMonitor()
             {
@@ -424,21 +646,43 @@ namespace DockerDiagram.ApplicationServices
                 _eventTask = Task.Run(() => _owner.MonitorEventsLoopAsync(this, token), token);
             }
 
-            public void ScheduleEventRefresh()
+            public void RecordFullRefresh() => _lastFullRefresh = Stopwatch.GetTimestamp();
+            public void RecordKubernetesRefresh() => _lastKubernetesRefresh = Stopwatch.GetTimestamp();
+
+            public Task RequestAsync(DockerInventorySections sections, bool requireImmediateHealthCheck = false)
             {
-                _eventTimer.Stop();
-                _eventTimer.Start();
+                QueueSections(sections);
+                if (requireImmediateHealthCheck)
+                    Interlocked.Exchange(ref _immediateHealthCheck, 1);
+                return Pump.RequestAsync();
+            }
+
+            public void QueueSections(DockerInventorySections sections) =>
+                Interlocked.Or(ref _requestedSections, (int)sections);
+
+            public DockerInventorySections TakeRequestedSections() =>
+                (DockerInventorySections)Interlocked.Exchange(ref _requestedSections, 0);
+
+            public bool TakeImmediateHealthCheck() => Interlocked.Exchange(ref _immediateHealthCheck, 0) != 0;
+
+            public void ScheduleEventRefresh(DockerInventorySections sections)
+            {
+                _eventSections |= sections;
+                if (!_eventTimer.IsEnabled) _eventTimer.Start();
             }
 
             private async void EventTimer_Tick(object? sender, EventArgs e)
             {
                 _eventTimer.Stop();
-                await Pump.RequestAsync();
+                DockerInventorySections sections = _eventSections;
+                _eventSections = DockerInventorySections.None;
+                await RequestAsync(sections);
             }
 
             public void StopEventMonitor()
             {
                 _eventTimer.Stop();
+                _eventSections = DockerInventorySections.None;
                 if (_events is not { } events) return;
 
                 Task? task = _eventTask;

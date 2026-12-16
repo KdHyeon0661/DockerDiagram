@@ -1,16 +1,20 @@
 using System.Collections;
+using System.Globalization;
 using DockerDiagram.Common;
 using DockerDiagram.Models;
+using DockerDiagram.ViewModels;
 using YamlDotNet.Serialization;
 
 namespace DockerDiagram.ApplicationServices
 {
     internal static class ComposeYamlHelper
     {
-        private static readonly IDeserializer RawDeserializer = new DeserializerBuilder().Build();
+        private static readonly IDeserializer RawDeserializer = new DeserializerBuilder()
+            .WithAttemptingUnquotedStringTypeDeserialization()
+            .Build();
 
         private static readonly ISerializer RawSerializer = new SerializerBuilder()
-            .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull | DefaultValuesHandling.OmitEmptyCollections)
+            .WithQuotingNecessaryStrings(quoteYaml1_1Strings: true)
             .Build();
 
         public static Dictionary<object, object>? ParseMapping(string? yaml)
@@ -34,6 +38,36 @@ namespace DockerDiagram.ApplicationServices
         public static string SerializeObject(object? value) =>
             value == null ? string.Empty : RawSerializer.Serialize(value);
 
+        internal static string ReadContainerCommand(object? value) => value switch
+        {
+            string command => command,
+            IEnumerable items when value is not IDictionary => string.Join(" ", items.Cast<object?>()
+                .Select(item => QuoteCommandArgument(Convert.ToString(item, CultureInfo.InvariantCulture) ?? string.Empty))),
+            _ => string.Empty
+        };
+
+        private static string QuoteCommandArgument(string argument) =>
+            argument.Length == 0 || argument.Any(ch => char.IsWhiteSpace(ch) || ch is '\'' or '"')
+                ? "'" + argument.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'"
+                : argument;
+
+        internal static bool ReadContainerTty(Dictionary<object, object>? service) =>
+            bool.TryParse(GetValue(service, "tty")?.ToString(), out bool tty) && tty;
+
+        internal static void RestoreLegacyContainerFields(NodeViewModel node, Dictionary<object, object>? originalService)
+        {
+            var service = originalService ?? ParseMapping(node.ComposeRawServiceYaml);
+            if (service == null)
+                return;
+
+            if (string.IsNullOrEmpty(node.ContainerCommand))
+                node.ContainerCommand = ReadContainerCommand(GetValue(service, "command"));
+            if (!node.ContainerTty)
+                node.ContainerTty = ReadContainerTty(service);
+            if (string.IsNullOrEmpty(node.ContainerNetworkMode))
+                node.ContainerNetworkMode = GetValue(service, "network_mode")?.ToString() ?? string.Empty;
+        }
+
         public static Dictionary<object, object>? GetMapping(object? value)
         {
             return value switch
@@ -51,7 +85,7 @@ namespace DockerDiagram.ApplicationServices
 
             foreach (KeyValuePair<object, object> entry in map)
             {
-                if (string.Equals(entry.Key?.ToString(), key, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(entry.Key?.ToString(), key, StringComparison.Ordinal))
                     return entry.Value;
             }
 
@@ -118,14 +152,7 @@ namespace DockerDiagram.ApplicationServices
             }
 
             Dictionary<object, object>? map = GetMapping(value);
-            if (map != null)
-            {
-                return map.Select(entry => entry.Value == null
-                        ? entry.Key.ToString() ?? string.Empty
-                        : $"{entry.Key}={entry.Value}")
-                    .Where(item => !string.IsNullOrWhiteSpace(item))
-                    .ToList();
-            }
+            if (map != null) return FormatMappingEntries(map);
 
             return [value.ToString() ?? string.Empty];
         }
@@ -133,14 +160,15 @@ namespace DockerDiagram.ApplicationServices
         public static List<string> ToEnvironmentList(object? value)
         {
             Dictionary<object, object>? map = GetMapping(value);
-            if (map == null) return ToStringList(value);
+            return map == null ? ToStringList(value) : FormatMappingEntries(map);
+        }
 
-            return map.Select(entry => entry.Value == null
+        private static List<string> FormatMappingEntries(Dictionary<object, object> map) =>
+            map.Select(entry => entry.Value == null
                     ? entry.Key.ToString() ?? string.Empty
                     : $"{entry.Key}={entry.Value}")
                 .Where(item => !string.IsNullOrWhiteSpace(item))
                 .ToList();
-        }
 
         public static List<string> ToPortBindingList(object? value)
         {
@@ -165,30 +193,18 @@ namespace DockerDiagram.ApplicationServices
 
         public static List<VolumeMountInfo> ToVolumeMounts(object? value)
         {
-            var result = new List<VolumeMountInfo>();
-            if (value == null) return result;
-
-            if (value is string scalar)
+            if (value is IEnumerable items && value is not (string or IDictionary))
             {
-                VolumeMountInfo? parsed = ParseShortVolume(scalar);
-                if (parsed != null) result.Add(parsed);
-                return result;
-            }
-
-            if (value is IEnumerable enumerable && value is not IDictionary)
-            {
-                foreach (object? item in enumerable)
+                var result = new List<VolumeMountInfo>();
+                foreach (object? item in items)
                 {
-                    VolumeMountInfo? mount = ToVolumeMount(item);
-                    if (mount != null) result.Add(mount);
+                    if (ToVolumeMount(item) is { } mount) result.Add(mount);
                 }
 
                 return result;
             }
 
-            VolumeMountInfo? single = ToVolumeMount(value);
-            if (single != null) result.Add(single);
-            return result;
+            return ToVolumeMount(value) is { } single ? [single] : [];
         }
 
         public static List<string> ToListOrMappingKeys(object? value)
@@ -289,7 +305,7 @@ namespace DockerDiagram.ApplicationServices
         }
 
         public static bool HasKey(Dictionary<object, object> map, string key) =>
-            map.Keys.Any(candidate => string.Equals(candidate?.ToString(), key, StringComparison.OrdinalIgnoreCase));
+            map.Keys.Any(candidate => string.Equals(candidate?.ToString(), key, StringComparison.Ordinal));
 
         private static VolumeMountInfo? ToVolumeMount(object? item)
         {

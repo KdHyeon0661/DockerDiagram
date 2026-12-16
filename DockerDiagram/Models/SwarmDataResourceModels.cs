@@ -1,4 +1,5 @@
 using System.Text;
+using DockerDiagram.Common;
 using System.Text.RegularExpressions;
 
 namespace DockerDiagram.Models
@@ -56,6 +57,18 @@ namespace DockerDiagram.Models
             if (string.IsNullOrWhiteSpace(ResourceName)) throw new ArgumentException("Resource 이름이 비어 있습니다.", nameof(ResourceName));
             if (string.IsNullOrWhiteSpace(FileName)) throw new ArgumentException("Container target 이름이 비어 있습니다.", nameof(FileName));
         }
+
+        internal static void ValidateReferences(
+            IReadOnlyList<SwarmServiceResourceReferenceOptions> secrets,
+            IReadOnlyList<SwarmServiceResourceReferenceOptions> configs)
+        {
+            foreach (SwarmServiceResourceReferenceOptions reference in secrets) reference.Validate();
+            foreach (SwarmServiceResourceReferenceOptions reference in configs) reference.Validate();
+            if (CollectionChecks.HasDuplicates(secrets.Select(reference => reference.FileName), StringComparer.Ordinal))
+                throw new ArgumentException("중복된 Secret target 이름이 있습니다.", nameof(SwarmServiceTopologyUpdateOptions.Secrets));
+            if (CollectionChecks.HasDuplicates(configs.Select(reference => reference.FileName), StringComparer.Ordinal))
+                throw new ArgumentException("중복된 Config target 이름이 있습니다.", nameof(SwarmServiceTopologyUpdateOptions.Configs));
+        }
     }
 
     public sealed class SwarmServiceTopologyUpdateOptions
@@ -69,12 +82,7 @@ namespace DockerDiagram.Models
         public void Validate()
         {
             Service.Validate();
-            foreach (SwarmServiceResourceReferenceOptions reference in Secrets) reference.Validate();
-            foreach (SwarmServiceResourceReferenceOptions reference in Configs) reference.Validate();
-            if (Secrets.GroupBy(reference => reference.FileName, StringComparer.Ordinal).Any(group => group.Count() > 1))
-                throw new ArgumentException("중복된 Secret target 이름이 있습니다.", nameof(Secrets));
-            if (Configs.GroupBy(reference => reference.FileName, StringComparer.Ordinal).Any(group => group.Count() > 1))
-                throw new ArgumentException("중복된 Config target 이름이 있습니다.", nameof(Configs));
+            SwarmServiceResourceReferenceOptions.ValidateReferences(Secrets, Configs);
         }
     }
 }

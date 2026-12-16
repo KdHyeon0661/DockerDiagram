@@ -6,6 +6,7 @@ using System.Net;
 using System.Threading.Tasks;
 using System.Windows;
 using Docker.DotNet.Models;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Infrastructure;
@@ -350,9 +351,15 @@ namespace DockerDiagram.ViewModels
             OnPropertyChanged(nameof(IPv6Details));
         }
 
-        public async Task RefreshAvailableNetworksAsync(
+        public Task RefreshAvailableNetworksAsync(
             bool force = false,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default) =>
+            RefreshAvailableNetworksAsync(null, force, cancellationToken);
+
+        internal async Task RefreshAvailableNetworksAsync(
+            DockerRuntimeInventory? observed,
+            bool force,
+            CancellationToken cancellationToken)
         {
             if (!force && DateTimeOffset.UtcNow - _availableNetworksRefreshedAt < RuntimeSyncTiming.ResourceCacheTtl)
                 return;
@@ -370,7 +377,10 @@ namespace DockerDiagram.ViewModels
 
             if (sheet.DockerService is not INetworkService networkService)
                 return;
-            var networks = await networkService.GetNetworksAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            bool canReuseInventory = !force && !sheet.IsRuntimeMutationInProgress;
+            var networks = (canReuseInventory ? observed?.GetObservedNetworks(networkService) : null) ??
+                await networkService.GetNetworksAsync(cancellationToken);
             var connectedIds = Details.Select(item => item.NetworkId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             UpdateAvailableNetworks(networks
                 .Where(network => !string.IsNullOrWhiteSpace(network.Id) &&
@@ -416,12 +426,13 @@ namespace DockerDiagram.ViewModels
         private void UpdateAvailableNetworks(IEnumerable<ContainerNetworkChoice> choices)
         {
             string? previousId = SelectedNetworkToConnect?.Id;
-            AvailableNetworks.Clear();
-            foreach (ContainerNetworkChoice network in choices.OrderBy(network => network.Name, StringComparer.OrdinalIgnoreCase))
-                AvailableNetworks.Add(network);
-            SelectedNetworkToConnect = AvailableNetworks.FirstOrDefault(network =>
-                string.Equals(network.Id, previousId, StringComparison.OrdinalIgnoreCase))
-                ?? AvailableNetworks.FirstOrDefault();
+            var ordered = choices.OrderBy(network => network.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (ObservableCollectionUpdates.Update(AvailableNetworks, ordered) || SelectedNetworkToConnect == null)
+            {
+                SelectedNetworkToConnect = AvailableNetworks.FirstOrDefault(network =>
+                    string.Equals(network.Id, previousId, StringComparison.OrdinalIgnoreCase))
+                    ?? AvailableNetworks.FirstOrDefault();
+            }
             _availableNetworksRefreshedAt = DateTimeOffset.UtcNow;
         }
 

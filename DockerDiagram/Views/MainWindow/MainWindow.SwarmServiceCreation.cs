@@ -23,12 +23,13 @@ namespace DockerDiagram
             IReadOnlyList<SwarmDataResourceSnapshot> configs =
                 viewModel.Explorer.GetSwarmDataResources(SwarmDataResourceKind.Config);
 
+            var keepLocal = viewModel.ActiveSheet.CaptureDockerDesignEdit();
             var dialog = new Views.SwarmServiceCreateDialog(secrets, configs)
             {
                 Owner = this
             };
             if (dialog.ShowDialog() == true && dialog.CreateOptions != null)
-                await viewModel.CreateSwarmServiceNodeAsync(dialog.CreateOptions, x, y);
+                await viewModel.CreateSwarmServiceNodeAsync(dialog.CreateOptions, x, y, stageOnly: keepLocal());
         }
     }
 }

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using System.Windows.Media;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Infrastructure;
@@ -286,7 +287,6 @@ namespace DockerDiagram.ViewModels
                     return false;
                 }
 
-                Id = match.Id;
                 RuntimeResourceId = match.Id;
                 if (!External && string.IsNullOrWhiteSpace(ComposeNetworkName))
                     Title = match.Name;
@@ -340,7 +340,7 @@ namespace DockerDiagram.ViewModels
                     catch (Exception ex)
                     {
                         // 1. 도커 엔진 특성상 무시 가능한 에러 (이미 연결된 상태)
-                        if (DockerErrorClassifier.IsConflict(ex))
+                        if (DockerErrorClassifier.IsConflict(ex) && await IsDockerMemberAsync(node))
                         {
                             AppLog.Info($"'{node.Name}' 컨테이너는 이미 '{Title}' 네트워크에 연결되어 있습니다.");
                         }
@@ -416,6 +416,17 @@ namespace DockerDiagram.ViewModels
             ResourceKind != RuntimeResourceKind.SwarmOverlayNetwork &&
             !string.IsNullOrEmpty(node.ContainerId);
 
+        internal bool WillChangeDockerNetworkMembership(NodeViewModel node) =>
+            CanChangeDockerNetworkMembership(node, ShouldApplyNetworkMembershipToRuntime(node, isRestoring: false));
+
+        private async Task<bool> IsDockerMemberAsync(NodeViewModel node)
+        {
+            if (_networkService is not IContainerService containers) return false;
+            var inspect = await containers.InspectContainerAsync(node.ContainerId);
+            return inspect.NetworkSettings?.Networks?.Values.Any(network =>
+                string.Equals(network.NetworkID, DockerNetworkId, StringComparison.OrdinalIgnoreCase)) == true;
+        }
+
         /// <summary>
         /// 사용자가 마우스로 그룹 전체를 드래그할 때, 그룹 자체의 위치뿐만 아니라 내부에 포함된 모든 자식 노드들의 위치도 함께 이동시킵니다.
         /// </summary>
@@ -456,6 +467,8 @@ namespace DockerDiagram.ViewModels
         /// Docker 네트워크 멤버십은 바꾸지 않으면서, 자동 배치상 네트워크 내부에 놓인
         /// 보조 노드(예: 볼륨)를 그룹 드래그에만 함께 이동시킵니다.
         /// </summary>
+        internal bool IsLayoutAttached(NodeViewModel node) => _layoutAttachedNodes.Contains(node);
+
         public void SetLayoutAttachedNodes(IEnumerable<NodeViewModel> nodes)
         {
             _layoutAttachedNodes.Clear();
@@ -595,43 +608,39 @@ namespace DockerDiagram.ViewModels
         /// <summary>
         /// 그룹에 포함된 모든 컨테이너 노드를 의존성(선 연결) 순서에 맞춰서 순차적으로 시작(Start)합니다.
         /// </summary>
-        private async Task StartAllContainers()
-        {
-            var executionOrder = GetExecutionOrder();
-            if (executionOrder == null || executionOrder.Count == 0) return;
-
-            foreach (var node in executionOrder)
-            {
-                if (node.IsRunning) continue;
-                if (node.StartCommand.CanExecute(null))
-                {
-                    await node.StartCommand.ExecuteAsync(null);
-                    await Task.Delay(RuntimeSyncTiming.GroupStartStagger); // 컨테이너 간 시작 안정화 시간
-                }
-            }
-            _dialogService.ShowMessage("전체 실행 완료");
-        }
+        private Task StartAllContainers() => ControlAllContainersAsync(start: true);
 
         /// <summary>
         /// 그룹에 포함된 모든 컨테이너 노드를 시작할 때의 역순으로 안전하게 정지(Stop)시킵니다.
         /// </summary>
-        private async Task StopAllContainers()
+        private Task StopAllContainers() => ControlAllContainersAsync(start: false);
+
+        private async Task ControlAllContainersAsync(bool start)
         {
             var executionOrder = GetExecutionOrder();
             if (executionOrder == null || executionOrder.Count == 0) return;
 
-            executionOrder.Reverse(); // 정지는 시작의 역순으로!
+            if (!start)
+                executionOrder.Reverse();
 
-            foreach (var node in executionOrder)
+            var unconfirmed = new List<string>();
+            foreach (NodeViewModel node in executionOrder)
             {
-                if (!node.IsRunning) continue;
-                if (node.StopCommand.CanExecute(null))
+                var command = start ? node.StartCommand : node.StopCommand;
+                if (command.CanExecute(null))
                 {
-                    await node.StopCommand.ExecuteAsync(null);
-                    await Task.Delay(RuntimeSyncTiming.GroupStopStagger); // 정지는 비교적 빠르게 처리
+                    await command.ExecuteAsync(null);
+                    await Task.Delay(start ? RuntimeSyncTiming.GroupStartStagger : RuntimeSyncTiming.GroupStopStagger);
                 }
+                if (!node.IsDockerConnected || node.IsRunning != start)
+                    unconfirmed.Add(node.Name);
             }
-            _dialogService.ShowMessage("전체 정지 완료");
+
+            string action = start ? "실행" : "정지";
+            int confirmed = executionOrder.Count - unconfirmed.Count;
+            _dialogService.ShowMessage(unconfirmed.Count == 0
+                ? $"전체 {action} 완료"
+                : $"{action} 확인 {confirmed}/{executionOrder.Count}\n{action}을 확인하지 못한 컨테이너: {string.Join(", ", unconfirmed)}");
         }
 
         /// <summary>
@@ -644,50 +653,34 @@ namespace DockerDiagram.ViewModels
             var containers = ContainedNodes.Where(n => n.Type == NodeType.Container).ToList();
             if (containers.Count == 0) return null;
 
-            var dependencies = new Dictionary<NodeViewModel, List<NodeViewModel>>();
-            var inDegree = new Dictionary<NodeViewModel, int>(); // 진입 차수 (나를 가리키는 화살표 개수)
-
-            foreach (var c in containers)
+            // 의존성을 먼저 방문하고, 방문 중인 노드로 돌아가는 순환 간선만 실행 순서에서 건너뜁니다.
+            var members = containers.ToHashSet<NodeViewModel>(ReferenceEqualityComparer.Instance);
+            var dependencies = containers.ToDictionary(container => container,
+                container => DockerGroupConnections.DependencyTargets(ParentSheet, container)
+                    .Where(members.Contains).ToArray());
+            var discovered = new HashSet<NodeViewModel>(ReferenceEqualityComparer.Instance);
+            var order = new List<NodeViewModel>(containers.Count);
+            var pending = new Stack<(NodeViewModel Node, int NextDependency)>();
+            foreach (NodeViewModel root in containers)
             {
-                dependencies[c] = [];
-                inDegree[c] = 0;
-            }
-
-            foreach (var conn in ParentSheet.Connectors)
-            {
-                if (conn.RelationType != RelationType.Dependency) continue;
-
-                if (conn.Source is NodeViewModel sourceNode && conn.Target is NodeViewModel targetNode)
+                if (!discovered.Add(root)) continue;
+                pending.Push((root, 0));
+                while (pending.TryPop(out var frame))
                 {
-                    // 그룹 안의 컨테이너들끼리의 연결선만 분석
-                    if (containers.Contains(sourceNode) && containers.Contains(targetNode))
+                    NodeViewModel[] targets = dependencies[frame.Node];
+                    if (frame.NextDependency == targets.Length)
                     {
-                        dependencies[targetNode].Add(sourceNode);
-                        inDegree[sourceNode]++; // Target에 의존하므로 Source의 진입 차수 증가
+                        order.Add(frame.Node);
+                        continue;
                     }
+
+                    NodeViewModel target = targets[frame.NextDependency];
+                    pending.Push((frame.Node, frame.NextDependency + 1));
+                    if (discovered.Add(target))
+                        pending.Push((target, 0));
                 }
             }
 
-            var queue = new Queue<NodeViewModel>();
-            // 진입 차수가 0인 (아무에게도 의존하지 않는 가장 밑바닥) 노드부터 큐에 삽입
-            foreach (var c in containers) { if (inDegree[c] == 0) queue.Enqueue(c); }
-
-            var order = new List<NodeViewModel>();
-            while (queue.Count > 0)
-            {
-                var current = queue.Dequeue();
-                order.Add(current);
-
-                // 현재 노드에 의존하던 다음 노드들의 차수를 깎고, 0이 되면 큐에 삽입
-                foreach (var dependent in dependencies[current])
-                {
-                    inDegree[dependent]--;
-                    if (inDegree[dependent] == 0) queue.Enqueue(dependent);
-                }
-            }
-
-            // 연결되지 않은 독립 노드도 결과에 포함합니다.
-            foreach (var c in containers) { if (!order.Contains(c)) order.Add(c); }
             return order;
         }
         #endregion

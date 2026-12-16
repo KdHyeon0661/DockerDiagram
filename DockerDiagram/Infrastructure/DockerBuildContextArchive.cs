@@ -18,8 +18,11 @@ namespace DockerDiagram.Infrastructure
             CancellationToken cancellationToken)
         {
             string root = Path.GetFullPath(contextPath);
-            var ignoreMatcher = DockerIgnoreMatcher.Load(root);
             string normalizedDockerfile = NormalizeRelativePath(dockerfileRelativePath);
+            string ignoreRelativePath = normalizedDockerfile + ".dockerignore";
+            if (!File.Exists(Path.Combine(root, ignoreRelativePath)))
+                ignoreRelativePath = ".dockerignore";
+            var ignoreMatcher = DockerIgnoreMatcher.Load(Path.Combine(root, ignoreRelativePath));
 
             using var archive = File.Create(archivePath);
             using var writer = new TarWriter(archive, leaveOpen: false);
@@ -29,6 +32,7 @@ namespace DockerDiagram.Infrastructure
                 root,
                 root,
                 normalizedDockerfile,
+                ignoreRelativePath,
                 ignoreMatcher,
                 cancellationToken);
         }
@@ -38,6 +42,7 @@ namespace DockerDiagram.Infrastructure
             string root,
             string directory,
             string dockerfileRelativePath,
+            string ignoreRelativePath,
             DockerIgnoreMatcher ignoreMatcher,
             CancellationToken cancellationToken)
         {
@@ -49,7 +54,7 @@ namespace DockerDiagram.Infrastructure
                 bool isDirectory = attributes.HasFlag(FileAttributes.Directory);
                 bool isSymbolicLink = attributes.HasFlag(FileAttributes.ReparsePoint);
                 bool requiredBuildFile = relativePath.Equals(dockerfileRelativePath, StringComparison.OrdinalIgnoreCase) ||
-                                         relativePath.Equals(".dockerignore", StringComparison.OrdinalIgnoreCase);
+                                         relativePath.Equals(ignoreRelativePath, StringComparison.OrdinalIgnoreCase);
                 bool ignored = !requiredBuildFile && ignoreMatcher.IsIgnored(relativePath, isDirectory);
 
                 if (!ignored)
@@ -77,6 +82,7 @@ namespace DockerDiagram.Infrastructure
                         root,
                         path,
                         dockerfileRelativePath,
+                        ignoreRelativePath,
                         ignoreMatcher,
                         cancellationToken);
                 }
@@ -107,9 +113,8 @@ namespace DockerDiagram.Infrastructure
 
             private DockerIgnoreMatcher(IReadOnlyList<IgnoreRule> rules) => _rules = rules;
 
-            public static DockerIgnoreMatcher Load(string root)
+            public static DockerIgnoreMatcher Load(string ignoreFile)
             {
-                string ignoreFile = Path.Combine(root, ".dockerignore");
                 if (!File.Exists(ignoreFile))
                     return new DockerIgnoreMatcher([]);
 

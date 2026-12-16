@@ -56,6 +56,8 @@ namespace DockerDiagram.ViewModels
         private string _statsStatusText = string.Empty;
         private ContainerStats? _previousStats;
         private DateTimeOffset _previousStatsAt;
+        private string? _statsContainerId;
+        private long _sampleGeneration;
 
         public ContainerMonitoringViewModel(
             IContainerService containerService,
@@ -407,7 +409,11 @@ namespace DockerDiagram.ViewModels
             _statsTimer.Start();
         }
 
-        public void Stop() => _statsTimer?.Stop();
+        public void Stop()
+        {
+            _statsTimer?.Stop();
+            Interlocked.Increment(ref _sampleGeneration);
+        }
 
         public void Dispose()
         {
@@ -424,16 +430,24 @@ namespace DockerDiagram.ViewModels
 
         public async Task RefreshAsync(bool appendChartPoint = true)
         {
-            if (_disposed ||
-                !_isRunning() ||
+            string containerId = _getContainerId();
+            if (_disposed || !_isRunning() || string.IsNullOrWhiteSpace(containerId) ||
                 Interlocked.CompareExchange(ref _refreshInProgress, 1, 0) != 0)
             {
                 return;
             }
 
+            long generation = Interlocked.Read(ref _sampleGeneration);
             try
             {
-                var stats = await _containerService.GetContainerStatsAsync(_getContainerId());
+                if (!string.Equals(_statsContainerId, containerId, StringComparison.Ordinal))
+                {
+                    ResetForContainerChange();
+                    generation = Interlocked.Read(ref _sampleGeneration);
+                }
+
+                var stats = await _containerService.GetContainerStatsAsync(containerId);
+                if (!IsCurrentSample(containerId, generation)) return;
                 ApplyStats(stats, appendChartPoint);
                 HasStatsError = false;
                 StatsStatusText = string.Empty;
@@ -441,6 +455,7 @@ namespace DockerDiagram.ViewModels
             }
             catch (Exception ex)
             {
+                if (!IsCurrentSample(containerId, generation)) return;
                 HasStatsError = true;
                 StatsStatusText = "통계를 가져오지 못했습니다. 마지막 정상 측정값을 표시합니다.";
                 if (Interlocked.Exchange(ref _statsFailureReported, 1) == 0)
@@ -450,6 +465,32 @@ namespace DockerDiagram.ViewModels
             {
                 Volatile.Write(ref _refreshInProgress, 0);
             }
+        }
+
+        private bool IsCurrentSample(string containerId, long generation) =>
+            !_disposed && _isRunning() &&
+            generation == Interlocked.Read(ref _sampleGeneration) &&
+            string.Equals(containerId, _getContainerId(), StringComparison.Ordinal);
+
+        internal void ResetForContainerChange()
+        {
+            Interlocked.Increment(ref _sampleGeneration);
+            _statsContainerId = _getContainerId();
+            ResetCurrentStats();
+            NetworkIoTotal = "Total RX 0B  ·  TX 0B";
+            BlockIoTotal = "Total Read 0B  ·  Write 0B";
+            Volatile.Write(ref _statsFailureReported, 0);
+
+            if (_timeIndex == 0) return;
+            _cpuSeries.Points.Clear();
+            _memorySeries.Points.Clear();
+            _networkRxSeries.Points.Clear();
+            _networkTxSeries.Points.Clear();
+            _blockReadSeries.Points.Clear();
+            _blockWriteSeries.Points.Clear();
+            _timeIndex = 0;
+            UpdateAxisRange();
+            InvalidatePlots();
         }
 
         public void ApplyStats(ContainerStats stats, bool appendChartPoint = true)
@@ -494,17 +535,8 @@ namespace DockerDiagram.ViewModels
 
         public void ApplyStoppedState()
         {
-            HasStatsError = false;
-            StatsStatusText = string.Empty;
-            CpuUsage = "0.0%";
-            MemoryUsage = "0.0MB / 0.0MB";
-            MemoryUsedText = "0.0MB";
-            CpuValue = 0;
-            MemoryValue = 0;
-            NetworkIo = "RX 0B/s  ·  TX 0B/s";
-            BlockIo = "Read 0B/s  ·  Write 0B/s";
-            _previousStats = null;
-            _previousStatsAt = default;
+            Interlocked.Increment(ref _sampleGeneration);
+            ResetCurrentStats();
 
             bool alreadyAtZero = _cpuSeries.Points.Count == 0 ||
                                  (_cpuSeries.Points.Last().Y == 0 &&
@@ -525,6 +557,21 @@ namespace DockerDiagram.ViewModels
             _timeIndex++;
             UpdateAxisRange();
             InvalidatePlots();
+        }
+
+        private void ResetCurrentStats()
+        {
+            HasStatsError = false;
+            StatsStatusText = string.Empty;
+            CpuUsage = "0.0%";
+            MemoryUsage = "0.0MB / 0.0MB";
+            MemoryUsedText = "0.0MB";
+            CpuValue = 0;
+            MemoryValue = 0;
+            NetworkIo = "RX 0B/s  ·  TX 0B/s";
+            BlockIo = "Read 0B/s  ·  Write 0B/s";
+            _previousStats = null;
+            _previousStatsAt = default;
         }
 
         private async void StatsTimer_Tick(object? sender, EventArgs e)

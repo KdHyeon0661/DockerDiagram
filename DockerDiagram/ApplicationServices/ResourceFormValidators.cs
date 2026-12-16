@@ -18,18 +18,21 @@ namespace DockerDiagram.ApplicationServices
     {
         public static FormParseResult<IReadOnlyList<string>> ParseEnvironmentVariables(
             string? text,
-            Func<string, bool> keyValidator)
+            Func<string, bool> keyValidator,
+            bool allowInherited = false)
         {
             ArgumentNullException.ThrowIfNull(keyValidator);
             if (!KeyValueTextParser.TryParse(
                     text,
                     out _,
                     out KeyValueTextError? error,
+                    requireSeparator: !allowInherited,
                     ignoreCommentLines: true,
                     keyValidator: keyValidator))
             {
+                string format = allowInherited ? "KEY 또는 KEY=VALUE" : "KEY=VALUE";
                 return FormParseResult.Failure<IReadOnlyList<string>>(
-                    $"환경변수는 KEY=VALUE 형식이어야 합니다.\n입력값: {error!.Entry}");
+                    $"환경변수는 {format} 형식이어야 합니다.\n입력값: {error!.Entry}");
             }
 
             IReadOnlyList<string> entries = KeyValueTextParser.ReadEntries(text)

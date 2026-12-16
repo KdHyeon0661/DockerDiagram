@@ -17,6 +17,8 @@ namespace DockerDiagram.Views
         private readonly MainViewModel _mainVm;
         private readonly IDialogService _dialogService;
         private readonly RuntimeKind _runtimeKind;
+        private readonly ConnectionWorkspaceViewModel? _restoredWorkspace;
+        private CancellationTokenSource? _connectionAttempt;
 
         /// <summary>
         /// 원격 서버 연결 대화상자를 초기화하며, 통신 성공 시 새로운 시트를 추가할 메인 뷰모델과 커스텀 알림을 띄울 다이얼로그 서비스를 주입받습니다.
@@ -27,6 +29,7 @@ namespace DockerDiagram.Views
             _mainVm = mainVm;
             _dialogService = dialogService;
             _runtimeKind = runtimeKind;
+            Closed += (_, _) => _connectionAttempt?.Cancel();
 
             if (_runtimeKind == RuntimeKind.DockerSwarm)
             {
@@ -34,6 +37,25 @@ namespace DockerDiagram.Views
                 txtDialogTitle.Text = "Swarm Manager 연결 (SSH)";
                 txtName.Text = "Swarm Cluster";
             }
+        }
+
+        internal SshConnectionDialog(MainViewModel mainVm, IDialogService dialogService, ConnectionWorkspaceViewModel workspace)
+            : this(mainVm, dialogService, workspace.RuntimeKind)
+        {
+            _restoredWorkspace = workspace;
+            ConnectionProfile profile = workspace.Profile;
+            Title = "저장된 SSH 연결";
+            txtDialogTitle.Text = "저장된 SSH 연결 다시 연결";
+            txtName.Text = workspace.DisplayName;
+            txtIp.Text = profile.HostIp ?? string.Empty;
+            txtPort.Text = profile.SshPort.ToString();
+            txtUser.Text = profile.SshUsername ?? "root";
+            txtRemoteSocketPath.Text = ConnectionProfile.GetRemoteDockerSocketPath(profile);
+            txtKeyPath.Text = profile.SshKeyFilePath ?? string.Empty;
+            txtName.IsReadOnly = true;
+            txtIp.IsReadOnly = txtPort.IsReadOnly = txtUser.IsReadOnly = txtRemoteSocketPath.IsReadOnly =
+                !profile.RequiresRuntimeAttachment;
+            btnConnect.Content = "다시 연결";
         }
 
         // 1. OpenSSH 개인 키 파일 찾아보기
@@ -69,7 +91,12 @@ namespace DockerDiagram.Views
                 return;
             }
 
-            if (!int.TryParse(txtPort.Text, out int sshPort)) sshPort = 22;
+            if (!int.TryParse(txtPort.Text, out int sshPort) || sshPort is < 1 or > 65535)
+            {
+                _dialogService.ShowMessage("SSH 포트는 1~65535 사이의 숫자로 입력해 주세요.");
+                txtPort.Focus();
+                return;
+            }
 
             string socketPath;
             try
@@ -92,15 +119,16 @@ namespace DockerDiagram.Views
             string keyPath = txtKeyPath.Text.Trim();
             string profileName = txtName.Text.Trim();
             IDockerService? remoteDockerService = null;
-            bool tunnelAcquired = false;
+            SshTunnelManager.TunnelLease? tunnel = null;
             bool connectionHandled = false;
             string failureStage = "SSH 인증 및 터널 생성";
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_mainVm.LifetimeToken);
+            _connectionAttempt = attempt;
 
             try
             {
-                // 기존 터널이 있으면 로컬 포트를 재사용합니다.
-                int localPort = await SshTunnelManager.GetOrStartTunnelAsync(ip, sshPort, user, keyPath, socketPath, _dialogService);
-                tunnelAcquired = true;
+                tunnel = await SshTunnelManager.GetOrStartTunnelAsync(
+                    ip, sshPort, user, keyPath, socketPath, _dialogService, attempt.Token);
 
                 // 생성된 터널을 사용하는 연결 프로필
                 var remoteProfile = new ConnectionProfile
@@ -111,7 +139,7 @@ namespace DockerDiagram.Views
                     HostIp = ip,
                     SshUsername = user,
                     SshPort = sshPort,
-                    LocalTunnelPort = localPort,
+                    SshTunnel = tunnel,
 
                     // 다음 실행에서 재연결할 수 있도록 개인 키 경로를 저장합니다.
                     SshKeyFilePath = keyPath,
@@ -127,18 +155,18 @@ namespace DockerDiagram.Views
                 {
                     if (remoteDockerService is DockerApiService dockerApiService)
                     {
-                        await dockerApiService.VerifyConnectionAsync();
+                        await dockerApiService.VerifyConnectionAsync(attempt.Token);
                     }
-                    else if (!await remoteDockerService.PingAsync())
+                    else if (!await remoteDockerService.PingAsync(attempt.Token))
                     {
                         throw new InvalidOperationException("Docker Engine이 Ping에 응답하지 않았습니다.");
                     }
                 }
-                catch (Exception pingException)
+                catch (Exception pingException) when (!attempt.IsCancellationRequested)
                 {
                     // SSH가 원격 Unix 소켓을 열면서 남긴 오류가 도착할 시간을 잠시 줍니다.
-                    await System.Threading.Tasks.Task.Delay(150);
-                    string tunnelError = SshTunnelManager.GetRecentTunnelError(ip, sshPort, user, socketPath);
+                    await Task.Delay(150, attempt.Token);
+                    string tunnelError = tunnel.RecentError;
                     failureStage = ClassifyDockerFailureStage(tunnelError);
                     throw new InvalidOperationException(BuildDockerFailureMessage(socketPath, tunnelError, pingException), pingException);
                 }
@@ -154,7 +182,7 @@ namespace DockerDiagram.Views
                     if (remoteDockerService is not ISwarmService swarmService)
                         throw new InvalidOperationException("현재 연결은 Swarm API를 제공하지 않습니다.");
 
-                    var state = await swarmService.GetSwarmStateAsync();
+                    var state = await swarmService.GetSwarmStateAsync(attempt.Token);
                     if (!state.IsManager)
                     {
                         string detail = state.Membership switch
@@ -170,14 +198,26 @@ namespace DockerDiagram.Views
                     }
                 }
 
-                // 연결된 원격 호스트의 워크스페이스를 추가합니다.
-                var workspace = _mainVm.SheetManager.AddWorkspace(
-                    remoteProfile,
-                    remoteDockerService,
-                    activate: true,
-                    createInitialSheet: true);
-                _mainVm.SheetManager.EnterWorkspace(workspace);
-                connectionHandled = true;
+                attempt.Token.ThrowIfCancellationRequested();
+                ConnectionWorkspaceViewModel workspace;
+                if (_restoredWorkspace is { } restored)
+                {
+                    if (remoteDockerService is not DockerApiService verified)
+                        throw new InvalidOperationException("검증한 Docker 연결을 저장된 워크스페이스에 연결할 수 없습니다.");
+                    _mainVm.SheetManager.BindRestoredSshConnection(restored, verified);
+                    connectionHandled = true;
+                    _mainVm.DockerServiceFactory.Release(verified);
+                    workspace = restored;
+                }
+                else
+                {
+                    workspace = _mainVm.SheetManager.AddWorkspace(
+                        remoteProfile, remoteDockerService, activate: false, createInitialSheet: true);
+                    connectionHandled = true;
+                }
+                bool entered = _mainVm.SheetManager.EnterWorkspace(workspace);
+                if (entered && _restoredWorkspace != null)
+                    await _mainVm.RefreshRuntimeResourcesAsync().WaitAsync(attempt.Token);
 
                 _dialogService.ShowInfo(
                     _runtimeKind == RuntimeKind.DockerSwarm
@@ -185,23 +225,29 @@ namespace DockerDiagram.Views
                         : $"'{profileName}' 서버에 연결되었습니다.",
                     "연결 성공");
                 this.DialogResult = true;
-                this.Close();
+            }
+            catch (OperationCanceledException) when (attempt.IsCancellationRequested)
+            {
             }
             catch (Exception ex)
             {
-                _dialogService.ShowMessage($"연결 실패 단계: {failureStage}\n\n{ex.Message}");
+                if (!attempt.IsCancellationRequested)
+                    _dialogService.ShowMessage($"연결 실패 단계: {failureStage}\n\n{ex.Message}");
             }
             finally
             {
+                _connectionAttempt = null;
                 if (!connectionHandled)
                 {
-                    if (remoteDockerService != null && !_mainVm.DockerServiceFactory.Release(remoteDockerService))
+                    try
                     {
-                        remoteDockerService.Dispose();
+                        if (remoteDockerService != null && !_mainVm.DockerServiceFactory.Release(remoteDockerService))
+                            remoteDockerService.Dispose();
                     }
-
-                    if (tunnelAcquired)
-                        SshTunnelManager.ReleaseTunnel(ip, sshPort, user, socketPath);
+                    finally
+                    {
+                        tunnel?.Dispose();
+                    }
                 }
 
                 btnConnect.IsEnabled = true;

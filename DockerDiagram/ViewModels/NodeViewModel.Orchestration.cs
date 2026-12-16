@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Diagram;
@@ -45,10 +46,7 @@ namespace DockerDiagram.ViewModels
                         RuntimeLifecycleState.Unknown);
                     StatusColor = StatusColors.Unknown;
                     SwarmServiceInspectJson = "Swarm service not found.";
-                    SwarmTasks.Clear();
-                    SwarmTaskPlacements.Clear();
-                    OnPropertyChanged(nameof(SwarmTaskSummary));
-                    OnPropertyChanged(nameof(SwarmPlacementSummary));
+                    UpdateSwarmTaskRows([], []);
                     RaiseSwarmCommandStates();
                     return;
                 }
@@ -82,16 +80,9 @@ namespace DockerDiagram.ViewModels
                 SwarmServiceInspectJson = (await inspectTask).ToString() ?? string.Empty;
                 SwarmServiceTaskSnapshot taskSnapshot = await taskSnapshotTask;
                 IReadOnlyList<DockerSwarmTask> tasks = taskSnapshot.Tasks;
-                SwarmTasks.Clear();
-                foreach (var task in tasks)
-                    SwarmTasks.Add(task);
-                SwarmTaskPlacements.Clear();
-                foreach (var placement in SwarmTaskTopology.Build(tasks, taskSnapshot.Nodes))
-                    SwarmTaskPlacements.Add(placement);
+                UpdateSwarmTaskRows(tasks, SwarmTaskTopology.Build(tasks, taskSnapshot.Nodes));
                 OnPropertyChanged(nameof(CanScaleSwarmService));
                 OnPropertyChanged(nameof(SwarmReplicaSummary));
-                OnPropertyChanged(nameof(SwarmTaskSummary));
-                OnPropertyChanged(nameof(SwarmPlacementSummary));
                 RaiseSwarmCommandStates();
             }
             catch (Exception ex)
@@ -99,6 +90,16 @@ namespace DockerDiagram.ViewModels
                 SwarmServiceInspectJson = $"Swarm service refresh failed: {ex.Message}";
                 _dialogService.ShowError($"Swarm service 갱신 실패:\n{ex.Message}", "Swarm Service");
             }
+        }
+
+        private void UpdateSwarmTaskRows(IReadOnlyList<DockerSwarmTask> tasks, IReadOnlyList<SwarmTaskPlacement> placements)
+        {
+            bool tasksChanged = ObservableCollectionUpdates.Update(SwarmTasks, tasks,
+                (left, right) => left.HasSameValues(right));
+            bool placementsChanged = ObservableCollectionUpdates.Update(SwarmTaskPlacements, placements,
+                (left, right) => left.HasSameValues(right));
+            if (tasksChanged) OnPropertyChanged(nameof(SwarmTaskSummary));
+            if (tasksChanged || placementsChanged) OnPropertyChanged(nameof(SwarmPlacementSummary));
         }
 
         private async Task ExecuteScaleSwarmServiceAsync()
@@ -214,10 +215,7 @@ namespace DockerDiagram.ViewModels
             {
                 var pods = await kubernetesService.GetKubernetesPodsAsync();
                 var match = pods.FirstOrDefault(pod =>
-                                !string.IsNullOrWhiteSpace(ContainerId) &&
-                                pod.Id.Equals(ContainerId, StringComparison.OrdinalIgnoreCase))
-                            ?? pods.FirstOrDefault(pod =>
-                                pod.Name.Equals(Name, StringComparison.OrdinalIgnoreCase));
+                    pod.Id.Equals(ContainerId, StringComparison.Ordinal));
 
                 if (match == null)
                 {
@@ -299,6 +297,7 @@ namespace DockerDiagram.ViewModels
                     KubernetesApiResource,
                     KubernetesNamespace,
                     KubernetesResourceName);
+                RequireKubernetesUid(raw);
                 KubernetesPodJsonText = raw.ToString() ?? string.Empty;
                 KubernetesPodYamlText = await kubernetesService.GetKubernetesResourceYamlAsync(
                     KubernetesApiResource,
@@ -329,10 +328,12 @@ namespace DockerDiagram.ViewModels
 
             try
             {
+                string expectedUid = await VerifyKubernetesNodeIdentityAsync(kubernetesService);
                 await kubernetesService.ScaleKubernetesDeploymentAsync(
                     KubernetesNamespace,
                     KubernetesResourceName,
-                    TargetKubernetesReplicas);
+                    TargetKubernetesReplicas,
+                    expectedUid);
                 await RefreshKubernetesResourceAsync();
                 _dialogService.ShowInfo($"'{KubernetesResourceName}' deployment replica를 {TargetKubernetesReplicas}개로 변경했습니다.", "Kubernetes Scale");
                 NotifyModified();
@@ -357,10 +358,12 @@ namespace DockerDiagram.ViewModels
 
             try
             {
+                string expectedUid = await VerifyKubernetesNodeIdentityAsync(kubernetesService);
                 await kubernetesService.RolloutRestartKubernetesResourceAsync(
                     KubernetesApiResource,
                     KubernetesNamespace,
-                    KubernetesResourceName);
+                    KubernetesResourceName,
+                    expectedUid);
                 await RefreshKubernetesResourceAsync();
                 _dialogService.ShowInfo($"'{KubernetesResourceName}' deployment rollout restart를 요청했습니다.", "Kubernetes Rollout Restart");
                 NotifyModified();
@@ -386,10 +389,12 @@ namespace DockerDiagram.ViewModels
 
             try
             {
+                string expectedUid = await VerifyKubernetesNodeIdentityAsync(kubernetesService);
                 await kubernetesService.DeleteKubernetesResourceAsync(
                     KubernetesApiResource,
                     KubernetesNamespace,
-                    KubernetesResourceName);
+                    KubernetesResourceName,
+                    expectedUid);
 
                 if (ParentSheet != null)
                     await ParentSheet.RemoveNodeAsync(this);
@@ -399,6 +404,27 @@ namespace DockerDiagram.ViewModels
             catch (Exception ex)
             {
                 _dialogService.ShowError($"Kubernetes 리소스 삭제 실패:\n{ex.Message}", "Delete Kubernetes Resource");
+            }
+        }
+
+        private async Task<string> VerifyKubernetesNodeIdentityAsync(IKubernetesService service)
+        {
+            string expectedUid = ContainerId;
+            object raw = await service.InspectKubernetesResourceRawAsync(
+                KubernetesApiResource, KubernetesNamespace, KubernetesResourceName);
+            RequireKubernetesUid(raw);
+            if (!string.Equals(ContainerId, expectedUid, StringComparison.Ordinal))
+                throw new InvalidOperationException("Kubernetes 리소스 선택이 변경되었습니다. 다시 선택하세요.");
+            return expectedUid;
+        }
+
+        private void RequireKubernetesUid(object raw)
+        {
+            string? uid = (raw as Newtonsoft.Json.Linq.JObject)?["metadata"]?["uid"]?.ToString();
+            if (string.IsNullOrWhiteSpace(ContainerId) || !string.Equals(uid, ContainerId, StringComparison.Ordinal))
+            {
+                SetDockerConnection(false);
+                throw new InvalidOperationException("Kubernetes 리소스가 교체되었거나 사라졌습니다. 목록에서 다시 선택하세요.");
             }
         }
 
@@ -494,16 +520,13 @@ namespace DockerDiagram.ViewModels
             if (string.IsNullOrWhiteSpace(path))
                 return;
 
-            if (!_dialogService.ShowConfirm(
-                    $"선택한 manifest를 현재 Kubernetes context에 적용하시겠습니까?\n{path}",
-                    "Apply Kubernetes Manifest"))
-            {
-                return;
-            }
-
             try
             {
-                await kubernetesService.ApplyKubernetesManifestAsync(path);
+                KubernetesManifestReview review = await kubernetesService.ReviewKubernetesManifestAsync(path);
+                if (!_dialogService.ReviewKubernetesManifest(this, review) || !review.HasChanges)
+                    return;
+
+                await kubernetesService.ApplyKubernetesManifestAsync(review);
                 await RefreshKubernetesResourceAsync();
                 _dialogService.ShowInfo("Kubernetes manifest를 적용했습니다.", "Apply Kubernetes Manifest");
                 NotifyModified();

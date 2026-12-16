@@ -25,6 +25,13 @@ namespace DockerDiagram.Contracts
         bool ShowConfirm(string message, string title); // 사용자에게 예/아니오를 묻고 결과를 true/false로 반환합니다.
         void ShowInfo(string message, string title); // 정보(i) 아이콘이 포함된 안내 메시지 창을 띄웁니다.
         DialogChoice ShowYesNoCancel(string message, string title); // 예/아니오/취소 3가지 선택을 묻는 창을 띄웁니다.
+        bool ReviewDockerSynchronizationPlan(DiagramSyncPlan plan) =>
+            plan.CanApply && ShowConfirm(string.Join(Environment.NewLine,
+                new[] { plan.SummaryText }.Concat(plan.Items.Where(item => item.RequiresApply)
+                    .Select(item => $"{item.ActionText} · {item.ResourceKindText} · {item.ResourceName}"))),
+                "Docker 변경 비교");
+        bool ReviewKubernetesManifest(object ownerContext, KubernetesManifestReview review) =>
+            review.HasChanges && ShowConfirm(review.Summary, "Kubernetes Manifest 변경 검토");
         void ShowError(string message, string title); // 제목과 오류(X) 아이콘이 포함된 에러 메시지 창을 띄웁니다.
         bool ShowHostKeyConfirm(string host, string fingerprintText);
         string? ShowOpenFileDialog(string filter, string title, string? fileName = null);

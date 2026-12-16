@@ -1,3 +1,4 @@
+using DockerDiagram.ApplicationServices;
 using Docker.DotNet.Models;
 using DockerDiagram.Models;
 
@@ -72,6 +73,7 @@ namespace DockerDiagram.Infrastructure
                 {
                     Name = v.Name,
                     Id = v.Name,
+                    RuntimeVersion = DiagramSynchronizationOwnership.CreateVolumeVersion(v.CreatedAt, labels),
                     Driver = string.IsNullOrWhiteSpace(v.Driver) ? "local" : v.Driver,
                     Labels = labels,
                     ComposeProjectName = FirstNonEmpty(

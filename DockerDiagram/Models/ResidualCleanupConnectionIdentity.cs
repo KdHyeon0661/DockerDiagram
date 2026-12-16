@@ -18,8 +18,9 @@ namespace DockerDiagram.Models
             string endpoint = profile.Type switch
             {
                 EndpointType.SshRemote =>
-                    $"ssh|{Normalize(profile.HostIp)}|{profile.SshPort}|" +
-                    $"{Normalize(profile.RemoteDockerSocketPath)}",
+                    $"ssh-v2|{Normalize(profile.HostIp)}|{profile.SshPort}|" +
+                    $"{profile.SshUsername?.Trim()}|" +
+                    FirstNonEmpty(profile.RemoteDockerSocketPath, ConnectionProfile.DefaultRemoteDockerSocketPath).Trim(),
                 EndpointType.DockerContext =>
                     $"context|{Normalize(FirstNonEmpty(profile.DockerEndpoint, profile.DockerContextName))}|" +
                     $"{profile.DockerTlsEnabled}|{profile.DockerTlsSkipVerify}",
@@ -43,6 +44,9 @@ namespace DockerDiagram.Models
                     StringComparison.OrdinalIgnoreCase);
             }
 
+            if (operation.ConnectionType == EndpointType.SshRemote || profile.Type == EndpointType.SshRemote)
+                return false;
+
             if (!string.IsNullOrWhiteSpace(operation.ConnectionProfileId) &&
                 operation.ConnectionProfileId.Equals(profile.ProfileId, StringComparison.Ordinal))
             {
@@ -65,6 +69,9 @@ namespace DockerDiagram.Models
                     second.ConnectionIdentity,
                     StringComparison.OrdinalIgnoreCase);
             }
+
+            if (first.ConnectionType == EndpointType.SshRemote || second.ConnectionType == EndpointType.SshRemote)
+                return false;
 
             if (!string.IsNullOrWhiteSpace(first.ConnectionProfileId) &&
                 !string.IsNullOrWhiteSpace(second.ConnectionProfileId) &&

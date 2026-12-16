@@ -108,7 +108,10 @@
                     <TextBlock Grid.Row="1" Text="Kubernetes" FontSize="17" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}" Margin="0,12,0,0"/>
                 <TextBlock Grid.Row="2" Text="현재 kubectl Context가 선택한 클러스터를 열어 노드와 워크로드를 관리합니다."
                                Foreground="{StaticResource DialogMutedTextBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,18"/>
-                <Button Grid.Row="4" Content="현재 Context 열기" Style="{StaticResource PrimarySessionButtonStyle}" Click="OpenLocalKubernetes_Click"/>
+                    <StackPanel Grid.Row="4">
+                        <Button Content="현재 Context 열기" Style="{StaticResource PrimarySessionButtonStyle}" Click="OpenLocalKubernetes_Click"/>
+                        <Button Content="오프라인 설계" Margin="0,6,0,0" Click="OpenOfflineKubernetes_Click"/>
+                    </StackPanel>
                 </Grid>
             </Border>
 

@@ -70,8 +70,7 @@ namespace DockerDiagram
                 var dialog = new Views.SwarmStackDialog(_window._dialogService, draftState, reservedNames) { Owner = _window };
                 if (dialog.ShowDialog() != true) return;
 
-                _window.ViewModel.SheetManager.AddSwarmStackSheet();
-                SheetViewModel? sheet = _window.ViewModel.ActiveSheet;
+                SheetViewModel? sheet = _window.ViewModel.SheetManager.AddSwarmStackSheet(workspace);
                 if (sheet == null) return;
                 SwarmStackSheetState state = SwarmStackSheetRegistry.GetOrCreate(sheet, ordinal);
                 ApplyOptions(sheet, state, dialog.Options);
@@ -85,33 +84,40 @@ namespace DockerDiagram
 
             public void EnsureStackMenu(ContextMenu contextMenu, SheetViewModel sheet)
             {
-                MenuItem? existingStatus = contextMenu.Items
-                    .OfType<MenuItem>()
-                    .FirstOrDefault(item => Equals(item.Tag, MenuMarker) && !item.IsEnabled);
-                if (existingStatus != null)
-                {
-                    SwarmStackSheetState existingState = SwarmStackSheetRegistry.GetOrCreate(sheet);
-                    existingStatus.Header = $"Stack: {existingState.StackName} · {existingState.DeployState} · {existingState.RuntimeSummary}";
+                foreach (FrameworkElement item in contextMenu.Items.OfType<FrameworkElement>()
+                             .Where(item => Equals(item.Tag, MenuMarker)).ToArray())
+                    contextMenu.Items.Remove(item);
+
+                if (!sheet.IsDiagramEditingEnabled)
                     return;
-                }
 
                 var separator = new Separator { Tag = MenuMarker };
                 var status = new MenuItem { Tag = MenuMarker, IsEnabled = false };
                 var configure = new MenuItem { Tag = MenuMarker, Header = "Stack 설정·배포..." };
                 var refresh = new MenuItem { Tag = MenuMarker, Header = "Stack 상태 새로고침" };
+                var link = new MenuItem { Tag = MenuMarker, Header = "이전 Stack 배포 기록 연결..." };
                 var remove = new MenuItem { Tag = MenuMarker, Header = "Docker에서 Stack 제거", Foreground = System.Windows.Media.Brushes.Firebrick };
 
                 SwarmStackSheetState state = SwarmStackSheetRegistry.GetOrCreate(sheet);
-                status.Header = $"Stack: {state.StackName} · {state.DeployState}";
+                status.Header = DescribeStack(state);
                 configure.Click += async (_, _) => await ConfigureAsync(sheet);
                 refresh.Click += async (_, _) => await RefreshStackAsync(sheet, showResult: true);
+                link.Click += async (_, _) => await LinkLegacyDeploymentAsync(sheet);
                 remove.Click += async (_, _) => await RemoveAsync(sheet);
 
                 contextMenu.Items.Insert(0, separator);
                 contextMenu.Items.Insert(0, remove);
+                contextMenu.Items.Insert(0, link);
                 contextMenu.Items.Insert(0, refresh);
                 contextMenu.Items.Insert(0, configure);
                 contextMenu.Items.Insert(0, status);
+            }
+
+            private static string DescribeStack(SwarmStackSheetState state)
+            {
+                string draft = string.Equals(state.StackName, state.RuntimeStackName, StringComparison.Ordinal)
+                    ? string.Empty : $" · 초안: {state.StackName}";
+                return $"Stack: {state.RuntimeStackName} · {state.DeployState} · {state.RuntimeSummary}{draft}";
             }
 
             private async Task ConfigureAsync(SheetViewModel sheet)
@@ -124,12 +130,15 @@ namespace DockerDiagram
                 var dialog = new Views.SwarmStackDialog(_window._dialogService, state, reservedNames) { Owner = _window };
                 if (dialog.ShowDialog() != true) return;
 
-                ApplyOptions(sheet, state, dialog.Options);
                 if (!dialog.DeployRequested)
                 {
-                    state.DeployState = SwarmStackDeployState.Draft;
-                    state.LastError = string.Empty;
-                    state.RuntimeSummary = "Draft saved";
+                    ApplyOptions(sheet, state, dialog.Options);
+                    if (!state.LastDeployedAt.HasValue)
+                    {
+                        state.DeployState = SwarmStackDeployState.Draft;
+                        state.LastError = string.Empty;
+                        state.RuntimeSummary = "Draft saved";
+                    }
                     SwarmStackSheetRegistry.Persist(sheet, state);
                     _window.ViewModel.IsModified = true;
                     FilterExplorerForStack(sheet, state);
@@ -144,11 +153,22 @@ namespace DockerDiagram
                 SwarmStackSheetState state,
                 SwarmStackDeploymentOptions options)
             {
+                if (_window.ViewModel.SheetManager.IsSheetInUse(sheet))
+                    return;
+
+                using IDisposable sourceMutation = sheet.BeginRuntimeMutation();
                 SwarmStackPreflightReport preflight;
+                string[] existingServiceIds = [];
                 _window._dialogService.SetBusyCursor(true);
                 try
                 {
                     preflight = await RunPreflightAsync(sheet, options);
+                    if (preflight.BlockingIssues.Count == 0)
+                    {
+                        using CancellationTokenSource inspection = CreateOperationCancellation();
+                        existingServiceIds = await _deploymentService.GetStackServiceIdsAsync(
+                            options.StackName, sheet.Profile, inspection.Token);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -177,18 +197,58 @@ namespace DockerDiagram
                     return;
                 }
 
+                var sheetManager = _window.ViewModel.SheetManager;
+                ConnectionWorkspaceViewModel? workspace = sheetManager.Workspaces.FirstOrDefault(
+                    candidate => candidate.Sheets.Contains(sheet));
+                if (workspace == null) return;
+                if (!SwarmStackIdentityPolicy.IsUnique(options.StackName, GetReservedStackNames(workspace, sheet)))
+                {
+                    _window._dialogService.ShowError(SwarmStackIdentityPolicy.DuplicateMessage(options.StackName),
+                        "Deploy Swarm Stack");
+                    return;
+                }
+
+                bool deployInNewSheet = state.LastDeployedAt.HasValue &&
+                    !string.Equals(state.RuntimeStackName, options.StackName, StringComparison.Ordinal);
+                bool updatesExistingStack = existingServiceIds.Length > 0;
+                if (updatesExistingStack && (!state.MatchesDeployment(existingServiceIds) ||
+                    !string.Equals(state.RuntimeStackName, options.StackName, StringComparison.Ordinal)))
+                {
+                    _window._dialogService.ShowError(
+                        $"Stack '{options.StackName}'의 현재 서비스가 이 시트에서 확인한 배포와 일치하지 않습니다. 다른 이름을 사용하거나 기존 시트의 Stack 연결을 확인해 주세요.",
+                        "Deploy Swarm Stack");
+                    return;
+                }
+
                 string preview = SwarmStackCommandBuilder.Preview(
-                    SwarmStackCommandBuilder.BuildDeployArguments(options, "<temporary-stack.yml>"));
+                    SwarmStackCommandBuilder.BuildDeployArguments(options, "<temporary-stack.yml>", updatesExistingStack));
                 string warnings = preflight.Warnings.Count == 0
                     ? string.Empty
                     : "\n\n확인이 필요한 항목:\n" + FormatIssues(preflight.Warnings);
+                string confirmation = updatesExistingStack
+                    ? $"서비스 {existingServiceIds.Length}개가 있는 기존 Stack '{options.StackName}'을 업데이트하시겠습니까?"
+                    : $"Swarm Manager에 새 Stack '{options.StackName}'을 배포하시겠습니까?";
+                if (deployInNewSheet)
+                    confirmation += $"\n새 시트에 배포합니다. '{state.RuntimeStackName}'의 배포 기록은 기존 시트에 유지됩니다.";
+                if (updatesExistingStack && options.Prune)
+                    confirmation += "\n새 YAML에 없는 서비스는 삭제됩니다.";
                 if (!_window._dialogService.ShowConfirm(
-                        $"다음 Stack을 현재 Swarm Manager에 배포하시겠습니까?\n\n{preview}{warnings}",
+                        $"{confirmation}\n\n{preview}{warnings}",
                         "Deploy Swarm Stack"))
                 {
                     return;
                 }
 
+                if (deployInNewSheet)
+                {
+                    SheetViewModel? newSheet = sheetManager.AddSwarmStackSheet(workspace, markModified: false);
+                    if (newSheet == null) return;
+                    sheet = newSheet;
+                    state = SwarmStackSheetRegistry.GetOrCreate(sheet);
+                }
+
+                using IDisposable? destinationMutation = deployInNewSheet ? sheet.BeginRuntimeMutation() : null;
+                ApplyOptions(sheet, state, options);
                 state.DeployState = SwarmStackDeployState.Deploying;
                 state.LastError = string.Empty;
                 state.RuntimeSummary = "Deploying...";
@@ -201,6 +261,7 @@ namespace DockerDiagram
                     SwarmStackCommandResult result = await _deploymentService.DeployAsync(
                         options,
                         sheet.Profile,
+                        existingServiceIds,
                         operation.Token);
                     if (!result.Success)
                     {
@@ -214,13 +275,17 @@ namespace DockerDiagram
                         return;
                     }
 
+                    state.DeployedStackName = options.StackName;
                     state.LastDeployedAt = DateTimeOffset.Now;
                     state.DeployState = SwarmStackDeployState.Deploying;
+                    SwarmStackSheetRegistry.Persist(sheet, state);
                     await _window.ViewModel.RefreshRuntimeResourcesAsync().WaitAsync(operation.Token);
                     SwarmStackRuntimeSnapshot snapshot = await SwarmStackSheetSynchronizer.WaitForDeploymentAsync(
                         sheet,
                         state,
                         operation.Token);
+                    state.DeployedServiceIds = await _deploymentService.GetStackServiceIdsAsync(
+                        options.StackName, sheet.Profile, operation.Token);
                     state.DeployState = SwarmStackDeployState.Deployed;
                     state.RuntimeSummary = snapshot.Services.Count == 0
                         ? "Deploy accepted · services are still converging"
@@ -229,7 +294,7 @@ namespace DockerDiagram
                     SwarmStackSheetRegistry.Persist(sheet, state);
                     FilterExplorerForStack(sheet, state);
                     _window._dialogService.ShowInfo(
-                        $"'{state.StackName}' Stack 배포가 승인되었습니다.\n{state.RuntimeSummary}",
+                        $"'{options.StackName}' Stack 배포가 승인되었습니다.\n{state.RuntimeSummary}",
                         "Deploy Swarm Stack");
                 }
                 catch (OperationCanceledException) when (!_lifetime.IsCancellationRequested)
@@ -316,24 +381,87 @@ namespace DockerDiagram
             private static string FormatIssues(IEnumerable<SwarmStackPreflightIssue> issues) =>
                 string.Join(Environment.NewLine, issues.Select(issue => $"• {issue.Message}"));
 
-            private async Task RemoveAsync(SheetViewModel sheet)
+            private async Task LinkLegacyDeploymentAsync(SheetViewModel sheet)
             {
-                SwarmStackSheetState state = SwarmStackSheetRegistry.GetOrCreate(sheet);
-                if (!_window._dialogService.ShowConfirm(
-                        $"Swarm Stack '{state.StackName}'을 Docker에서 제거하시겠습니까?\n" +
-                        "시트와 YAML은 오프라인 기록으로 유지됩니다.",
-                        "Remove Swarm Stack"))
+                var state = SwarmStackSheetRegistry.GetOrCreate(sheet);
+                if (!state.LastDeployedAt.HasValue || state.DeployedServiceIds.Count != 0)
                 {
+                    _window._dialogService.ShowInfo("서비스 ID가 없는 이전 배포 기록만 연결할 수 있습니다.", "Stack 연결");
                     return;
                 }
 
-                _window._dialogService.SetBusyCursor(true);
+                string stackName = state.RuntimeStackName;
                 try
                 {
                     using CancellationTokenSource operation = CreateOperationCancellation();
+                    string[] ids = await _deploymentService.GetStackServiceIdsAsync(stackName, sheet.Profile, operation.Token);
+                    if (ids.Length == 0)
+                        throw new InvalidOperationException($"Manager에서 '{stackName}' Stack을 찾을 수 없습니다.");
+
+                    if (!_window._dialogService.ShowConfirm(
+                            $"'{stackName}'의 현재 서비스 {ids.Length}개를 이 시트의 배포 기록에 연결하시겠습니까?\n\n" +
+                            string.Join("\n", ids.Take(12)), "Stack 연결"))
+                        return;
+
+                    string[] fresh = await _deploymentService.GetStackServiceIdsAsync(stackName, sheet.Profile, operation.Token);
+                    if (!string.Equals(stackName, state.RuntimeStackName, StringComparison.Ordinal) ||
+                        !state.LastDeployedAt.HasValue || state.DeployedServiceIds.Count != 0 ||
+                        !new HashSet<string>(ids, StringComparer.Ordinal).SetEquals(fresh))
+                        throw new InvalidOperationException("확인하는 동안 Stack이 바뀌었습니다.");
+
+                    state.DeployedServiceIds = ids;
+                    SwarmStackSheetRegistry.Persist(sheet, state);
+                    _window.ViewModel.IsModified = true;
+                }
+                catch (Exception ex)
+                {
+                    _window._dialogService.ShowError(ex.GetBaseException().Message, "Stack 연결");
+                }
+            }
+
+            private async Task RemoveAsync(SheetViewModel sheet)
+            {
+                if (_window.ViewModel.SheetManager.IsSheetInUse(sheet))
+                    return;
+
+                SwarmStackSheetState state = SwarmStackSheetRegistry.GetOrCreate(sheet);
+                string stackName = state.RuntimeStackName;
+                if (!state.LastDeployedAt.HasValue)
+                {
+                    _window._dialogService.ShowInfo("이 시트에서 배포한 Stack이 없습니다.", "Remove Swarm Stack");
+                    return;
+                }
+
+                using IDisposable mutation = sheet.BeginRuntimeMutation();
+                _window._dialogService.SetBusyCursor(true);
+                try
+                {
+                    using CancellationTokenSource inspection = CreateOperationCancellation();
+                    string[] existingServiceIds = await _deploymentService.GetStackServiceIdsAsync(
+                        stackName, sheet.Profile, inspection.Token);
+                    if (existingServiceIds.Length == 0)
+                    {
+                        _window._dialogService.ShowInfo($"Swarm Manager에 Stack '{stackName}'이 없습니다.", "Remove Swarm Stack");
+                        return;
+                    }
+                    if (!state.MatchesDeployment(existingServiceIds))
+                    {
+                        _window._dialogService.ShowInfo(
+                            "현재 서비스 ID가 이 시트의 배포 기록과 일치하지 않아 제거를 중단했습니다.",
+                            "Remove Swarm Stack");
+                        return;
+                    }
+                    if (!_window._dialogService.ShowConfirm(
+                            $"Swarm Stack '{stackName}'의 서비스 {existingServiceIds.Length}개를 Docker에서 제거하시겠습니까?\n" +
+                            "시트와 YAML은 오프라인 기록으로 유지됩니다.",
+                            "Remove Swarm Stack"))
+                        return;
+
+                    using CancellationTokenSource operation = CreateOperationCancellation();
                     SwarmStackCommandResult result = await _deploymentService.RemoveAsync(
-                        state.StackName,
+                        stackName,
                         sheet.Profile,
+                        existingServiceIds,
                         operation.Token);
                     if (!result.Success)
                     {
@@ -347,11 +475,19 @@ namespace DockerDiagram
                     }
 
                     SwarmStackSheetSynchronizer.MarkRemoved(sheet, state);
+                    state.LastDeployedAt = null;
+                    state.DeployedStackName = null;
+                    state.DeployedServiceIds = [];
                     state.LastError = string.Empty;
+                    if (!string.Equals(state.StackName, stackName, StringComparison.Ordinal))
+                    {
+                        state.DeployState = SwarmStackDeployState.Draft;
+                        state.RuntimeSummary = "Draft saved";
+                    }
                     SwarmStackSheetRegistry.Persist(sheet, state);
                     _window.ViewModel.IsModified = true;
                     _window._dialogService.ShowInfo(
-                        $"'{state.StackName}' Stack 제거가 승인되었습니다. 서비스 제거 상태는 주기적으로 갱신됩니다.",
+                        $"'{stackName}' Stack 제거가 승인되었습니다.",
                         "Remove Swarm Stack");
                 }
                 catch (OperationCanceledException) when (!_lifetime.IsCancellationRequested)
@@ -395,13 +531,13 @@ namespace DockerDiagram
                     SwarmStackSheetRegistry.Persist(sheet, state);
                     FilterExplorerForStack(sheet, state);
                     if (showResult)
-                        _window._dialogService.ShowInfo(snapshot.Summary, $"Stack: {state.StackName}");
+                        _window._dialogService.ShowInfo(snapshot.Summary, $"Stack: {snapshot.StackName}");
                 }
                 catch (OperationCanceledException) when (!_lifetime.IsCancellationRequested)
                 {
                     AppLog.WarningThrottled(
-                        $"swarm-stack-refresh-timeout-{state.StackName}",
-                        $"Swarm stack '{state.StackName}' 상태 조회 시간 초과");
+                        $"swarm-stack-refresh-timeout-{state.RuntimeStackName}",
+                        $"Swarm stack '{state.RuntimeStackName}' 상태 조회 시간 초과");
                     if (showResult)
                         _window._dialogService.ShowError(
                             $"Stack 상태 조회가 {OperationTimeout.TotalSeconds:0}초 안에 완료되지 않았습니다.",
@@ -413,8 +549,8 @@ namespace DockerDiagram
                 catch (Exception ex)
                 {
                     AppLog.WarningThrottled(
-                        $"swarm-stack-refresh-{state.StackName}",
-                        $"Swarm stack '{state.StackName}' 상태 새로 고침 실패",
+                        $"swarm-stack-refresh-{state.RuntimeStackName}",
+                        $"Swarm stack '{state.RuntimeStackName}' 상태 새로 고침 실패",
                         ex);
                     if (showResult)
                         _window._dialogService.ShowError(ex.GetBaseException().Message, "Refresh Swarm Stack");
@@ -453,11 +589,12 @@ namespace DockerDiagram
             private void FilterExplorerForStack(SheetViewModel sheet, SwarmStackSheetState state)
             {
                 if (!ReferenceEquals(sheet, _window.ViewModel.ActiveSheet)) return;
+                string? stackName = state.LastDeployedAt.HasValue ? state.RuntimeStackName : null;
                 for (int index = _window.ViewModel.Explorer.ExistingContainers.Count - 1; index >= 0; index--)
                 {
                     DockerContainer service = _window.ViewModel.Explorer.ExistingContainers[index];
-                    if (!service.IsSwarmService ||
-                        !string.Equals(service.ComposeProjectName, state.StackName, StringComparison.OrdinalIgnoreCase))
+                    if (stackName == null || !service.IsSwarmService ||
+                        !string.Equals(service.ComposeProjectName, stackName, StringComparison.OrdinalIgnoreCase))
                     {
                         _window.ViewModel.Explorer.ExistingContainers.RemoveAt(index);
                     }
@@ -470,7 +607,7 @@ namespace DockerDiagram
                 workspace.Sheets
                     .Where(sheet => !ReferenceEquals(sheet, excludedSheet))
                     .Where(SwarmStackSheetRegistry.IsStackSheet)
-                    .Select(sheet => SwarmStackSheetRegistry.GetOrCreate(sheet).StackName)
+                    .Select(sheet => SwarmStackSheetRegistry.GetOrCreate(sheet).RuntimeStackName)
                     .Where(name => !string.IsNullOrWhiteSpace(name))
                     .ToArray();
 
@@ -486,12 +623,14 @@ namespace DockerDiagram
                 SwarmStackSheetState state,
                 SwarmStackDeploymentOptions options)
             {
+                if (state.LastDeployedAt.HasValue)
+                    state.DeployedStackName ??= state.StackName;
                 state.StackName = options.StackName;
                 state.SourcePath = options.SourcePath;
                 state.Yaml = options.Yaml;
                 state.Prune = options.Prune;
                 state.WithRegistryAuth = options.WithRegistryAuth;
-                sheet.Title = options.StackName;
+                sheet.Title = state.RuntimeStackName;
             }
 
             private void Window_Closed(object? sender, EventArgs e) => Dispose();

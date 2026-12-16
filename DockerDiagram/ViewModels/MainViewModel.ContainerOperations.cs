@@ -23,15 +23,15 @@ namespace DockerDiagram.ViewModels
         private const double GroupNodeTopInset = 40;
         private const double GroupNodeVerticalGap = 20;
 
-        public async Task CreateNewContainerNodeAsync(string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts, string restartPolicy, long memoryMb, double cpuCount, double x, double y, string networkName = DockerNetworkSafety.Bridge, string command = "", bool tty = false, string? regUser = null, string? regPass = null, string? regServer = null, SheetViewModel? targetSheet = null, bool forceImmediateDockerMutation = false, DockerNetworkGroup? selectedRuntimeNetwork = null)
+        public async Task CreateNewContainerNodeAsync(string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts, string restartPolicy, long memoryMb, double cpuCount, double x, double y, string networkName = DockerNetworkSafety.Bridge, string command = "", bool tty = false, string? regUser = null, string? regPass = null, string? regServer = null, SheetViewModel? targetSheet = null, bool forceImmediateDockerMutation = false, DockerNetworkGroup? selectedRuntimeNetwork = null, bool stageOnly = false)
         {
             SheetViewModel? creationSheet = targetSheet ?? ActiveSheet;
             if (creationSheet == null) return;
             if (creationSheet.IsDiagramInteractionLocked) return;
             if (!EnsureStandaloneDockerDesignSheet(creationSheet, "컨테이너 설계")) return;
-            if (creationSheet.IsRuntimeUnavailable)
+            if (creationSheet.IsRuntimeUnavailable && forceImmediateDockerMutation)
             {
-                _dialogService.ShowError("Docker에 연결되지 않아 컨테이너를 생성할 수 없습니다.", "컨테이너 생성");
+                _dialogService.ShowError("Docker에 연결되지 않아 컨테이너를 즉시 생성할 수 없습니다.", "컨테이너 생성");
                 return;
             }
             IDockerService dockerService = creationSheet.DockerService;
@@ -48,7 +48,7 @@ namespace DockerDiagram.ViewModels
             var safeMounts = mounts?.Select(mount => mount.Clone()).ToList() ?? [];
 
             bool deferDockerMutation = !forceImmediateDockerMutation &&
-                                       ShouldDeferDiagramResourceMutation(creationSheet);
+                                       (stageOnly || ShouldDeferDiagramResourceMutation(creationSheet));
             using IDisposable? runtimeMutation = deferDockerMutation ? null : creationSheet.BeginRuntimeMutation();
             string? resolvedName = await _resourceNames.ResolveContainerNameAsync(
                 creationSheet,
@@ -60,16 +60,18 @@ namespace DockerDiagram.ViewModels
 
             if (safePorts.Count > 0)
             {
-                var newHostPorts = safePorts.Select(p => p.Split(':')[0]).ToList();
+                var newHostPorts = safePorts.Select(DockerPortBinding.GetFixedHostBinding)
+                    .OfType<DockerPortBinding>().ToArray();
                 var existingContainers = creationSheet.Nodes.Where(n => n.Type == NodeType.Container && n.PortBindings != null);
 
                 foreach (var existingNode in existingContainers)
                 {
-                    var existingHostPorts = existingNode.PortBindings.Select(p => p.Split(':')[0]);
-                    var conflictedPort = newHostPorts.FirstOrDefault(p => existingHostPorts.Contains(p));
-                    if (conflictedPort != null)
+                    var existingHostPorts = existingNode.PortBindings.Select(DockerPortBinding.GetFixedHostBinding)
+                        .OfType<DockerPortBinding>().ToArray();
+                    var conflictedPort = newHostPorts.FirstOrDefault(port => existingHostPorts.Any(port.ConflictsWith));
+                    if (conflictedPort.Port != 0)
                     {
-                        _dialogService.ShowError($"호스트 포트 '{conflictedPort}'는 이미 '{existingNode.Name}' 컨테이너가 사용 중입니다.\n충돌을 방지하기 위해 작업을 취소합니다.", "포트 충돌 경고");
+                        _dialogService.ShowError($"호스트 포트 '{conflictedPort.Port}/{conflictedPort.Protocol}'는 이미 '{existingNode.Name}' 컨테이너가 사용 중입니다.\n충돌을 방지하기 위해 작업을 취소합니다.", "포트 충돌 경고");
                         return;
                     }
                 }
@@ -97,13 +99,6 @@ namespace DockerDiagram.ViewModels
                     historyBefore,
                     selectedRuntimeNetwork);
                 return;
-            }
-
-            var namedVolumesToDraw = new List<(string VolumeName, string MountPath)>();
-            foreach (ContainerMountSpec mount in safeMounts.Where(mount => mount.Kind == MountKind.Volume))
-            {
-                if (!string.IsNullOrWhiteSpace(mount.Source))
-                    namedVolumesToDraw.Add((mount.Source, mount.Target));
             }
 
             ExistingVolumeSnapshot existingVolumes = await GetExistingVolumeNamesAsync(volumeService);
@@ -141,7 +136,6 @@ namespace DockerDiagram.ViewModels
                     targetGroup = new GroupViewModel(x, y, 220, 150, networkService, _dialogService,
                         existingNetwork?.Name ?? networkName, GroupType.Network)
                     {
-                        Id = existingNetwork?.Id ?? string.Empty,
                         Driver = string.IsNullOrWhiteSpace(existingNetwork?.Driver) ? DockerNetworkSafety.Bridge : existingNetwork.Driver,
                         External = existingNetwork != null,
                         IsDockerConnected = existingNetwork != null,
@@ -162,9 +156,8 @@ namespace DockerDiagram.ViewModels
                     {
                         try
                         {
-                            targetGroup.Id = await networkService.CreateNetworkAsync(networkName, DockerNetworkSafety.Bridge);
-                            targetGroup.RuntimeResourceId = targetGroup.Id;
-                            targetGroup.OwnershipLabel = DiagramSynchronizationOwnership.CreateExplicitClaim(targetGroup.Id);
+                            targetGroup.RuntimeResourceId = await networkService.CreateNetworkAsync(networkName, DockerNetworkSafety.Bridge);
+                            targetGroup.OwnershipLabel = DiagramSynchronizationOwnership.CreateExplicitClaim(targetGroup.RuntimeResourceId);
                             targetGroup.ResourceOwnership = DiagramResourceOwnership.Managed;
                             targetGroup.ResourceSyncState = DiagramResourceSyncState.Synchronized;
                             targetGroup.HasEverApplied = true;
@@ -179,8 +172,7 @@ namespace DockerDiagram.ViewModels
                             DockerNetworkGroup racedNetwork = DockerNetworkSafety.ResolveSelection(
                                 await networkService.GetNetworksAsync(), networkName)
                                 ?? throw new InvalidOperationException("생성 충돌이 발생한 네트워크의 Docker ID를 확인할 수 없습니다.", ex);
-                            targetGroup.Id = racedNetwork.Id;
-                            targetGroup.RuntimeResourceId = targetGroup.Id;
+                            targetGroup.RuntimeResourceId = racedNetwork.Id;
                             targetGroup.ResourceOwnership = DiagramResourceOwnership.ExternalReference;
                             targetGroup.ResourceSyncState = DiagramResourceSyncState.Synchronized;
                             targetGroup.HasEverApplied = true;
@@ -363,78 +355,16 @@ namespace DockerDiagram.ViewModels
 
                 // 생성 입력만으로는 Dockerfile의 VOLUME이나 Docker가 자동으로 만든
                 // 익명 볼륨을 알 수 없으므로 실제 컨테이너 정보를 즉시 동기화합니다.
-                await node.RefreshDetailsAsync(refreshMonitoring: false);
+                node.SetMountSpecifications(safeMounts);
+                await node.RefreshDetailsAsync(refreshMonitoring: false, captureAppliedConfiguration: true);
                 creationSheet.SynchronizeContainerMounts(node, node.MountSpecifications);
                 ApplyNewVolumeOwnership(
                     creationSheet,
                     node.MountSpecifications,
                     volumeNodesBeforeCreation,
                     existingVolumes);
-                foreach (MountDisplayItem mount in node.ContainerOperations.NamedVolumeItems)
-                {
-                    if (string.IsNullOrWhiteSpace(mount.Source)) continue;
-
-                    bool alreadyIncluded = namedVolumesToDraw.Any(candidate =>
-                        string.Equals(candidate.VolumeName, mount.Source, StringComparison.Ordinal) &&
-                        string.Equals(candidate.MountPath, mount.Target, StringComparison.Ordinal));
-                    if (!alreadyIncluded)
-                        namedVolumesToDraw.Add((mount.Source, mount.Target));
-                }
-
+                creationSheet.RecordDeployedRuntimeResources([node]);
                 Explorer.RegisterTemplateUsage($"{image}:{tag}");
-
-                int volIndex = 0;
-                foreach ((string volName, string mountPath) in namedVolumesToDraw)
-                {
-                    var existingVolNode = creationSheet.Nodes.FirstOrDefault(n =>
-                        n.Type == NodeType.Volume &&
-                        (string.Equals(n.Name, volName, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(n.DockerVolumeIdentity, volName, StringComparison.Ordinal)));
-                    NodeViewModel targetVolNode;
-
-                    if (existingVolNode != null) targetVolNode = existingVolNode;
-                    else
-                    {
-                        targetVolNode = DiagramNodeFactory.CreateVolume(
-                            containerService,
-                            volumeService,
-                            _dialogService,
-                            volName,
-                            x + 250,
-                            y + (volIndex * 100),
-                            isConnected: true);
-                        targetVolNode.ImageName = "local";
-                        targetVolNode.Driver = "local";
-                        targetVolNode.ParentSheet = creationSheet;
-                        targetVolNode.RuntimeKind = RuntimeKind.DockerEngine;
-                        targetVolNode.ResourceKind = RuntimeResourceKind.DockerVolume;
-                        targetVolNode.BindingState = RuntimeBindingState.Bound;
-                        targetVolNode.RuntimeResourceId = volName;
-                        targetVolNode.DockerVolumeName = volName;
-                        targetVolNode.VolumeExternal = !existingVolumes.IsReliable || existingVolumes.Names.Contains(volName);
-                        targetVolNode.ResourceOwnership = targetVolNode.VolumeExternal
-                            ? DiagramResourceOwnership.ExternalReference
-                            : DiagramResourceOwnership.Managed;
-                        targetVolNode.ResourceSyncState = DiagramResourceSyncState.Synchronized;
-                        targetVolNode.HasEverApplied = true;
-                        targetVolNode.LastSyncVerifiedAtUtc = DateTime.UtcNow;
-                        creationSheet.Nodes.Add(targetVolNode);
-                    }
-
-                    bool connExists = creationSheet.Connectors.Any(c =>
-                        (c.Source == node && c.Target == targetVolNode) || (c.Source == targetVolNode && c.Target == node));
-
-                    if (!connExists)
-                    {
-                        var conn = new ConnectorViewModel(node, targetVolNode, PortDirection.Right, PortDirection.Left, _dialogService)
-                        {
-                            RelationType = RelationType.VolumeMount,
-                            MountPath = mountPath
-                        };
-                        creationSheet.Connectors.Add(conn);
-                    }
-                    volIndex++;
-                }
 
                 node.SetCreationProgress(
                     NodeOperationPhase.Completed,
@@ -603,6 +533,25 @@ namespace DockerDiagram.ViewModels
             if (drafts.Length > 1)
                 throw new InvalidOperationException($"'{selection}' 이름의 네트워크 설계가 여러 개 있습니다.");
             return drafts.SingleOrDefault();
+        }
+
+        internal static async Task StageDraftContainerNetworkAsync(
+            SheetViewModel sheet, NodeViewModel node, string selection, GroupViewModel? targetGroup)
+        {
+            if (DockerNetworkSafety.DisallowsEndpointOptions(selection))
+            {
+                foreach (GroupViewModel group in sheet.Groups.Where(group =>
+                             group.Type == GroupType.Network && group.ContainedNodes.Contains(node)).ToArray())
+                {
+                    await group.RemoveNodeAsync(node, isRestoring: true);
+                }
+            }
+            else if (targetGroup != null)
+            {
+                await targetGroup.AddNodeAsync(node, isRestoring: true);
+            }
+
+            node.ContainerNetworkMode = selection;
         }
 
         private readonly record struct ExistingVolumeSnapshot(HashSet<string> Names, bool IsReliable);
@@ -918,15 +867,11 @@ namespace DockerDiagram.ViewModels
                 targetGroup = creationSheet.Groups.FirstOrDefault(group =>
                     group.Type == GroupType.Network &&
                     group.BindingState == RuntimeBindingState.Bound &&
-                    ((!string.IsNullOrWhiteSpace(group.RuntimeResourceId) &&
-                      string.Equals(group.RuntimeResourceId, cliNetwork!.Id, StringComparison.OrdinalIgnoreCase)) ||
-                     (!string.IsNullOrWhiteSpace(group.Id) &&
-                      string.Equals(group.Id, cliNetwork!.Id, StringComparison.OrdinalIgnoreCase))));
+                    string.Equals(group.DockerNetworkId, cliNetwork!.Id, StringComparison.OrdinalIgnoreCase));
                 if (targetGroup == null)
                 {
                     targetGroup = new GroupViewModel(x, y, 220, 150, networkService, _dialogService, cliNetwork!.Name, GroupType.Network)
                     {
-                        Id = cliNetwork!.Id,
                         Driver = string.IsNullOrWhiteSpace(cliNetwork.Driver) ? DockerNetworkSafety.Bridge : cliNetwork.Driver,
                         ParentSheet = creationSheet,
                         RuntimeKind = RuntimeKind.DockerEngine,

@@ -10,6 +10,8 @@ namespace DockerDiagram.ViewModels
     /// </summary>
     public class ConnectionWorkspaceViewModel(ConnectionProfile profile, IDockerService dockerService) : ViewModelBase
     {
+        internal const string SshConnectionRequiredMessage =
+            "연결 관리에서 SSH 키를 선택하고 저장된 연결에 다시 연결해 주세요.";
         private string _displayName = string.IsNullOrWhiteSpace(profile.Name) ? "Docker" : profile.Name;
         private SheetViewModel? _activeSheet;
         private RuntimeConnectionState _connectionState = RuntimeConnectionState.Unknown;
@@ -19,6 +21,24 @@ namespace DockerDiagram.ViewModels
         public IDockerService DockerService { get; } = dockerService;
         public ObservableCollection<SheetViewModel> Sheets { get; } = [];
         public RuntimeKind RuntimeKind => Profile.RuntimeKind;
+        internal bool IsLocalDocker => !Profile.RequiresRuntimeAttachment && Profile.Type == EndpointType.Local &&
+            RuntimeKind is RuntimeKind.DockerEngine or RuntimeKind.DockerSwarm;
+        public bool RequiresSshConnection => Profile.Type == EndpointType.SshRemote && !Profile.HasLiveSshTunnel &&
+            RuntimeKind is RuntimeKind.DockerEngine or RuntimeKind.DockerSwarm;
+
+        public bool CanReconnect => RequiresSshConnection ||
+            (Profile.RequiresRuntimeAttachment && RuntimeKind != RuntimeKind.Kubernetes);
+
+        public bool CanAttachDockerContext => Profile.Type == EndpointType.DockerContext &&
+            Profile.RequiresRuntimeAttachment && RuntimeKind != RuntimeKind.Kubernetes;
+
+        internal void NotifySshConnectionChanged()
+        {
+            OnPropertyChanged(nameof(RequiresSshConnection));
+            OnPropertyChanged(nameof(CanReconnect));
+            OnPropertyChanged(nameof(CanAttachDockerContext));
+            OnPropertyChanged(nameof(HostSummary));
+        }
 
         public string DisplayName
         {
@@ -44,6 +64,7 @@ namespace DockerDiagram.ViewModels
                 if (!SetProperty(ref _connectionState, value)) return;
                 OnPropertyChanged(nameof(IsOnline));
                 OnPropertyChanged(nameof(IsOffline));
+                OnPropertyChanged(nameof(CanOpenDockerDesktopConnection));
                 OnPropertyChanged(nameof(ConnectionStatusBackground));
                 OnPropertyChanged(nameof(ConnectionStatusForeground));
                 OnPropertyChanged(nameof(ConnectionIndicatorBrush));
@@ -52,6 +73,7 @@ namespace DockerDiagram.ViewModels
 
         public bool IsOnline => ConnectionState == RuntimeConnectionState.Connected;
         public bool IsOffline => ConnectionState == RuntimeConnectionState.Disconnected;
+        public bool CanOpenDockerDesktopConnection => IsLocalDocker && IsOffline;
         public string ConnectionStatusBackground => ConnectionState switch
         {
             RuntimeConnectionState.Connected => "#E2F4E8",
@@ -88,13 +110,37 @@ namespace DockerDiagram.ViewModels
         };
         public string ConnectionToolTip => $"{RuntimeLabel} 연결 상태";
 
-        public string HostSummary => Profile.Type switch
+        public string HostSummary => RuntimeKind == RuntimeKind.Kubernetes
+            ? Profile.KubernetesContextName ?? "Kubernetes · 연결 안 됨"
+            : Profile.Type switch
         {
             EndpointType.Local => "로컬 Docker",
             EndpointType.SshRemote => $"{Profile.SshUsername}@{Profile.HostIp}:{Profile.SshPort}",
             EndpointType.DockerContext => Profile.DockerEndpoint ?? "Docker Context",
             _ => Profile.Type.ToString()
         };
+        internal void BindKubernetesTarget(ConnectionProfile target)
+        {
+            if (RuntimeKind != RuntimeKind.Kubernetes ||
+                (Profile.HasKubernetesTarget && !Profile.RequiresRuntimeAttachment) || !target.HasKubernetesTarget)
+                throw new InvalidOperationException("연결 대상이 없는 Kubernetes 워크스페이스만 연결할 수 있습니다.");
+
+            var profiles = Sheets.Select(sheet => sheet.Profile).Prepend(Profile);
+            if (DockerService is DockerDiagram.Infrastructure.DockerApiService api)
+                profiles = profiles.Append(api.CurrentProfile);
+
+            foreach (ConnectionProfile profile in profiles)
+            {
+                profile.KubernetesContextName = target.KubernetesContextName;
+                profile.KubernetesServer = target.KubernetesServer;
+                profile.KubernetesNamespace = target.KubernetesNamespace;
+                profile.RequiresRuntimeAttachment = false;
+                profile.RuntimeAttachmentError = null;
+            }
+            DisplayName = target.Name;
+            OnPropertyChanged(nameof(HostSummary));
+        }
+
         public string StatusText
         {
             get => _statusText;

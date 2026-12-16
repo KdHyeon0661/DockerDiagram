@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Security;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading;
@@ -28,11 +29,24 @@ namespace DockerDiagram.Infrastructure
         private static readonly TimeSpan DockerRequestTimeout = DockerConnectionTiming.RequestTimeout;
         private static readonly TimeSpan NamedPipeConnectTimeout = DockerConnectionTiming.NamedPipeConnectTimeout;
         private static readonly TimeSpan DockerHealthCheckTimeout = DockerConnectionTiming.HealthCheckTimeout;
-        private readonly DockerClient _client;
-        private readonly DockerClient _eventsClient;
-        private readonly X509Certificate2? _clientCertificate;
-        private readonly X509Certificate2? _eventsClientCertificate;
-        private readonly DockerRawApiClient _rawApiClient;
+        private sealed record DockerTransport(
+            DockerClient Client, X509Certificate2? ClientCertificate,
+            DockerRawApiClient RawApiClient,
+            DockerClient EventsClient, X509Certificate2? EventsCertificate, SshTunnelManager.TunnelLease? SshTunnel);
+
+        private DockerTransport? _transport;
+        private DockerTransport Transport
+        {
+            get
+            {
+                DockerTransport? transport = Volatile.Read(ref _transport);
+                if (transport == null || transport.SshTunnel is { IsAlive: false })
+                    throw new InvalidOperationException("연결 대상에 먼저 연결해 주세요.");
+                return transport;
+            }
+        }
+        private DockerClient _client => Transport.Client;
+        private DockerRawApiClient _rawApiClient => Transport.RawApiClient;
         private readonly CancellationTokenSource _eventsLifetimeCts = new();
         private readonly object _eventsClientLifetimeSync = new();
         private int _activeEventMonitors;
@@ -49,6 +63,8 @@ namespace DockerDiagram.Infrastructure
         private bool _disposedValue; // 중복 해제 방지 플래그
 
         public ConnectionProfile CurrentProfile { get; private set; }
+        internal bool AwaitsSshConnection =>
+            CurrentProfile.Type == EndpointType.SshRemote && Volatile.Read(ref _transport)?.SshTunnel?.IsAlive != true;
         public event Action<ResidualCleanupOperation>? ResidualCleanupReported;
 
         private void ReportResidualContainerCleanup(
@@ -97,34 +113,34 @@ namespace DockerDiagram.Infrastructure
         public DockerApiService(ConnectionProfile profile)
         {
             CurrentProfile = profile;
-            Uri dockerUri;
+            if (profile.RequiresRuntimeAttachment ||
+                (profile.Type == EndpointType.SshRemote && !profile.HasLiveSshTunnel))
+                return;
 
-            // 1. 만약 로컬 PC 접속이라면 (기존 방식)
-            if (profile.Type == EndpointType.Local)
+            try
             {
-                dockerUri = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                _transport = CreateTransport(profile);
+            }
+            catch
+            {
+                _eventsLifetimeCts.Dispose();
+                throw;
+            }
+        }
+
+        private static DockerTransport CreateTransport(ConnectionProfile profile)
+        {
+            Uri dockerUri = profile.Type switch
+            {
+                EndpointType.Local => RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                     ? new Uri("npipe://./pipe/docker_engine")
-                    : new Uri("unix:///var/run/docker.sock");
-            }
-            // 2. 만약 원격 서버(SSH) 접속이라면 (새로운 방식)
-            else if (profile.Type == EndpointType.SshRemote)
-            {
-                // 터널링 매니저가 미리 뚫어둔 내 PC의 특정 포트(예: 23750)로 접속!
-                dockerUri = new Uri($"tcp://127.0.0.1:{profile.LocalTunnelPort}");
-            }
-            else if (profile.Type == EndpointType.DockerContext)
-            {
-                if (string.IsNullOrWhiteSpace(profile.DockerEndpoint))
-                {
-                    throw new NotSupportedException("Docker context endpoint가 비어 있습니다.");
-                }
-
-                dockerUri = new Uri(profile.DockerEndpoint);
-            }
-            else
-            {
-                throw new NotSupportedException($"지원하지 않는 엔드포인트 타입입니다: {profile.Type}");
-            }
+                    : new Uri("unix:///var/run/docker.sock"),
+                EndpointType.SshRemote => new Uri($"tcp://127.0.0.1:{profile.SshTunnel!.LocalPort}"),
+                EndpointType.DockerContext when !string.IsNullOrWhiteSpace(profile.DockerEndpoint) =>
+                    ParseContextEndpoint(profile.DockerEndpoint),
+                EndpointType.DockerContext => throw new NotSupportedException("Docker context endpoint가 비어 있습니다."),
+                _ => throw new NotSupportedException($"지원하지 않는 엔드포인트 타입입니다: {profile.Type}")
+            };
 
             DockerClient? client = null;
             X509Certificate2? clientCertificate = null;
@@ -155,15 +171,89 @@ namespace DockerDiagram.Infrastructure
                 rawApiClient?.Dispose();
                 client?.Dispose();
                 clientCertificate?.Dispose();
-                _eventsLifetimeCts.Dispose();
                 throw;
             }
 
-            _client = client!;
-            _clientCertificate = clientCertificate;
-            _rawApiClient = rawApiClient!;
-            _eventsClient = eventsClient!;
-            _eventsClientCertificate = eventsClientCertificate;
+            return new DockerTransport(client!, clientCertificate, rawApiClient!, eventsClient!, eventsClientCertificate, profile.SshTunnel);
+        }
+
+        private static Uri ParseContextEndpoint(string endpoint)
+        {
+            const string cliPipePrefix = "npipe:////./pipe/";
+            return endpoint.StartsWith(cliPipePrefix, StringComparison.OrdinalIgnoreCase)
+                ? new Uri("npipe://./pipe/" + endpoint[cliPipePrefix.Length..])
+                : new Uri(endpoint);
+        }
+
+        internal void AdoptVerifiedSshConnection(DockerApiService verified)
+        {
+            ConnectionProfile target = verified.CurrentProfile;
+            DockerTransport? previous;
+            lock (_eventsClientLifetimeSync)
+            {
+                ObjectDisposedException.ThrowIf(_disposedValue, this);
+                if (!AwaitsSshConnection || target.Type != EndpointType.SshRemote || !target.HasLiveSshTunnel ||
+                    (!CurrentProfile.RequiresRuntimeAttachment && !ConnectionProfile.IsSameSshTarget(CurrentProfile, target)))
+                    throw new InvalidOperationException("확인한 SSH 연결이 이 워크스페이스의 저장된 대상과 일치하지 않습니다.");
+
+                lock (verified._eventsClientLifetimeSync)
+                {
+                    ObjectDisposedException.ThrowIf(verified._disposedValue, verified);
+                    if (verified._transport is not { } transport || verified._activeEventMonitors != 0)
+                        throw new InvalidOperationException("확인한 SSH 연결을 인계받을 수 없습니다.");
+
+                    previous = _transport;
+                    verified._transport = null;
+                    CurrentProfile.ApplySshAttachment(target);
+                    Volatile.Write(ref _transport, transport);
+                }
+            }
+
+            if (previous != null)
+            {
+                try
+                {
+                    previous.EventsClient.Dispose();
+                    previous.EventsCertificate?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warning("종료된 SSH 연결의 이벤트 클라이언트 정리 실패", ex);
+                }
+
+                try
+                {
+                    DisposeDockerTransport(previous);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warning("종료된 SSH 연결의 Docker 클라이언트 정리 실패", ex);
+                }
+            }
+        }
+
+        internal void AdoptVerifiedDockerConnection(DockerApiService verified)
+        {
+            lock (_eventsClientLifetimeSync)
+            {
+                ObjectDisposedException.ThrowIf(_disposedValue, this);
+                if (!CurrentProfile.RequiresRuntimeAttachment || _transport != null ||
+                    CurrentProfile.Type != verified.CurrentProfile.Type ||
+                    CurrentProfile.Type == EndpointType.SshRemote ||
+                    CurrentProfile.RuntimeKind == RuntimeKind.Kubernetes)
+                    throw new InvalidOperationException("이 워크스페이스에 Docker 연결을 인계받을 수 없습니다.");
+
+                lock (verified._eventsClientLifetimeSync)
+                {
+                    ObjectDisposedException.ThrowIf(verified._disposedValue, verified);
+                    if (verified._transport is not { } transport || verified._activeEventMonitors != 0)
+                        throw new InvalidOperationException("확인한 Docker 연결을 인계받을 수 없습니다.");
+
+                    verified._transport = null;
+                    CurrentProfile.ApplyDockerAttachment(verified.CurrentProfile);
+                    Volatile.Write(ref _transport, transport);
+                }
+            }
         }
 
         private static DockerClient CreateDockerClient(
@@ -219,11 +309,15 @@ namespace DockerDiagram.Infrastructure
                     $"Docker context '{profile.DockerContextName ?? profile.Name}'의 TLS 클라이언트 인증서(cert.pem/key.pem)를 찾을 수 없습니다.");
             }
 
+            if (!profile.DockerTlsSkipVerify && profile.UsesCustomDockerCa &&
+                (string.IsNullOrWhiteSpace(profile.DockerTlsCaPath) || !File.Exists(profile.DockerTlsCaPath)))
+                throw new InvalidOperationException("Docker 연결의 CA 인증서(ca.pem)를 찾을 수 없습니다.");
+
             X509Certificate2? pendingCertificate = null;
             CertificateCredentials? pendingCredentials = null;
             try
             {
-                pendingCertificate = X509Certificate2.CreateFromPemFile(
+                pendingCertificate = LoadDockerClientCertificate(
                     profile.DockerTlsCertPath,
                     profile.DockerTlsKeyPath);
                 pendingCredentials = new CertificateCredentials(pendingCertificate);
@@ -248,6 +342,24 @@ namespace DockerDiagram.Infrastructure
             }
         }
 
+        internal static X509Certificate2 LoadDockerClientCertificate(string certificatePath, string keyPath)
+        {
+            if (!OperatingSystem.IsWindows())
+                return X509Certificate2.CreateFromPemFile(certificatePath, keyPath);
+
+            // Schannel needs a key container. Import it for the lifetime of this certificate.
+            using var pem = X509Certificate2.CreateFromPemFile(certificatePath, keyPath);
+            byte[] pfx = pem.Export(X509ContentType.Pkcs12);
+            try
+            {
+                return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.UserKeySet);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pfx);
+            }
+        }
+
         internal static bool ValidateDockerServerCertificate(
             ConnectionProfile profile,
             X509Certificate? certificate,
@@ -268,7 +380,7 @@ namespace DockerDiagram.Infrastructure
 
             using var serverCertificate = X509CertificateLoader.LoadCertificate(
                 certificate.GetRawCertData());
-            using var caCertificate = X509Certificate2.CreateFromPemFile(profile.DockerTlsCaPath);
+            using var caCertificate = X509CertificateLoader.LoadCertificateFromFile(profile.DockerTlsCaPath);
             using var customChain = new X509Chain();
             customChain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             customChain.ChainPolicy.CustomTrustStore.Add(caCertificate);
@@ -331,30 +443,48 @@ namespace DockerDiagram.Infrastructure
                 cancellationToken);
 
             var result = new List<VolumeUsageInfo>();
-
-            foreach (var c in containers)
+            foreach (var container in containers)
             {
-                if (c.Mounts == null) continue;
-
-                foreach (var mount in c.Mounts.Where(m => IsVolumeMountForName(m, volumeName)))
-                {
-                    result.Add(new VolumeUsageInfo
-                    {
-                        ContainerId = c.ID,
-                        ContainerName = c.Names.FirstOrDefault()?.TrimStart('/') ?? c.ID,
-                        Source = mount.Source ?? string.Empty,
-                        Destination = mount.Destination,
-                        ReadWrite = mount.RW,
-                        Mode = mount.Mode ?? string.Empty
-                    });
-                }
+                if (container.Mounts == null) continue;
+                AddVolumeUsage(result, container.Mounts, volumeName, container.ID,
+                    container.Names?.FirstOrDefault()?.TrimStart('/') ?? container.ID);
             }
             return result;
         }
 
-        private static bool IsVolumeMountForName(MountPoint mount, string volumeName) =>
-            string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(mount.Name, volumeName, StringComparison.Ordinal);
+        internal static List<VolumeUsageInfo>? GetObservedVolumeUsage(
+            IReadOnlyList<DockerContainer> containers, string volumeName)
+        {
+            var result = new List<VolumeUsageInfo>();
+            foreach (DockerContainer container in containers)
+            {
+                if (container.ObservedVolumeMounts == null) return null;
+                AddVolumeUsage(result, container.ObservedVolumeMounts, volumeName, container.Id, container.Name);
+            }
+            return result;
+        }
+
+        private static void AddVolumeUsage(List<VolumeUsageInfo> result, IEnumerable<MountPoint> mounts,
+            string volumeName, string containerId, string containerName)
+        {
+            foreach (MountPoint mount in mounts)
+            {
+                if (!IsVolumeMount(mount) || !string.Equals(mount.Name, volumeName, StringComparison.Ordinal))
+                    continue;
+                result.Add(new VolumeUsageInfo
+                {
+                    ContainerId = containerId,
+                    ContainerName = containerName,
+                    Source = mount.Source ?? string.Empty,
+                    Destination = mount.Destination,
+                    ReadWrite = mount.RW,
+                    Mode = mount.Mode ?? string.Empty
+                });
+            }
+        }
+
+        private static bool IsVolumeMount(MountPoint mount) =>
+            string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
         /// 지정된 컨테이너를 시작(Start)합니다.
@@ -518,20 +648,22 @@ namespace DockerDiagram.Infrastructure
             string restartPolicy, long memoryMb, double cpuCount,
             string command = "", bool tty = false, string networkName = "", Dictionary<string, string>? labels = null,
             IProgress<ContainerCreationProgress>? progress = null,
-            CancellationToken cancellationToken = default) =>
+            CancellationToken cancellationToken = default,
+            ContainerNetworkOptions? primaryNetworkOptions = null) =>
             CreateContainerCoreAsync(
                 name, image, tag, ports, envs, mounts, restartPolicy, memoryMb, cpuCount,
-                command, tty, networkName, labels, progress, startContainer: true, cancellationToken: cancellationToken);
+                command, tty, networkName, labels, progress, startContainer: true, cancellationToken, primaryNetworkOptions);
 
         public Task<string> CreateContainerAsync(
             string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts,
             string restartPolicy, long memoryMb, double cpuCount,
             string command = "", bool tty = false, string networkName = "", Dictionary<string, string>? labels = null,
             IProgress<ContainerCreationProgress>? progress = null,
-            CancellationToken cancellationToken = default) =>
+            CancellationToken cancellationToken = default,
+            ContainerNetworkOptions? primaryNetworkOptions = null) =>
             CreateContainerCoreAsync(
                 name, image, tag, ports, envs, mounts, restartPolicy, memoryMb, cpuCount,
-                command, tty, networkName, labels, progress, startContainer: false, cancellationToken: cancellationToken);
+                command, tty, networkName, labels, progress, startContainer: false, cancellationToken, primaryNetworkOptions);
 
         private async Task<string> CreateContainerCoreAsync(
             string name, string image, string tag, List<string> ports, List<string> envs, IReadOnlyList<ContainerMountSpec> mounts,
@@ -539,7 +671,8 @@ namespace DockerDiagram.Infrastructure
             string command, bool tty, string networkName, Dictionary<string, string>? labels,
             IProgress<ContainerCreationProgress>? progress,
             bool startContainer,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            ContainerNetworkOptions? primaryNetworkOptions)
         {
             cancellationToken.ThrowIfCancellationRequested();
             progress?.Report(new ContainerCreationProgress(
@@ -561,7 +694,7 @@ namespace DockerDiagram.Infrastructure
                 {
                     if (string.IsNullOrWhiteSpace(p)) continue;
 
-                    ParsePortBinding(p, out string hostIp, out string hostPort, out string rawContainerPort);
+                    DockerPortBinding.Parse(p, out string hostIp, out string hostPort, out string rawContainerPort);
 
                     string containerPort = rawContainerPort.Contains('/') ? rawContainerPort : rawContainerPort + "/tcp";
                     exposedPorts[containerPort] = new EmptyStruct();
@@ -581,15 +714,6 @@ namespace DockerDiagram.Infrastructure
             long memoryBytes = memoryMb > 0 ? memoryMb * 1024 * 1024 : 0;
             long nanoCpus = cpuCount > 0 ? (long)(cpuCount * 1_000_000_000) : 0;
 
-            string safeRestartPolicy = (restartPolicy ?? "no")
-                .ToLowerInvariant()
-                .Replace("-", "", StringComparison.Ordinal);
-
-            if (!Enum.TryParse(typeof(RestartPolicyKind), safeRestartPolicy, true, out var policyEnum))
-            {
-                policyEnum = RestartPolicyKind.No;
-            }
-
             var parameters = new CreateContainerParameters
             {
                 Image = fullImageName,
@@ -602,10 +726,7 @@ namespace DockerDiagram.Infrastructure
                     Mounts = BuildDockerMounts(mounts),
                     Memory = memoryBytes,
                     NanoCPUs = nanoCpus,
-                    RestartPolicy = new RestartPolicy
-                    {
-                        Name = (RestartPolicyKind)policyEnum
-                    },
+                    RestartPolicy = ParseContainerRestartPolicy(restartPolicy),
                     NetworkMode = string.IsNullOrWhiteSpace(networkName) ? null : networkName
                 },
                 // 대화형 컨테이너는 TTY와 표준 입력을 유지합니다.
@@ -613,6 +734,17 @@ namespace DockerDiagram.Infrastructure
                 OpenStdin = tty,
                 Labels = labels is { Count: > 0 } ? labels : null
             };
+
+            if (primaryNetworkOptions?.HasAnyOption == true && !string.IsNullOrWhiteSpace(networkName))
+            {
+                parameters.NetworkingConfig = new NetworkingConfig
+                {
+                    EndpointsConfig = new Dictionary<string, EndpointSettings>
+                    {
+                        [networkName] = BuildEndpointSettings(primaryNetworkOptions)
+                    }
+                };
+            }
 
             if (!string.IsNullOrWhiteSpace(command))
             {
@@ -667,11 +799,36 @@ namespace DockerDiagram.Infrastructure
             }
         }
 
+        internal static RestartPolicy ParseContainerRestartPolicy(string? policy)
+        {
+            string[] parts = (string.IsNullOrWhiteSpace(policy) ? "no" : policy.Trim()).Split(':', 2);
+            string name = parts[0].ToLowerInvariant().Replace("-", "", StringComparison.Ordinal);
+            RestartPolicyKind kind = name switch
+            {
+                "no" => RestartPolicyKind.No,
+                "always" => RestartPolicyKind.Always,
+                "unlessstopped" => RestartPolicyKind.UnlessStopped,
+                "onfailure" => RestartPolicyKind.OnFailure,
+                _ => throw new ArgumentException($"지원하지 않는 컨테이너 재시작 정책입니다: {policy}", nameof(policy))
+            };
+            int retries = 0;
+            if (parts.Length == 2 &&
+                (kind != RestartPolicyKind.OnFailure || !int.TryParse(parts[1],
+                    System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out retries)))
+                throw new ArgumentException($"컨테이너 재시작 정책의 재시도 횟수가 올바르지 않습니다: {policy}", nameof(policy));
+            return new RestartPolicy { Name = kind, MaximumRetryCount = retries };
+        }
+
         private static List<Mount> BuildDockerMounts(IEnumerable<ContainerMountSpec>? mounts)
         {
             var result = new List<Mount>();
+            var targets = new HashSet<string>(StringComparer.Ordinal);
             foreach (ContainerMountSpec spec in mounts ?? [])
             {
+                string target = ContainerMountParser.NormalizeMountTarget(spec.Target);
+                if (!targets.Add(ContainerMountParser.MountTargetKey(target)))
+                    throw new ArgumentException($"중복된 컨테이너 마운트 경로입니다: {target}", nameof(mounts));
+
                 var mount = new Mount
                 {
                     Type = spec.Kind switch
@@ -681,30 +838,30 @@ namespace DockerDiagram.Infrastructure
                         _ => "volume"
                     },
                     Source = spec.Kind == MountKind.Tmpfs ? string.Empty : spec.Source.Trim(),
-                    Target = spec.Target.Trim(),
+                    Target = target,
                     ReadOnly = spec.ReadOnly
                 };
 
-                if (spec.Kind == MountKind.Bind)
+                switch (spec.Kind)
                 {
-                    mount.BindOptions = new BindOptions
-                    {
-                        Propagation = string.IsNullOrWhiteSpace(spec.BindPropagation)
-                            ? "rprivate"
-                            : spec.BindPropagation.Trim()
-                    };
-                }
-                else if (spec.Kind == MountKind.Volume)
-                {
-                    mount.VolumeOptions = new VolumeOptions { NoCopy = spec.VolumeNoCopy };
-                }
-                else
-                {
-                    mount.TmpfsOptions = new TmpfsOptions
-                    {
-                        SizeBytes = spec.TmpfsSizeBytes,
-                        Mode = spec.TmpfsMode
-                    };
+                    case MountKind.Bind:
+                        mount.BindOptions = new BindOptions
+                        {
+                            Propagation = string.IsNullOrWhiteSpace(spec.BindPropagation)
+                                ? "rprivate"
+                                : spec.BindPropagation.Trim()
+                        };
+                        break;
+                    case MountKind.Volume:
+                        mount.VolumeOptions = new VolumeOptions { NoCopy = spec.VolumeNoCopy };
+                        break;
+                    default:
+                        mount.TmpfsOptions = new TmpfsOptions
+                        {
+                            SizeBytes = spec.TmpfsSizeBytes,
+                            Mode = spec.TmpfsMode
+                        };
+                        break;
                 }
 
                 result.Add(mount);
@@ -712,58 +869,12 @@ namespace DockerDiagram.Infrastructure
             return result;
         }
 
-        private static void ParsePortBinding(
-            string value,
-            out string hostIp,
-            out string hostPort,
-            out string containerPort)
-        {
-            string input = value.Trim();
-            hostIp = string.Empty;
-            hostPort = "0";
-            containerPort = string.Empty;
-
-            if (input.StartsWith('['))
-            {
-                int closingBracket = input.IndexOf(']');
-                if (closingBracket <= 1 || closingBracket + 1 >= input.Length ||
-                    input[closingBracket + 1] != ':')
-                {
-                    throw new FormatException($"포트 바인딩의 IPv6 형식이 올바르지 않습니다: {value}");
-                }
-
-                hostIp = input[1..closingBracket];
-                input = input[(closingBracket + 2)..];
-            }
-
-            string[] parts = input.Split(':');
-            if (parts.Length == 1)
-            {
-                containerPort = parts[0];
-            }
-            else if (parts.Length == 2)
-            {
-                hostPort = string.IsNullOrWhiteSpace(parts[0]) ? "0" : parts[0].Trim();
-                containerPort = parts[1];
-            }
-            else
-            {
-                if (string.IsNullOrWhiteSpace(hostIp))
-                    hostIp = string.Join(":", parts[..^2]).Trim();
-                hostPort = string.IsNullOrWhiteSpace(parts[^2]) ? "0" : parts[^2].Trim();
-                containerPort = parts[^1];
-            }
-
-            containerPort = containerPort.Trim();
-            if (string.IsNullOrWhiteSpace(containerPort))
-                throw new FormatException($"컨테이너 포트가 비어 있습니다: {value}");
-        }
-
         internal static List<string> ParseCommandArguments(string command)
         {
             var arguments = new List<string>();
             var current = new System.Text.StringBuilder();
             char? quote = null;
+            bool hasArgument = false;
 
             for (int i = 0; i < command.Length; i++)
             {
@@ -790,25 +901,28 @@ namespace DockerDiagram.Infrastructure
                 if (ch is '"' or '\'')
                 {
                     quote = ch;
+                    hasArgument = true;
                 }
                 else if (char.IsWhiteSpace(ch))
                 {
-                    if (current.Length > 0)
+                    if (hasArgument)
                     {
                         arguments.Add(current.ToString());
                         current.Clear();
+                        hasArgument = false;
                     }
                 }
                 else
                 {
                     current.Append(ch);
+                    hasArgument = true;
                 }
             }
 
             if (quote.HasValue)
                 throw new ArgumentException("명령어의 따옴표가 닫히지 않았습니다.", nameof(command));
 
-            if (current.Length > 0)
+            if (hasArgument)
                 arguments.Add(current.ToString());
 
             return arguments;
@@ -1053,12 +1167,70 @@ namespace DockerDiagram.Infrastructure
         /// </summary>
         public async Task SaveImageAsync(
             string image,
+            string expectedImageId,
             string tarFilePath,
             CancellationToken cancellationToken = default)
         {
-            await using var source = await _client.Images.SaveImageAsync(image, cancellationToken);
-            await using var target = File.Create(tarFilePath);
-            await source.CopyToAsync(target, cancellationToken);
+            if (string.IsNullOrWhiteSpace(expectedImageId))
+                throw new InvalidOperationException("저장할 이미지 ID를 확인할 수 없습니다.");
+
+            bool saveByTag = !string.Equals(image, expectedImageId, StringComparison.Ordinal);
+            if (saveByTag)
+            {
+                ImageInspectResponse current = await InspectImageAsync(image, cancellationToken);
+                if (!string.Equals(current.ID, expectedImageId, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"'{image}' 태그가 다른 이미지를 가리킵니다. 목록에서 다시 선택하세요.");
+            }
+
+            string destination = Path.GetFullPath(tarFilePath);
+            string temporaryPath = Path.Combine(Path.GetDirectoryName(destination)!, $".docker-image-{Guid.NewGuid():N}.tar");
+            try
+            {
+                await using (var source = await _client.Images.SaveImageAsync(image, cancellationToken))
+                await using (var target = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write))
+                    await source.CopyToAsync(target, cancellationToken);
+
+                if (saveByTag && !await ArchiveContainsImageAsync(temporaryPath, expectedImageId, cancellationToken))
+                    throw new InvalidDataException($"'{image}' 아카이브에서 선택한 이미지 ID를 확인할 수 없습니다. 목록에서 다시 선택하세요.");
+
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(temporaryPath, destination, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(temporaryPath);
+            }
+        }
+
+        private static async Task<bool> ArchiveContainsImageAsync(
+            string path, string imageId, CancellationToken cancellationToken)
+        {
+            string configDigest = imageId.StartsWith("sha256:", StringComparison.Ordinal)
+                ? imageId["sha256:".Length..]
+                : imageId;
+            await using var archive = File.OpenRead(path);
+            await using var tar = new TarReader(archive);
+            while (await tar.GetNextEntryAsync(copyData: false, cancellationToken) is { } entry)
+            {
+                string name = entry.Name.StartsWith("./", StringComparison.Ordinal) ? entry.Name[2..] : entry.Name;
+                if (name is not ("manifest.json" or "index.json") || entry.DataStream == null)
+                    continue;
+
+                using var stream = new StreamReader(entry.DataStream, leaveOpen: true);
+                using var json = new JsonTextReader(stream);
+                JToken document = await JToken.LoadAsync(json, cancellationToken);
+                if (name == "manifest.json" && document is JArray manifest && manifest.OfType<JObject>().Any(item =>
+                    string.Equals(Path.GetFileNameWithoutExtension(item["Config"]?.Value<string>()),
+                        configDigest, StringComparison.Ordinal)))
+                    return true;
+
+                if (name == "index.json" && document is JObject index && index["manifests"] is JArray descriptors &&
+                    descriptors.OfType<JObject>().Any(item =>
+                        string.Equals(item["digest"]?.Value<string>(), imageId, StringComparison.Ordinal)))
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -1356,16 +1528,7 @@ namespace DockerDiagram.Infrastructure
 
                 if (options != null && options.HasAnyOption)
                 {
-                    config.EndpointConfig = new EndpointSettings
-                    {
-                        IPAMConfig = new EndpointIPAMConfig
-                        {
-                            IPv4Address = string.IsNullOrWhiteSpace(options.StaticIPv4) ? null : options.StaticIPv4,
-                            IPv6Address = string.IsNullOrWhiteSpace(options.StaticIPv6) ? null : options.StaticIPv6
-                        },
-                        Aliases = options.Aliases.Where(alias => !string.IsNullOrWhiteSpace(alias)).Select(alias => alias.Trim()).ToList(),
-                        DriverOpts = options.DriverOptions.Count > 0 ? options.DriverOptions : null
-                    };
+                    config.EndpointConfig = BuildEndpointSettings(options);
                 }
 
                 await _client.Networks.ConnectNetworkAsync(networkId, config, cancellationToken);
@@ -1382,6 +1545,17 @@ namespace DockerDiagram.Infrastructure
                 throw;
             }
         }
+
+        private static EndpointSettings BuildEndpointSettings(ContainerNetworkOptions options) => new()
+        {
+            IPAMConfig = new EndpointIPAMConfig
+            {
+                IPv4Address = string.IsNullOrWhiteSpace(options.StaticIPv4) ? null : options.StaticIPv4,
+                IPv6Address = string.IsNullOrWhiteSpace(options.StaticIPv6) ? null : options.StaticIPv6
+            },
+            Aliases = options.Aliases.Where(alias => !string.IsNullOrWhiteSpace(alias)).Select(alias => alias.Trim()).ToList(),
+            DriverOpts = options.DriverOptions.Count > 0 ? options.DriverOptions : null
+        };
 
         /// <summary>
         /// 특정 컨테이너를 지정된 가상 네트워크 망에서 강제로 연결 해제시킵니다.
@@ -1500,8 +1674,11 @@ namespace DockerDiagram.Infrastructure
         /// </summary>
         protected virtual void Dispose(bool disposing)
         {
-            if (_disposedValue) return;
-            _disposedValue = true;
+            lock (_eventsClientLifetimeSync)
+            {
+                if (_disposedValue) return;
+                _disposedValue = true;
+            }
 
             if (disposing)
             {
@@ -1510,9 +1687,8 @@ namespace DockerDiagram.Infrastructure
                 RequestEventsClientDisposal();
 
                 // HttpClient 등 내부적으로 사용하던 IDisposable 객체들을 명시적으로 해제
-                _client.Dispose();
-                _clientCertificate?.Dispose();
-                _rawApiClient.Dispose();
+                if (_transport is { } transport)
+                    DisposeDockerTransport(transport);
                 _systemDiskUsageCacheLock.Dispose();
                 _systemInfoCacheLock.Dispose();
             }
@@ -1616,14 +1792,30 @@ namespace DockerDiagram.Infrastructure
             }
         }
 
-        private void EnterEventMonitor()
+        private static void DisposeDockerTransport(DockerTransport transport)
+        {
+            try
+            {
+                transport.Client.Dispose();
+                transport.ClientCertificate?.Dispose();
+                transport.RawApiClient.Dispose();
+            }
+            finally
+            {
+                transport.SshTunnel?.Dispose();
+            }
+        }
+
+        private DockerClient EnterEventMonitor()
         {
             lock (_eventsClientLifetimeSync)
             {
                 ObjectDisposedException.ThrowIf(
                     _disposedValue || _disposeEventsClientWhenIdle,
                     this);
+                DockerClient client = Transport.EventsClient;
                 _activeEventMonitors++;
+                return client;
             }
         }
 
@@ -1674,13 +1866,13 @@ namespace DockerDiagram.Infrastructure
         {
             try
             {
-                _eventsClient.Dispose();
+                _transport?.EventsClient.Dispose();
             }
             finally
             {
                 try
                 {
-                    _eventsClientCertificate?.Dispose();
+                    _transport?.EventsCertificate?.Dispose();
                 }
                 finally
                 {

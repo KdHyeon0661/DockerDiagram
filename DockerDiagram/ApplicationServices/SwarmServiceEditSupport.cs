@@ -43,7 +43,7 @@ namespace DockerDiagram.ApplicationServices
                 EnvironmentVariables = ReadStrings(container["Env"]),
                 Labels = ReadStringMap(spec["Labels"]),
                 Mounts = ReadMounts(container["Mounts"]),
-                Networks = ReadNetworks(spec["Networks"]),
+                Networks = ReadNetworks(taskTemplate["Networks"] as JArray ?? spec["Networks"]),
                 PublishedPorts = ReadPorts(spec["EndpointSpec"]?["Ports"]),
                 RestartPolicy = ReadRestartPolicy(taskTemplate["RestartPolicy"] as JObject),
                 UpdatePolicy = ReadUpdatePolicy(spec["UpdateConfig"] as JObject, allowRollback: true),

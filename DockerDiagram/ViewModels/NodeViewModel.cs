@@ -8,6 +8,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Input;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Diagram;
@@ -363,7 +364,9 @@ namespace DockerDiagram.ViewModels
             (UsesStagedSwarmDesign || CanControlSwarmService);
         public bool CanScaleSwarmService => (CanEditSwarmService || CanControlSwarmService) && SwarmMode.Equals("replicated", StringComparison.OrdinalIgnoreCase);
         public bool CanRemoveSwarmService => CanEditSwarmService || CanControlSwarmService;
-        public bool CanRefreshKubernetesResource => IsKubernetesResource && !IsRuntimeUnavailable && IsDockerConnected;
+        public string KubernetesDesignYaml { get; set; } = string.Empty;
+        public bool CanRefreshKubernetesResource => IsKubernetesResource && !IsRuntimeUnavailable && IsDockerConnected &&
+            ParentSheet?.Profile.HasKubernetesTarget == true;
         public bool CanRefreshKubernetesPod => IsKubernetesPod && CanRefreshKubernetesResource;
         public bool IsKubernetesDeployment => IsGenericKubernetesResource &&
             (KubernetesKind.Equals("Deployment", StringComparison.OrdinalIgnoreCase) ||
@@ -455,6 +458,16 @@ namespace DockerDiagram.ViewModels
         public string EffectiveVolumeName => _volume.EffectiveVolumeName;
         internal string DockerVolumeIdentity => IsDraft ? string.Empty :
             string.IsNullOrWhiteSpace(RuntimeResourceId) ? DockerVolumeName : RuntimeResourceId;
+        private string _volumeRuntimeVersion = string.Empty;
+        internal string VolumeRuntimeVersion
+        {
+            get => _volumeRuntimeVersion;
+            set
+            {
+                if (SetProperty(ref _volumeRuntimeVersion, value))
+                    _volume?.RaiseCommandStates();
+            }
+        }
         internal string MountVolumeName => IsDraft ? EffectiveVolumeName : DockerVolumeIdentity;
         public bool IsAnonymousVolume =>
             Type == NodeType.Volume &&
@@ -480,6 +493,7 @@ namespace DockerDiagram.ViewModels
             {
                 if (SetProperty(ref _containerId, value))
                 {
+                    _monitoring?.ResetForContainerChange();
                     OnPropertyChanged(nameof(ShortContainerId));
                 }
             }
@@ -931,6 +945,8 @@ namespace DockerDiagram.ViewModels
         public AsyncRelayCommand TerminalCommand => _containerOperations.TerminalCommand;
         public ICommand ToggleNetworkModeCommand { get; }
         public ICommand OpenDetailWindowCommand => _containerOperations.OpenDetailWindowCommand;
+        internal void BeginContainerDetailEditing() => _containerOperations.BeginDetailEditing();
+        internal void EndContainerDetailEditing() => _containerOperations.EndDetailEditing();
         public ICommand CopyContainerIdCommand => _containerOperations.CopyContainerIdCommand;
         public ICommand ExportLogsCommand => _containerOperations.ExportLogsCommand;
         public ICommand CopyToContainerCommand => _containerOperations.CopyToContainerCommand;
@@ -1055,9 +1071,17 @@ namespace DockerDiagram.ViewModels
         /// <summary>
         /// 노드 타입에 맞는 자식 ViewModel에서 최신 Docker 상태를 불러옵니다.
         /// </summary>
-        public async Task RefreshDetailsAsync(
+        public Task RefreshDetailsAsync(
             bool refreshMonitoring = true,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            bool captureAppliedConfiguration = false) =>
+            RefreshDetailsAsync(null, refreshMonitoring, cancellationToken, captureAppliedConfiguration);
+
+        internal async Task RefreshDetailsAsync(
+            DockerRuntimeInventory? observed,
+            bool refreshMonitoring,
+            CancellationToken cancellationToken = default,
+            bool captureAppliedConfiguration = false)
         {
             if (string.IsNullOrWhiteSpace(Name)) return;
 
@@ -1092,31 +1116,21 @@ namespace DockerDiagram.ViewModels
 
             if (IsKubernetesResource)
             {
-                bool connected = !string.IsNullOrWhiteSpace(ContainerId);
-                bool running = DetailStatus.Contains("running", StringComparison.OrdinalIgnoreCase) ||
-                               DetailStatus.Contains("available", StringComparison.OrdinalIgnoreCase) ||
-                               DetailStatus.Contains("bound", StringComparison.OrdinalIgnoreCase);
-                ApplyRuntimeState(
-                    connected ? RuntimeConnectionState.Connected : RuntimeConnectionState.Disconnected,
-                    !connected
-                        ? RuntimeLifecycleState.Unknown
-                        : running
-                            ? RuntimeLifecycleState.Running
-                            : RuntimeLifecycleState.Stopped);
-                DetailStatus = string.IsNullOrWhiteSpace(PortInfo) ? DetailStatus : PortInfo;
-                CommandManager.InvalidateRequerySuggested();
                 RefreshConnections();
                 return;
             }
 
             try
             {
+                if (ParentSheet?.IsRuntimeMutationInProgress == true) observed = null;
                 if (Type == NodeType.Container)
                     await _containerOperations.RefreshDetailsAsync(
+                        observed,
                         refreshMonitoring,
-                        cancellationToken);
+                        cancellationToken,
+                        captureAppliedConfiguration);
                 else if (Type == NodeType.Volume)
-                    await _volume.RefreshDetailsAsync();
+                    await _volume.RefreshDetailsAsync(observed);
 
                 CommandManager.InvalidateRequerySuggested();
                 RefreshConnections();
@@ -1253,16 +1267,14 @@ namespace DockerDiagram.ViewModels
         /// 다이어그램 캔버스 상에서 이 노드와 선(Connector)으로 직접 연결된 
         /// 다른 노드(볼륨, 인터넷 등)나 네트워크 그룹들을 탐색하여 '연결 관계 목록'을 최신화합니다.
         /// </summary>
-        public void RefreshConnections()
+        public void RefreshConnections() =>
+            RefreshConnections(ParentSheet?.Connectors
+                .Where(connector => connector.Source == this || connector.Target == this) ?? []);
+
+        internal void RefreshConnections(IEnumerable<ConnectorViewModel> connectors)
         {
-            ConnectedNodes.Clear();
-            if (ParentSheet == null) return;
-
-            var relatedConnectors = ParentSheet.Connectors
-                .Where(c => c.Source == this || c.Target == this)
-                .ToList();
-
-            foreach (var conn in relatedConnectors)
+            var connectedNames = new List<string>();
+            foreach (var conn in connectors)
             {
                 var otherItem = (conn.Source == this) ? conn.Target : conn.Source;
 
@@ -1271,21 +1283,23 @@ namespace DockerDiagram.ViewModels
                 {
                     if (otherNode.Type == NodeType.Container || otherNode.Type == NodeType.Internet)
                     {
-                        if (!ConnectedNodes.Contains(otherNode.Name))
+                        if (!connectedNames.Contains(otherNode.Name))
                         {
-                            ConnectedNodes.Add(otherNode.Name);
+                            connectedNames.Add(otherNode.Name);
                         }
                     }
                 }
                 // 2. 만약 연결된 대상이 Group(네트워크)라면
                 else if (otherItem is GroupViewModel groupNode)
                 {
-                    if (!ConnectedNodes.Contains(groupNode.Name))
+                    if (!connectedNames.Contains(groupNode.Name))
                     {
-                        ConnectedNodes.Add($"[Network] {groupNode.Name}");
+                        connectedNames.Add($"[Network] {groupNode.Name}");
                     }
                 }
             }
+
+            ObservableCollectionUpdates.Update(ConnectedNodes, connectedNames);
         }
         #endregion
 

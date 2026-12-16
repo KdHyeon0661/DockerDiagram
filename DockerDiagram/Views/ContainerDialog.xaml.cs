@@ -44,6 +44,8 @@ namespace DockerDiagram.Views
         private IReadOnlyList<string>? _validatedEnvironmentVariables;
         private readonly bool _allowImmediateOperations;
         private bool _isDraftEditMode;
+        private bool _allowInheritedEnvironment;
+        private string _draftNetworkSelection = string.Empty;
 
         // =====================================
         // [공통] 현재 사용자가 선택한 생성 방식 (0: UI, 1: CLI, 2: Dockerfile)
@@ -65,6 +67,8 @@ namespace DockerDiagram.Views
         }
 
         public string SelectedNetwork => SelectedDockerNetwork?.Id ?? cmbNetwork.Text.Trim();
+        internal bool HasDraftNetworkChange => PendingNetworkOptions != null ||
+            !string.Equals(SelectedNetwork, _draftNetworkSelection, StringComparison.Ordinal);
         internal DockerNetworkGroup? SelectedDockerNetwork =>
             cmbNetwork.SelectedItem is ComboBoxItem { Tag: DockerNetworkGroup network, Content: string caption } &&
             string.Equals(cmbNetwork.Text, caption, StringComparison.Ordinal) ? network : null;
@@ -150,6 +154,7 @@ namespace DockerDiagram.Views
         {
             ArgumentNullException.ThrowIfNull(node);
             _isDraftEditMode = true;
+            _allowInheritedEnvironment = !string.IsNullOrWhiteSpace(node.ComposeRawServiceYaml);
             Title = "컨테이너 설계 편집";
             MainTabControl.SelectedIndex = 0;
             CliTab.Visibility = Visibility.Collapsed;
@@ -167,6 +172,7 @@ namespace DockerDiagram.Views
             cmbNetwork.Text = string.IsNullOrWhiteSpace(node.ContainerNetworkMode)
                 ? DockerNetworkSafety.Bridge
                 : node.ContainerNetworkMode;
+            _draftNetworkSelection = SelectedNetwork;
             txtCommand.Text = node.ContainerCommand;
             chkInteractive.IsChecked = node.ContainerTty;
             UpdateMountEditor();
@@ -177,6 +183,11 @@ namespace DockerDiagram.Views
         {
             ComboBoxItem? item = cmbRestart.Items.OfType<ComboBoxItem>().FirstOrDefault(candidate =>
                 string.Equals(candidate.Content?.ToString(), policy, StringComparison.OrdinalIgnoreCase));
+            if (item == null && !string.IsNullOrWhiteSpace(policy))
+            {
+                item = new ComboBoxItem { Content = policy };
+                cmbRestart.Items.Add(item);
+            }
             if (item != null)
                 cmbRestart.SelectedItem = item;
         }
@@ -698,35 +709,23 @@ namespace DockerDiagram.Views
         /// </summary>
         private void BtnOk_Click(object sender, RoutedEventArgs e)
         {
-            if (SelectedCreationMode == 0) // UI 방식
+            switch (SelectedCreationMode)
             {
-                if (string.IsNullOrWhiteSpace(ContainerName) || string.IsNullOrWhiteSpace(ImageName))
-                {
-                    _dialogService.ShowInfo("컨테이너 명과 이미지 명을 입력하세요.", "입력 오류");
-                    return;
-                }
-
-                if (!ValidateManualEnvironmentVariables())
-                    return;
-                if (!ValidateManualMounts())
-                    return;
-
-            }
-            else if (SelectedCreationMode == 1) // CLI 방식
-            {
-                if (string.IsNullOrWhiteSpace(CliCommand))
-                {
+                case 0:
+                    if (string.IsNullOrWhiteSpace(ContainerName) || string.IsNullOrWhiteSpace(ImageName))
+                    {
+                        _dialogService.ShowInfo("컨테이너 명과 이미지 명을 입력하세요.", "입력 오류");
+                        return;
+                    }
+                    if (!ValidateManualEnvironmentVariables() || !ValidateManualMounts())
+                        return;
+                    break;
+                case 1 when string.IsNullOrWhiteSpace(CliCommand):
                     _dialogService.ShowInfo("명령어를 입력해주세요.", "입력 오류");
                     return;
-                }
-            }
-            else if (SelectedCreationMode == 2) // 도커파일 방식
-            {
-                if (string.IsNullOrWhiteSpace(BuildImageTag) || string.IsNullOrWhiteSpace(DockerfileContent))
-                {
+                case 2 when string.IsNullOrWhiteSpace(BuildImageTag) || string.IsNullOrWhiteSpace(DockerfileContent):
                     _dialogService.ShowInfo("이미지 태그와 Dockerfile 내용을 모두 입력해주세요.", "입력 오류");
                     return;
-                }
             }
 
             DialogResult = true;
@@ -903,7 +902,8 @@ namespace DockerDiagram.Views
         {
             FormParseResult<IReadOnlyList<string>> validation = ContainerCreateFormValidator.ParseEnvironmentVariables(
                 txtEnv.Text,
-                key => EnvironmentVariableNameRegex().IsMatch(key));
+                key => EnvironmentVariableNameRegex().IsMatch(key),
+                allowInherited: _allowInheritedEnvironment);
             if (validation.IsValid)
             {
                 _validatedEnvironmentVariables = validation.Value;
@@ -926,7 +926,7 @@ namespace DockerDiagram.Views
                         "마운트 경로 오류");
                     return false;
                 }
-                if (!targets.Add(mount.Target))
+                if (!targets.Add(ContainerMountParser.MountTargetKey(mount.Target)))
                 {
                     _dialogService.ShowInfo($"컨테이너 마운트 경로가 중복되었습니다: {mount.Target}", "마운트 중복");
                     return false;
@@ -1124,7 +1124,7 @@ namespace DockerDiagram.Views
             }
 
             if (_mounts.Any(mount => !ReferenceEquals(mount, _editingMount) &&
-                                     string.Equals(mount.Target, target, StringComparison.Ordinal)))
+                                     ContainerMountParser.MountTargetsEqual(mount.Target, target)))
             {
                 _dialogService.ShowInfo($"컨테이너 경로가 중복되었습니다: {target}", "마운트 중복");
                 return;

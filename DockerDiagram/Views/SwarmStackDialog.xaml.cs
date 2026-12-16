@@ -12,6 +12,7 @@ namespace DockerDiagram.Views
         private const string SampleYaml = "services:\n  web:\n    image: nginx:alpine\n    deploy:\n      replicas: 1\n";
         private readonly IDialogService _dialogService;
         private readonly HashSet<string> _reservedStackNames;
+        private readonly string? _previouslyDeployedName;
 
         public bool DeployRequested { get; private set; }
         public SwarmStackDeploymentOptions Options { get; private set; } = new();
@@ -23,6 +24,7 @@ namespace DockerDiagram.Views
         {
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
             ArgumentNullException.ThrowIfNull(state);
+            _previouslyDeployedName = state.LastDeployedAt.HasValue ? state.RuntimeStackName : null;
             _reservedStackNames = new HashSet<string>(
                 reservedStackNames ?? Array.Empty<string>(),
                 StringComparer.OrdinalIgnoreCase);
@@ -33,6 +35,8 @@ namespace DockerDiagram.Views
             PruneCheckBox.IsChecked = state.Prune;
             RegistryAuthCheckBox.IsChecked = state.WithRegistryAuth;
             StateText.Text = $"상태: {state.DeployState}  {state.RuntimeSummary}";
+            if (_previouslyDeployedName != null)
+                StateText.Text += $" · 배포된 Stack: {_previouslyDeployedName}";
             UpdatePreview();
         }
 
@@ -73,7 +77,8 @@ namespace DockerDiagram.Views
             try
             {
                 CommandPreviewText.Text = SwarmStackCommandBuilder.Preview(
-                    SwarmStackCommandBuilder.BuildDeployArguments(options, "<temporary-stack.yml>"));
+                    SwarmStackCommandBuilder.BuildDeployArguments(options, "<temporary-stack.yml>",
+                        updatingExistingStack: string.Equals(name, _previouslyDeployedName, StringComparison.OrdinalIgnoreCase)));
             }
             catch (ArgumentException)
             {

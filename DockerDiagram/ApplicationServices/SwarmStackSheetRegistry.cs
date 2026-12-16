@@ -24,6 +24,12 @@ namespace DockerDiagram.ApplicationServices
         public string Yaml { get => _yaml; set => SetProperty(ref _yaml, value ?? string.Empty); }
         public SwarmStackDeployState DeployState { get => _deployState; set => SetProperty(ref _deployState, value); }
         public DateTimeOffset? LastDeployedAt { get => _lastDeployedAt; set => SetProperty(ref _lastDeployedAt, value); }
+        public string? DeployedStackName { get; set; }
+        internal string RuntimeStackName => DeployedStackName ?? StackName;
+        public IReadOnlyList<string> DeployedServiceIds { get; set; } = [];
+        internal bool MatchesDeployment(IReadOnlyCollection<string> currentIds) =>
+            LastDeployedAt.HasValue && DeployedServiceIds.Count > 0 &&
+            new HashSet<string>(DeployedServiceIds, StringComparer.Ordinal).SetEquals(currentIds);
         public string LastError { get => _lastError; set => SetProperty(ref _lastError, value ?? string.Empty); }
         public string RuntimeSummary { get => _runtimeSummary; set => SetProperty(ref _runtimeSummary, value ?? string.Empty); }
         public bool Prune { get => _prune; set => SetProperty(ref _prune, value); }
@@ -60,6 +66,11 @@ namespace DockerDiagram.ApplicationServices
                     Yaml = document.Yaml,
                     DeployState = document.Metadata.DeployState,
                     LastDeployedAt = document.Metadata.LastDeployedAt,
+                    DeployedStackName = document.Metadata.LastDeployedAt.HasValue
+                        ? string.IsNullOrWhiteSpace(document.Metadata.DeployedStackName)
+                            ? stackName : document.Metadata.DeployedStackName
+                        : null,
+                    DeployedServiceIds = document.Metadata.DeployedServiceIds ?? [],
                     LastError = document.Metadata.LastError,
                     Prune = document.Metadata.Prune,
                     WithRegistryAuth = document.Metadata.WithRegistryAuth,
@@ -83,7 +94,11 @@ namespace DockerDiagram.ApplicationServices
                     state.LastDeployedAt,
                     SummarizeError(state.LastError),
                     state.Prune,
-                    state.WithRegistryAuth));
+                    state.WithRegistryAuth)
+                {
+                    DeployedStackName = state.LastDeployedAt.HasValue ? state.RuntimeStackName : null,
+                    DeployedServiceIds = state.DeployedServiceIds.ToArray()
+                });
         }
 
         private static string SummarizeError(string value)
@@ -122,6 +137,8 @@ namespace DockerDiagram.ApplicationServices
         public string SourcePath { get; init; } = string.Empty;
         public SwarmStackDeployState DeployState { get; init; } = SwarmStackDeployState.Draft;
         public DateTimeOffset? LastDeployedAt { get; init; }
+        public string? DeployedStackName { get; init; }
+        public string[]? DeployedServiceIds { get; init; }
         public string LastError { get; init; } = string.Empty;
         public bool Prune { get; init; } = true;
         public bool WithRegistryAuth { get; init; }

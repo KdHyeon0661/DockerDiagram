@@ -125,7 +125,7 @@ namespace DockerDiagram.Infrastructure
                                 $"Docker context '{profile.DockerContextName ?? profile.Name}'의 TLS 클라이언트 인증서를 찾을 수 없습니다.");
                         }
 
-                        pendingClientCertificate = X509Certificate2.CreateFromPemFile(
+                        pendingClientCertificate = DockerApiService.LoadDockerClientCertificate(
                             profile.DockerTlsCertPath,
                             profile.DockerTlsKeyPath);
                         pendingHandler.SslOptions.ClientCertificates =

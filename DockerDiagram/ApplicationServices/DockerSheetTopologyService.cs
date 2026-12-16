@@ -249,6 +249,12 @@ namespace DockerDiagram.ApplicationServices
                 GroupViewModel[] addedNetworks = assignments.Where(groups.ContainsKey)
                     .Select(key => groups[key]).ToArray();
 
+                var groupOrder = groups.Keys.Select((key, index) => (key, index))
+                    .ToDictionary(entry => entry.key, entry => entry.index);
+                var networkKeysByNode = groups
+                    .SelectMany(pair => pair.Value.ContainedNodes.Select(node => (Node: node, Key: pair.Key)))
+                    .ToLookup(entry => entry.Node, entry => entry.Key);
+
                 bool changed = removals.Count > 0 || assignments.Count > 0;
                 foreach (var (key, item) in items)
                 {
@@ -258,16 +264,16 @@ namespace DockerDiagram.ApplicationServices
 
                     if (topology.TryGetNetworkMembership(key, out var actual))
                     {
-                        foreach (var (networkKey, group) in groups)
+                        var changedMembership = networkKeysByNode[node].ToHashSet();
+                        changedMembership.SymmetricExceptWith(actual.Where(groups.ContainsKey));
+                        foreach (DockerSheetResourceKey networkKey in changedMembership.OrderBy(key => groupOrder[key]))
                         {
+                            GroupViewModel group = groups[networkKey];
                             if (group.HasPendingSyncChange)
-                                continue;
-                            bool belongs = actual.Contains(networkKey);
-                            if (belongs == group.ContainedNodes.Contains(node))
                                 continue;
 
                             layoutScope ??= sheet.BeginLayoutUpdate();
-                            if (belongs)
+                            if (actual.Contains(networkKey))
                                 group.ContainedNodes.Add(node);
                             else
                             {
@@ -417,15 +423,16 @@ namespace DockerDiagram.ApplicationServices
             var oldVolumes = previous.Where(mount => mount.Kind == MountKind.Volume).ToArray();
             var unknownTargets = observed.Where(mount => mount.Kind == MountKind.Volume &&
                     string.IsNullOrWhiteSpace(mount.Source))
-                .Select(mount => mount.Target).ToHashSet(StringComparer.Ordinal);
-            var newVolumes = observed.Where(mount => mount.Kind == MountKind.Volume &&
+                .Select(mount => ContainerMountParser.MountTargetKey(mount.Target)).ToHashSet(StringComparer.Ordinal);
+            var newVolumes = DockerGroupConnections.OrdinaryObservedMounts(sheet, node, observed)
+                .Where(mount => mount.Kind == MountKind.Volume &&
                 !string.IsNullOrWhiteSpace(mount.Source)).Select(mount =>
             {
                 var next = mount.Clone();
                 var old = oldVolumes.FirstOrDefault(existing => SameMount(existing, next));
-                next.VolumeNoCopy = old?.VolumeNoCopy ?? false;
+                next.VolumeNoCopy |= old?.VolumeNoCopy == true;
                 return next;
-            }).Concat(oldVolumes.Where(mount => unknownTargets.Contains(mount.Target))).ToArray();
+            }).Concat(oldVolumes.Where(mount => unknownTargets.Contains(ContainerMountParser.MountTargetKey(mount.Target)))).ToArray();
             mounts = previous.Where(mount => mount.Kind != MountKind.Volume).Concat(newVolumes).ToList();
 
             if (oldVolumes.Length != newVolumes.Length ||
@@ -435,19 +442,21 @@ namespace DockerDiagram.ApplicationServices
             var existingConnectors = sheet.Connectors.Where(connector => connector.RelationType == RelationType.VolumeMount &&
                 (ReferenceEquals(node, connector.Source) || ReferenceEquals(node, connector.Target))).ToArray();
             return newVolumes.Any(mount => items.TryGetValue(DockerSheetResourceKey.Volume(mount.Source), out var storage) &&
-                !existingConnectors.Any(connector => connector.MountPath == mount.Target &&
+                !existingConnectors.Any(connector => connector.MountPath != null &&
+                    ContainerMountParser.MountTargetsEqual(connector.MountPath, mount.Target) &&
                     (ReferenceEquals(storage, connector.Source) || ReferenceEquals(storage, connector.Target)))) ||
                 existingConnectors.Any(connector =>
                 {
                     var storage = ReferenceEquals(node, connector.Source) ? connector.Target : connector.Source;
                     return storage is NodeViewModel { Type: NodeType.Volume } volume &&
-                           !newVolumes.Any(mount => mount.Target == connector.MountPath &&
+                           !newVolumes.Any(mount => connector.MountPath != null &&
+                               ContainerMountParser.MountTargetsEqual(mount.Target, connector.MountPath) &&
                                DockerSheetResourceKey.Volume(mount.Source) == DockerSheetResourceKey.For(volume));
                 });
         }
 
         private static bool SameMount(ContainerMountSpec first, ContainerMountSpec second) =>
-            first.Target == second.Target &&
+            ContainerMountParser.MountTargetsEqual(first.Target, second.Target) &&
             string.Equals(first.Source, second.Source, StringComparison.Ordinal);
 
         private static Dictionary<NodeViewModel, HashSet<NodeViewModel>> MountNeighbors(SheetViewModel sheet)

@@ -4,9 +4,16 @@ namespace DockerDiagram.Contracts
 {
     public interface IComposeService
     {
-        Task<ComposeCommandResult> UpAsync(
+        Task<string> ResolveProjectNameAsync(
             string composeFilePath,
             ConnectionProfile profile,
+            CancellationToken cancellationToken = default);
+
+        Task<ComposeCommandResult> UpAsync(
+            string composeFilePath,
+            string projectName,
+            ConnectionProfile profile,
+            bool updateExisting,
             CancellationToken cancellationToken = default);
 
         Task<ComposeCommandResult> UpTemplateAsync(
@@ -18,6 +25,7 @@ namespace DockerDiagram.Contracts
 
         Task<ComposeCommandResult> ListContainerIdsAsync(
             string composeFilePath,
+            string projectName,
             ConnectionProfile profile,
             CancellationToken cancellationToken = default);
 

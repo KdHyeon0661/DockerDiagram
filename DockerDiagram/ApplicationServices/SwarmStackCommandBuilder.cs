@@ -6,7 +6,8 @@ namespace DockerDiagram.ApplicationServices
     {
         public static IReadOnlyList<string> BuildDeployArguments(
             SwarmStackDeploymentOptions options,
-            string composeFilePath)
+            string composeFilePath,
+            bool updatingExistingStack = false)
         {
             ArgumentNullException.ThrowIfNull(options);
             options.Validate();
@@ -14,7 +15,7 @@ namespace DockerDiagram.ApplicationServices
                 throw new ArgumentException("Stack YAML 임시 파일 경로가 비어 있습니다.", nameof(composeFilePath));
 
             var arguments = new List<string> { "stack", "deploy", "--detach=true" };
-            if (options.Prune) arguments.Add("--prune");
+            if (updatingExistingStack && options.Prune) arguments.Add("--prune");
             if (options.WithRegistryAuth) arguments.Add("--with-registry-auth");
             arguments.Add($"--resolve-image={options.ResolveImage}");
             arguments.Add("-c");
@@ -49,6 +50,12 @@ namespace DockerDiagram.ApplicationServices
         {
             SwarmStackNamePolicy.Validate(stackName);
             return new[] { "stack", "rm", stackName.Trim() };
+        }
+
+        public static IReadOnlyList<string> BuildServiceListArguments(string stackName)
+        {
+            SwarmStackNamePolicy.Validate(stackName);
+            return ["service", "ls", "--quiet", "--filter", $"label=com.docker.stack.namespace={stackName.Trim()}"];
         }
 
         public static string Preview(IReadOnlyList<string> arguments) =>

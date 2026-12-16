@@ -95,65 +95,149 @@ namespace DockerDiagram.ViewModels
         private static bool ShouldDeferDiagramResourceMutation(SheetViewModel sheet) =>
             sheet.IsRuntimeUnavailable || !sheet.IsSyncEnabled;
 
-        internal async Task<bool> EnableSheetSynchronizationAsync(SheetViewModel sheet)
+        internal async Task ReviewLegacyNetworkBaselinesAsync(SheetViewModel sheet)
         {
-            if (!sheet.SupportsDockerSynchronization)
-                return false;
-            if (sheet.IsRuntimeUnavailable)
-            {
-                _dialogService.ShowInfo(
-                    "Docker에 다시 연결한 뒤 동기화로 전환할 수 있습니다.",
-                    "동기화 전환");
-                return false;
-            }
-
-            sheet.SyncParticipation = SheetSyncParticipation.Included;
-            sheet.PrepareCurrentDesignForSynchronization();
-
+            const string title = "네트워크 기준 검토";
             try
             {
-                DiagramSyncPlan plan = await SynchronizationPlanner.BuildPlanAsync(
-                    sheet,
-                    LifetimeToken);
-                if (!plan.CanApply)
+                DiagramSyncPlan plan = await SynchronizationPlanner.BuildPlanAsync(sheet, LifetimeToken);
+                if (!plan.IsConnectionAvailable || plan.IsStale)
                 {
-                    sheet.SyncParticipation = SheetSyncParticipation.Excluded;
-                    _dialogService.ShowError(
-                        string.IsNullOrWhiteSpace(plan.ConnectionMessage)
-                            ? "시트 전체를 Docker와 동기화할 수 없습니다."
-                            : plan.ConnectionMessage,
-                        "동기화 전환");
-                    return false;
+                    _dialogService.ShowError(plan.ConnectionMessage, title);
+                    return;
                 }
 
-                DiagramSyncExecutionResult result = await SynchronizationExecutor.ApplyAsync(
-                    sheet,
-                    plan,
-                    cancellationToken: LifetimeToken);
+                var candidates = plan.Items.Where(item => item.LegacyNetworkBaselineDetails != null).ToArray();
+                if (candidates.Length == 0)
+                {
+                    _dialogService.ShowInfo("검토할 구버전 네트워크 기준이 없습니다.", title);
+                    return;
+                }
+
+                var approved = new HashSet<string>(StringComparer.Ordinal);
+                foreach (DiagramSyncPlanItem item in candidates)
+                {
+                    if (_dialogService.ShowConfirm($"{item.ResourceName}의 현재 Docker 네트워크 설정입니다.\n\n" +
+                            $"{item.LegacyNetworkBaselineDetails}\n\n" +
+                            "구버전 파일에는 비교할 이전 설정이 없습니다. 현재 설정을 확인했다면 다음 비교의 기준으로 기록할까요? Docker에는 변경을 적용하지 않습니다.", title))
+                        approved.Add(item.BindingId);
+                }
+
+                if (approved.Count == 0) return;
+                if (await SynchronizationPlanner.RecordReviewedLegacyNetworkBaselinesAsync(sheet, plan, approved, LifetimeToken))
+                {
+                    IsModified = true;
+                    _dialogService.ShowInfo($"네트워크 기준 {approved.Count}개를 기록했습니다. 필요한 Docker 작업은 다시 비교한 뒤 진행할 수 있습니다.", title);
+                }
+                else
+                    _dialogService.ShowError("검토 중 시트 또는 Docker 설정이 바뀌었습니다. 현재 설정을 다시 확인해 주세요.", title);
+            }
+            catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                _dialogService.ShowError(ex.GetBaseException().Message, title);
+            }
+        }
+
+        private readonly HashSet<SheetViewModel> _synchronizationReviews = [];
+
+        internal Task<bool> ReconnectDockerAsync(SheetViewModel sheet) =>
+            _dockerSync?.ReconnectAsync(sheet) ?? Task.FromResult(false);
+
+        internal Task<bool> EnableSheetSynchronizationAsync(SheetViewModel sheet) =>
+            ReviewAndApplyDockerSynchronizationAsync(sheet, enableSynchronization: true);
+
+        internal async Task<bool> ReviewAndApplyDockerSynchronizationAsync(
+            SheetViewModel sheet, bool enableSynchronization = false)
+        {
+            const string title = "Docker 변경 비교";
+            if (!sheet.SupportsDockerSynchronization ||
+                (enableSynchronization ? sheet.IsSyncEnabled : !sheet.CanReviewDockerSynchronization) ||
+                sheet.IsRuntimeMutationInProgress || sheet.Nodes.Any(node => node.IsBusyCreating) ||
+                !SheetManager.AllSheets.Contains(sheet) || !_synchronizationReviews.Add(sheet))
+                return false;
+
+            bool participationChanged = false;
+            bool applied = false;
+            try
+            {
+                DiagramSyncPlan plan;
+                DiagramSyncExecutionResult result;
+                using (sheet.BeginRuntimeMutation())
+                {
+                    long projectVersion = SheetManager.ModificationVersion;
+                    var preparation = enableSynchronization ? sheet.BuildSynchronizationPreparation() : null;
+                    plan = await SynchronizationPlanner.BuildPlanAsync(sheet, preparation, LifetimeToken);
+                    if (!SheetManager.AllSheets.Contains(sheet) || LifetimeToken.IsCancellationRequested)
+                        return false;
+                    if (preparation != null && !plan.IsConnectionAvailable)
+                    {
+                        _dialogService.ShowError(plan.ConnectionMessage, title);
+                        return false;
+                    }
+
+                    if (!_dialogService.ReviewDockerSynchronizationPlan(plan) || !plan.CanApply ||
+                        !SheetManager.AllSheets.Contains(sheet))
+                        return false;
+
+                    if (preparation != null)
+                    {
+                        if (!await ReconnectDockerAsync(sheet))
+                        {
+                            _dialogService.ShowError("Docker 엔진에 연결할 수 없습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.", title);
+                            return false;
+                        }
+                        if (LifetimeToken.IsCancellationRequested || !SheetManager.AllSheets.Contains(sheet))
+                            return false;
+                        if (projectVersion != SheetManager.ModificationVersion || sheet.IsSyncEnabled ||
+                            plan.DesiredRevision != sheet.NextDesiredRevision ||
+                            plan.AppliedRevision != sheet.AppliedRevision)
+                        {
+                            _dialogService.ShowInfo("비교 중 시트가 변경되었습니다. 다시 비교하세요.", title);
+                            return false;
+                        }
+
+                        sheet.SyncParticipation = SheetSyncParticipation.Included;
+                        participationChanged = true;
+                        sheet.ApplySynchronizationPreparation(preparation);
+                    }
+                    if (sheet.IsRuntimeUnavailable)
+                        return false;
+
+                    result = await SynchronizationExecutor.ApplyAsync(sheet, plan, cancellationToken: LifetimeToken);
+                }
+
                 if (!result.IsSuccessful)
                 {
-                    sheet.SyncParticipation = SheetSyncParticipation.Excluded;
-                    _dialogService.ShowError(result.SummaryMessage, "동기화 전환");
+                    _dialogService.ShowError(result.SummaryMessage, title);
                     return false;
                 }
 
-                await RefreshRuntimeResourcesAsync();
-                RefreshRuntimeSynchronizationForActiveSheet();
+                applied = true;
                 IsModified = true;
+                if (participationChanged)
+                    RefreshRuntimeSynchronizationForActiveSheet();
+                await sheet.NotifyRuntimeResourcesChangedAsync();
+                if (plan.HasChanges)
+                    _dialogService.ShowInfo(result.SummaryMessage, title);
                 return true;
             }
             catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested)
             {
-                sheet.SyncParticipation = SheetSyncParticipation.Excluded;
                 return false;
             }
             catch (Exception ex)
             {
-                sheet.SyncParticipation = SheetSyncParticipation.Excluded;
-                _dialogService.ShowError(
-                    $"시트 전체를 Docker와 동기화하지 못했습니다.\n{ex.GetBaseException().Message}",
-                    "동기화 전환");
+                _dialogService.ShowError(ex.GetBaseException().Message, title);
                 return false;
+            }
+            finally
+            {
+                if (participationChanged && !applied && SheetManager.AllSheets.Contains(sheet))
+                    sheet.SyncParticipation = SheetSyncParticipation.Excluded;
+                _synchronizationReviews.Remove(sheet);
             }
         }
 
@@ -337,15 +421,39 @@ namespace DockerDiagram.ViewModels
             }
 
             SheetViewModel sheet = ActiveSheet;
-            string projectIdentity = project.IdentityKey;
-            NodeViewModel? existingProjectNode = sheet.Nodes.FirstOrDefault(node =>
-                string.Equals(node.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal));
-            GroupViewModel? existingProjectGroup = sheet.Groups.FirstOrDefault(group =>
-                string.Equals(group.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal));
-
-            project = ResourceExplorerViewModel.UnplacedComposeResources(project, Explorer.GetPlacedDockerResources());
-            if (project.ResourceCount == 0)
+            var unplacedProject = ResourceExplorerViewModel.UnplacedComposeResources(project, Explorer.GetPlacedDockerResources());
+            if (unplacedProject.ResourceCount == 0)
             {
+                string projectIdentity = project.IdentityKey;
+                NodeViewModel? existingProjectNode = sheet.Nodes.FirstOrDefault(node =>
+                    string.Equals(node.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal));
+                GroupViewModel? existingProjectGroup = sheet.Groups.FirstOrDefault(group =>
+                    string.Equals(group.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal));
+                string matchedIdentity = projectIdentity;
+                string legacyIdentity = project.LegacyIdentityKey;
+                if (existingProjectNode == null && existingProjectGroup == null && legacyIdentity != projectIdentity)
+                {
+                    var runtimeKeys = project.Containers.Cast<DockerResource>()
+                        .Concat(project.Volumes).Concat(project.Networks)
+                        .Select(DockerSheetResourceKey.For).Where(key => key.IsValid).ToHashSet();
+                    existingProjectNode = sheet.Nodes.FirstOrDefault(node =>
+                        node.ComposeProjectIdentity == legacyIdentity && runtimeKeys.Contains(DockerSheetResourceKey.For(node)));
+                    existingProjectGroup = sheet.Groups.FirstOrDefault(group =>
+                        group.ComposeProjectIdentity == legacyIdentity && runtimeKeys.Contains(DockerSheetResourceKey.For(group)));
+                    matchedIdentity = legacyIdentity;
+                    if (existingProjectNode == null && existingProjectGroup == null)
+                    {
+                        string previousOrderedIdentity = project.PreviousOrderedIdentityKey;
+                        if (previousOrderedIdentity != legacyIdentity)
+                        {
+                            matchedIdentity = previousOrderedIdentity;
+                            existingProjectNode = sheet.Nodes.FirstOrDefault(node =>
+                                node.ComposeProjectIdentity == matchedIdentity && runtimeKeys.Contains(DockerSheetResourceKey.For(node)));
+                            existingProjectGroup = sheet.Groups.FirstOrDefault(group =>
+                                group.ComposeProjectIdentity == matchedIdentity && runtimeKeys.Contains(DockerSheetResourceKey.For(group)));
+                        }
+                    }
+                }
                 if (centerOnPoint && (existingProjectNode != null || existingProjectGroup != null))
                 {
                     string layoutInstanceId =
@@ -358,14 +466,16 @@ namespace DockerDiagram.ViewModels
                             layoutInstanceId,
                             StringComparison.Ordinal)).ToList()
                         : sheet.Nodes.Where(node =>
-                            string.Equals(node.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal)).ToList();
+                            string.Equals(node.ComposeProjectIdentity, matchedIdentity, StringComparison.Ordinal) &&
+                            (matchedIdentity == projectIdentity || ReferenceEquals(node, existingProjectNode))).ToList();
                     IReadOnlyCollection<GroupViewModel> existingGroups = !string.IsNullOrWhiteSpace(layoutInstanceId)
                         ? sheet.Groups.Where(group => string.Equals(
                             group.ComposeLayoutInstanceId,
                             layoutInstanceId,
                             StringComparison.Ordinal)).ToList()
                         : sheet.Groups.Where(group =>
-                            string.Equals(group.ComposeProjectIdentity, projectIdentity, StringComparison.Ordinal)).ToList();
+                            string.Equals(group.ComposeProjectIdentity, matchedIdentity, StringComparison.Ordinal) &&
+                            (matchedIdentity == projectIdentity || ReferenceEquals(group, existingProjectGroup))).ToList();
 
                     ComposeDiagramLayoutService.CenterOn(
                         sheet,
@@ -387,7 +497,7 @@ namespace DockerDiagram.ViewModels
             {
                 _dialogService.SetBusyCursor(true);
                 var placementService = new ComposeProjectPlacementService(sheet.DockerService, _dialogService);
-                ComposeProjectPlacementResult result = await placementService.PlaceAsync(sheet, project, x, y);
+                ComposeProjectPlacementResult result = await placementService.PlaceAsync(sheet, unplacedProject, x, y);
                 if (centerOnPoint)
                 {
                     ComposeDiagramLayoutService.CenterOn(
@@ -435,26 +545,39 @@ namespace DockerDiagram.ViewModels
             }
         }
 
-        public bool HasSelectedComposeLayout()
+        internal bool TryGetSelectedComposeLayoutId(out string layoutInstanceId)
         {
-            if (ActiveSheet == null) return false;
-            return !string.IsNullOrWhiteSpace(ActiveSheet.SelectedNode?.ComposeLayoutInstanceId) ||
-                   !string.IsNullOrWhiteSpace(ActiveSheet.SelectedGroup?.ComposeLayoutInstanceId);
+            layoutInstanceId = string.Empty;
+            if (ActiveSheet is not { } sheet) return false;
+
+            string[] selectedLayouts = Inspector.SelectedCanvasItems
+                .Where(item => item switch
+                {
+                    NodeViewModel node => sheet.Nodes.Contains(node),
+                    GroupViewModel group => sheet.Groups.Contains(group),
+                    _ => false
+                })
+                .Select(item => item.ComposeLayoutInstanceId)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .Take(2)
+                .ToArray();
+            if (selectedLayouts.Length == 1)
+            {
+                layoutInstanceId = selectedLayouts[0];
+                return true;
+            }
+
+            _dialogService.ShowInfo(selectedLayouts.Length == 0
+                ? "Compose로 배치된 노드나 네트워크를 먼저 선택해 주세요."
+                : "한 Compose 묶음에 속한 항목만 선택해 주세요.", "Compose 재정렬");
+            return false;
         }
 
         public Task RearrangeSelectedComposeAsync(ComposeLayoutOptions options)
         {
-            if (ActiveSheet == null) return Task.CompletedTask;
-
-            SheetViewModel sheet = ActiveSheet;
-            string layoutInstanceId = sheet.SelectedNode?.ComposeLayoutInstanceId ??
-                                      sheet.SelectedGroup?.ComposeLayoutInstanceId ??
-                                      string.Empty;
-            if (string.IsNullOrWhiteSpace(layoutInstanceId))
-            {
-                _dialogService.ShowInfo("Compose로 배치된 노드나 네트워크를 먼저 선택해 주세요.", "Compose 재정렬");
+            if (ActiveSheet is not { } sheet || !TryGetSelectedComposeLayoutId(out string layoutInstanceId))
                 return Task.CompletedTask;
-            }
 
             var nodes = sheet.Nodes
                 .Where(node => string.Equals(node.ComposeLayoutInstanceId, layoutInstanceId, StringComparison.Ordinal))
@@ -466,18 +589,18 @@ namespace DockerDiagram.ViewModels
 
             var serviceNodes = nodes
                 .Where(node => node.Type == NodeType.Container)
-                .ToDictionary(node => node.Id, node => node, StringComparer.OrdinalIgnoreCase);
+                .ToDictionary(node => node.Id, node => node, StringComparer.Ordinal);
             var dependencyMap = serviceNodes.Keys.ToDictionary(
                 key => key,
                 _ => new List<string>(),
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             var serviceNodeSet = new HashSet<NodeViewModel>(serviceNodes.Values, ReferenceEqualityComparer.Instance);
 
-            foreach (ConnectorViewModel connector in sheet.Connectors.Where(connector => connector.RelationType == RelationType.Dependency))
+            foreach (NodeViewModel source in serviceNodeSet)
             {
-                if (connector.Source is not NodeViewModel source || connector.Target is not NodeViewModel target) continue;
-                if (!serviceNodeSet.Contains(source) || !serviceNodeSet.Contains(target)) continue;
-                dependencyMap[source.Id].Add(target.Id);
+                foreach (NodeViewModel target in DockerGroupConnections.DependencyTargets(sheet, source))
+                    if (serviceNodeSet.Contains(target))
+                        dependencyMap[source.Id].Add(target.Id);
             }
 
             static Dictionary<T, Rect> CaptureRects<T>(IEnumerable<T> items)
@@ -624,7 +747,7 @@ namespace DockerDiagram.ViewModels
                         IsModified = true;
                         if (ReferenceEquals(ActiveSheet, sheet))
                             await RefreshRuntimeResourcesAsync();
-                    }));
+                    }), sheet);
 
                 await RefreshRuntimeResourcesAsync();
             }
@@ -788,11 +911,12 @@ namespace DockerDiagram.ViewModels
         private void RecordConnectorAdd(SheetViewModel sheet, ConnectorViewModel connector) =>
             _diagramHistory.RecordConnectorAdd(sheet, connector);
 
-        public void RecordNodeRectChange(NodeViewModel node, Rect before, Rect after, string description) =>
-            _diagramHistory.RecordNodeRectChange(node, before, after, description);
+        internal Task CompleteNodeRectChangeAsync(NodeViewModel node, Rect before, Rect after, string description) =>
+            _diagramHistory.CompleteNodeRectChangeAsync(node, before, after, description);
 
-        public void RecordGroupRectChange(GroupViewModel group, Rect before, Rect after, string description) =>
-            _diagramHistory.RecordGroupRectChange(group, before, after, description);
+        internal Task CompleteGroupRectChangeAsync(GroupViewModel group, Rect before,
+            IReadOnlyDictionary<NodeViewModel, Rect>? movedNodes, string description) =>
+            _diagramHistory.CompleteGroupRectChangeAsync(group, before, movedNodes, description);
 
         public void RecordComposeLayoutChange(
             SheetViewModel sheet,
@@ -803,15 +927,15 @@ namespace DockerDiagram.ViewModels
             string description) =>
             _diagramHistory.RecordLayoutChange(sheet, beforeNodes, afterNodes, beforeGroups, afterGroups, description);
 
-        public void RecordSelectionMove(
+        internal Task CompleteSelectionMoveAsync(
             SheetViewModel sheet,
             IReadOnlyDictionary<NodeViewModel, Rect> beforeNodes,
             IReadOnlyDictionary<NodeViewModel, Rect> afterNodes,
             IReadOnlyDictionary<GroupViewModel, Rect> beforeGroups,
             IReadOnlyDictionary<GroupViewModel, Rect> afterGroups,
-            IReadOnlyCollection<NodeViewModel> membershipNodes,
+            IReadOnlySet<NodeViewModel> membershipNodes,
             string description) =>
-            _diagramHistory.RecordSelectionMove(
+            _diagramHistory.CompletePlacementChangeAsync(
                 sheet,
                 beforeNodes,
                 afterNodes,

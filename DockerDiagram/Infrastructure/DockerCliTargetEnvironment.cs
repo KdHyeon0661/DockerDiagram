@@ -15,10 +15,11 @@ namespace DockerDiagram.Infrastructure
         {
             ArgumentNullException.ThrowIfNull(profile);
 
+            EnsureRuntimeAttached(profile);
             return profile.Type switch
             {
-                EndpointType.SshRemote when profile.LocalTunnelPort > 0 =>
-                    $"tcp://127.0.0.1:{profile.LocalTunnelPort}",
+                EndpointType.SshRemote when profile.SshTunnel is { IsAlive: true } tunnel =>
+                    $"tcp://127.0.0.1:{tunnel.LocalPort}",
                 EndpointType.DockerContext when !string.IsNullOrWhiteSpace(profile.DockerEndpoint) =>
                     profile.DockerEndpoint.Trim(),
                 EndpointType.Local when RuntimeInformation.IsOSPlatform(OSPlatform.Windows) =>
@@ -28,9 +29,17 @@ namespace DockerDiagram.Infrastructure
             };
         }
 
+        private static void EnsureRuntimeAttached(ConnectionProfile profile)
+        {
+            if (profile.RequiresRuntimeAttachment)
+                throw new InvalidOperationException("연결 대상을 먼저 선택해 주세요.");
+        }
+
         public static void Apply(ProcessStartInfo startInfo, ConnectionProfile profile)
         {
             ArgumentNullException.ThrowIfNull(startInfo);
+            ArgumentNullException.ThrowIfNull(profile);
+            EnsureRuntimeAttached(profile);
             startInfo.Environment.Remove("DOCKER_CONTEXT");
             startInfo.Environment.Remove("DOCKER_HOST");
             startInfo.Environment.Remove("DOCKER_TLS");

@@ -2,7 +2,7 @@ namespace DockerDiagram.Common
 {
     public static class DockerConnectionTiming
     {
-        public static readonly TimeSpan HealthPollInterval = TimeSpan.FromSeconds(5);
+        public const int HealthFailureThreshold = 3;
         public static readonly TimeSpan HealthCheckTimeout = TimeSpan.FromSeconds(3);
         public static readonly TimeSpan NamedPipeConnectTimeout = TimeSpan.FromSeconds(2);
         public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(100);
@@ -14,7 +14,6 @@ namespace DockerDiagram.Common
         public static readonly TimeSpan SystemInfoCacheTtl = TimeSpan.FromMinutes(5);
         public static readonly TimeSpan HttpConnectionIdleTimeout = TimeSpan.FromMinutes(2);
         public static readonly TimeSpan HttpConnectionLifetime = TimeSpan.FromMinutes(10);
-        public const int HealthFailureThreshold = 3;
     }
 
     public static class RuntimeSyncTiming
@@ -22,7 +21,9 @@ namespace DockerDiagram.Common
         public static readonly TimeSpan AutoSaveInterval = TimeSpan.FromSeconds(30);
         public static readonly TimeSpan ContainerStatsInterval = TimeSpan.FromSeconds(2);
         public static readonly TimeSpan DetailRefreshInterval = TimeSpan.FromSeconds(5);
-        public static readonly TimeSpan FullSyncInterval = TimeSpan.FromSeconds(5);
+        public static readonly TimeSpan RuntimePollInterval = TimeSpan.FromSeconds(5);
+        public static readonly TimeSpan DockerFullReconciliationInterval = TimeSpan.FromMinutes(1);
+        public static readonly TimeSpan KubernetesInventoryInterval = TimeSpan.FromSeconds(30);
         public static readonly TimeSpan EventDebounceInterval = TimeSpan.FromMilliseconds(600);
         public static readonly TimeSpan ResourceCacheTtl = TimeSpan.FromSeconds(10);
         public static readonly TimeSpan InitialRetryDelay = TimeSpan.FromSeconds(1);

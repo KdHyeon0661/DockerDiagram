@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using System.Windows;
 using Docker.DotNet.Models;
@@ -29,8 +30,8 @@ namespace DockerDiagram.ApplicationServices
         private readonly Action _markModified;
         private readonly UndoRedoManagerViewModel _history;
         private readonly IDialogService _dialogService;
-        private readonly Dictionary<string, string> _volumeUndoBackups = [];
-        private readonly Dictionary<string, ContainerUndoSnapshot> _containerUndoSnapshots = [];
+        private readonly ConditionalWeakTable<NodeViewModel, string> _volumeUndoBackups = new();
+        private readonly ConditionalWeakTable<NodeViewModel, ContainerUndoSnapshot> _containerUndoSnapshots = new();
 
         private sealed record ContainerUndoSnapshot(ContainerInspectResponse Inspect, bool WasRunning);
 
@@ -62,7 +63,7 @@ namespace DockerDiagram.ApplicationServices
             string description,
             bool affectsDocker)
         {
-            if (_history.IsReplaying) return;
+            if (_history.IsReplayingSheet(sheet)) return;
 
             var addedNodes = sheet.Nodes.Where(n => !before.Nodes.Contains(n)).ToList();
             var addedGroups = sheet.Groups.Where(g => !before.Groups.Contains(g)).ToList();
@@ -86,73 +87,53 @@ namespace DockerDiagram.ApplicationServices
                     if (affectsDocker) await RecreateDockerObjectsAsync(sheet, targetService, addedNodes, addedGroups);
                     await RestoreDiagramBatchAsync(sheet, addedNodes, addedGroups, addedConnectors);
                     _markModified();
-                }));
+                }), sheet);
         }
 
         public void RecordConnectorAdd(SheetViewModel sheet, ConnectorViewModel connector)
         {
-            if (_history.IsReplaying) return;
+            if (_history.IsReplayingSheet(sheet)) return;
 
+            Action? restoreMount = null;
             _history.RecordExecuted(new DelegateHistoryCommand(
                 "Add connector",
                 affectsDocker: false,
                 undo: () =>
                 {
+                    restoreMount = CaptureConnectorMount(connector);
                     sheet.Connectors.Remove(connector);
                     _markModified();
                     return Task.CompletedTask;
                 },
                 redo: () =>
                 {
+                    restoreMount?.Invoke();
                     if (!sheet.Connectors.Contains(connector)) sheet.Connectors.Add(connector);
                     _markModified();
                     return Task.CompletedTask;
-                }));
+                }), sheet);
         }
 
-        public void RecordNodeRectChange(NodeViewModel node, Rect before, Rect after, string description)
+        internal Task CompleteNodeRectChangeAsync(NodeViewModel node, Rect before, Rect after, string description) =>
+            node.ParentSheet is { } sheet
+                ? CompletePlacementChangeAsync(sheet,
+                    new Dictionary<NodeViewModel, Rect> { [node] = before },
+                    new Dictionary<NodeViewModel, Rect> { [node] = after },
+                    new Dictionary<GroupViewModel, Rect>(), new Dictionary<GroupViewModel, Rect>(),
+                    new HashSet<NodeViewModel> { node }, description, $"{node.Id}:{description}")
+                : Task.CompletedTask;
+
+        internal Task CompleteGroupRectChangeAsync(GroupViewModel group, Rect before,
+            IReadOnlyDictionary<NodeViewModel, Rect>? movedNodes, string description)
         {
-            if (_history.IsReplaying || RectEquals(before, after)) return;
-            SheetViewModel? sheet = node.ParentSheet;
-
-            _history.RecordExecuted(new DelegateHistoryCommand(
-                description,
-                affectsDocker: false,
-                undo: async () =>
-                {
-                    ApplyRect(node, before);
-                    if (sheet != null) await RefreshGroupContainmentForNodeAsync(sheet, node);
-                    _markModified();
-                },
-                redo: async () =>
-                {
-                    ApplyRect(node, after);
-                    if (sheet != null) await RefreshGroupContainmentForNodeAsync(sheet, node);
-                    _markModified();
-                },
-                mergeKey: $"{node.Id}:{description}"));
-        }
-
-        public void RecordGroupRectChange(GroupViewModel group, Rect before, Rect after, string description)
-        {
-            if (_history.IsReplaying || RectEquals(before, after)) return;
-
-            _history.RecordExecuted(new DelegateHistoryCommand(
-                description,
-                affectsDocker: false,
-                undo: () =>
-                {
-                    ApplyRect(group, before);
-                    _markModified();
-                    return Task.CompletedTask;
-                },
-                redo: () =>
-                {
-                    ApplyRect(group, after);
-                    _markModified();
-                    return Task.CompletedTask;
-                },
-                mergeKey: $"{group.Id}:{description}"));
+            if (group.ParentSheet is not { } sheet) return Task.CompletedTask;
+            IReadOnlyDictionary<NodeViewModel, Rect> beforeNodes = movedNodes ?? new Dictionary<NodeViewModel, Rect>();
+            return CompletePlacementChangeAsync(sheet,
+                beforeNodes,
+                beforeNodes.Keys.ToDictionary(node => node, node => new Rect(node.X, node.Y, node.Width, node.Height)),
+                new Dictionary<GroupViewModel, Rect> { [group] = before },
+                new Dictionary<GroupViewModel, Rect> { [group] = new Rect(group.X, group.Y, group.Width, group.Height) },
+                new HashSet<NodeViewModel>(), description);
         }
 
         public void RecordLayoutChange(
@@ -163,7 +144,7 @@ namespace DockerDiagram.ApplicationServices
             IReadOnlyDictionary<GroupViewModel, Rect> afterGroups,
             string description)
         {
-            if (_history.IsReplaying) return;
+            if (_history.IsReplayingSheet(sheet)) return;
 
             bool nodeChanged = beforeNodes.Any(pair => afterNodes.TryGetValue(pair.Key, out Rect after) && !RectEquals(pair.Value, after));
             bool groupChanged = beforeGroups.Any(pair => afterGroups.TryGetValue(pair.Key, out Rect after) && !RectEquals(pair.Value, after));
@@ -192,65 +173,156 @@ namespace DockerDiagram.ApplicationServices
                 {
                     Apply(afterNodes, afterGroups);
                     return Task.CompletedTask;
-                }));
+                }), sheet);
         }
 
-        public void RecordSelectionMove(
+        internal async Task CompletePlacementChangeAsync(
             SheetViewModel sheet,
             IReadOnlyDictionary<NodeViewModel, Rect> beforeNodes,
             IReadOnlyDictionary<NodeViewModel, Rect> afterNodes,
             IReadOnlyDictionary<GroupViewModel, Rect> beforeGroups,
             IReadOnlyDictionary<GroupViewModel, Rect> afterGroups,
-            IReadOnlyCollection<NodeViewModel> membershipNodes,
-            string description)
+            IReadOnlySet<NodeViewModel> independentNodes,
+            string description,
+            string? mergeKey = null)
         {
-            if (_history.IsReplaying) return;
+            if (_history.IsReplayingSheet(sheet)) return;
+            var movedNodes = beforeNodes.Where(pair => !RectEquals(pair.Value, afterNodes[pair.Key]))
+                .Select(pair => pair.Key).ToHashSet();
+            var movedGroups = beforeGroups.Where(pair => !RectEquals(pair.Value, afterGroups[pair.Key]))
+                .Select(pair => pair.Key).ToHashSet();
+            if (movedNodes.Count == 0 && movedGroups.Count == 0) return;
 
-            bool nodeChanged = beforeNodes.Any(pair =>
-                afterNodes.TryGetValue(pair.Key, out Rect after) &&
-                !RectEquals(pair.Value, after));
-            bool groupChanged = beforeGroups.Any(pair =>
-                afterGroups.TryGetValue(pair.Key, out Rect after) &&
-                !RectEquals(pair.Value, after));
-            if (!nodeChanged && !groupChanged) return;
-
-            NodeViewModel[] refreshNodes = new HashSet<NodeViewModel>(
-                membershipNodes,
-                ReferenceEqualityComparer.Instance).ToArray();
-
-            async Task ApplyAsync(
-                IReadOnlyDictionary<NodeViewModel, Rect> nodeRects,
-                IReadOnlyDictionary<GroupViewModel, Rect> groupRects)
+            var changes = new List<MembershipChange>();
+            foreach (GroupViewModel group in sheet.Groups)
             {
-                using (sheet.BeginLayoutUpdate())
+                IEnumerable<NodeViewModel> affectedNodes = movedGroups.Contains(group) ? sheet.Nodes : movedNodes;
+                foreach (NodeViewModel node in affectedNodes)
                 {
-                    foreach (var pair in nodeRects)
-                        ApplyRect(pair.Key, pair.Value);
-                    foreach (var pair in groupRects)
-                        ApplyRect(pair.Key, pair.Value);
-                    sheet.UpdateGroupLayering();
+                    bool wasMember = group.ContainedNodes.Contains(node);
+                    bool isMember = IsNodeInsideGroup(node, group);
+                    if (wasMember == isMember || (!wasMember && group.IsLayoutAttached(node) && !independentNodes.Contains(node)))
+                        continue;
+
+                    bool affectsRuntime = group.WillChangeDockerNetworkMembership(node);
+                    changes.Add(new MembershipChange(group, node, wasMember,
+                        affectsRuntime ? (group.DockerNetworkId, node.ContainerId) : null));
+                }
+            }
+            bool affectsDocker = changes.Any(change => change.RuntimeIdentity.HasValue);
+            var changedMemberships = changes.Select(change => (change.Group, change.Node)).ToHashSet();
+
+            void ApplyLayout(IReadOnlyDictionary<NodeViewModel, Rect> nodes, IReadOnlyDictionary<GroupViewModel, Rect> groups)
+            {
+                using IDisposable layout = sheet.BeginLayoutUpdate();
+                foreach (var (group, rect) in groups) ApplyRect(group, rect);
+                foreach (var (node, rect) in nodes) ApplyRect(node, rect);
+                sheet.UpdateGroupLayering();
+            }
+
+            async Task ApplyMembershipAsync(bool forward)
+            {
+                using IDisposable? mutation = affectsDocker ? sheet.BeginRuntimeMutation() : null;
+                foreach (MembershipChange change in changes)
+                {
+                    if (!sheet.Groups.Contains(change.Group) || !sheet.Nodes.Contains(change.Node) ||
+                        (change.RuntimeIdentity is { } identity &&
+                         (!change.Group.WillChangeDockerNetworkMembership(change.Node) ||
+                          identity != (change.Group.DockerNetworkId, change.Node.ContainerId))))
+                        throw new InvalidOperationException("이동 당시의 Docker 네트워크 또는 컨테이너를 확인할 수 없습니다.");
                 }
 
-                foreach (NodeViewModel node in refreshNodes)
-                    await RefreshGroupContainmentForNodeAsync(sheet, node);
+                var completed = new Stack<MembershipChange>();
+                try
+                {
+                    IEnumerable<MembershipChange> ordered = forward ? changes : changes.AsEnumerable().Reverse();
+                    foreach (MembershipChange change in ordered)
+                    {
+                        bool shouldBeMember = change.WasMember != forward;
+                        if (change.Group.ContainedNodes.Contains(change.Node) == shouldBeMember) continue;
+                        await change.ApplyAsync(shouldBeMember);
+                        completed.Push(change);
+                    }
+                }
+                catch (Exception error)
+                {
+                    var rollbackErrors = new List<string>();
+                    while (completed.TryPop(out MembershipChange change))
+                    {
+                        try { await change.ApplyAsync(change.WasMember == forward); }
+                        catch (Exception rollbackError) { rollbackErrors.Add(rollbackError.GetBaseException().Message); }
+                    }
+                    if (rollbackErrors.Count > 0)
+                        throw new InvalidOperationException($"{error.Message}\n그룹 소속 복구 실패: {string.Join(", ", rollbackErrors)}", error);
+                    throw;
+                }
+            }
 
+            async Task ReplayAsync(bool forward)
+            {
+                var nodes = forward ? afterNodes : beforeNodes;
+                var groups = forward ? afterGroups : beforeGroups;
+                foreach (GroupViewModel group in sheet.Groups.Where(group => group.Type == GroupType.Network))
+                {
+                    bool repositionGroup = groups.TryGetValue(group, out Rect bounds);
+                    if (!repositionGroup) bounds = new Rect(group.X, group.Y, group.Width, group.Height);
+                    IEnumerable<NodeViewModel> affectedNodes = repositionGroup ? sheet.Nodes : nodes.Keys;
+                    foreach (NodeViewModel node in affectedNodes)
+                    {
+                        if (!group.WillChangeDockerNetworkMembership(node) ||
+                            changedMemberships.Contains((group, node)))
+                            continue;
+                        Rect position = nodes.TryGetValue(node, out Rect moved) ? moved : new Rect(node.X, node.Y, node.Width, node.Height);
+                        bool isMember = group.ContainedNodes.Contains(node);
+                        if (isMember != bounds.Contains(new Point(position.X + position.Width / 2, position.Y + position.Height / 2)) &&
+                            (isMember || !group.IsLayoutAttached(node)))
+                            throw new InvalidOperationException("이동 이후 Docker 네트워크 소속이 바뀌어 이 기록을 적용할 수 없습니다.");
+                    }
+                }
+                await ApplyMembershipAsync(forward);
+                ApplyLayout(nodes, groups);
                 _markModified();
             }
 
-            _history.RecordExecuted(new DelegateHistoryCommand(
-                description,
-                affectsDocker: false,
-                undo: () => ApplyAsync(beforeNodes, beforeGroups),
-                redo: () => ApplyAsync(afterNodes, afterGroups)));
+            try
+            {
+                await ApplyMembershipAsync(forward: true);
+            }
+            catch
+            {
+                ApplyLayout(beforeNodes, beforeGroups);
+                throw;
+            }
+
+            sheet.UpdateGroupLayering();
+            _history.RecordExecuted(new DelegateHistoryCommand(description, affectsDocker,
+                undo: () => ReplayAsync(forward: false), redo: () => ReplayAsync(forward: true),
+                mergeKey: changes.Count == 0 ? mergeKey : null), sheet);
+            _markModified();
+        }
+
+        private readonly record struct MembershipChange(GroupViewModel Group, NodeViewModel Node, bool WasMember,
+            (string NetworkId, string ContainerId)? RuntimeIdentity)
+        {
+            internal async Task ApplyAsync(bool member)
+            {
+                bool restoreOnly = !RuntimeIdentity.HasValue;
+                if (member) await Group.AddNodeAsync(Node, isRestoring: restoreOnly);
+                else await Group.RemoveNodeAsync(Node, isRestoring: restoreOnly);
+                if (Group.ContainedNodes.Contains(Node) != member)
+                    throw new InvalidOperationException($"'{Node.Name}'의 '{Group.Title}' 소속을 변경하지 못했습니다.");
+            }
         }
 
         public IHistoryCommand CreateConnectorDeleteCommand(SheetViewModel sheet, ConnectorViewModel connector)
         {
+            Action? restoreMount = CaptureConnectorMount(connector);
             return new DelegateHistoryCommand(
                 "Delete connector",
                 affectsDocker: false,
                 undo: () =>
                 {
+                    restoreMount?.Invoke();
                     if (!sheet.Connectors.Contains(connector)) sheet.Connectors.Add(connector);
                     _markModified();
                     return Task.CompletedTask;
@@ -261,6 +333,20 @@ namespace DockerDiagram.ApplicationServices
                     _markModified();
                     return Task.CompletedTask;
                 });
+        }
+
+        private static Action? CaptureConnectorMount(ConnectorViewModel connector)
+        {
+            if (!DockerGroupConnections.TryGetDirectMount(connector, out var mount)) return null;
+            var saved = mount.Container.MountSpecifications.Where(spec =>
+                DockerGroupConnections.MatchesSavedMount(mount, spec)).Select(spec => spec.Clone()).ToArray();
+            if (saved.Length == 0) return null;
+
+            return () =>
+            {
+                if (!mount.Container.MountSpecifications.Any(spec => DockerGroupConnections.MatchesSavedMount(mount, spec)))
+                    mount.Container.SetMountSpecifications(mount.Container.MountSpecifications.Concat(saved));
+            };
         }
 
         public IHistoryCommand CreateNodeDeleteCommand(
@@ -280,6 +366,7 @@ namespace DockerDiagram.ApplicationServices
             var containingGroups = diagramNodes.ToDictionary(
                 diagramNode => diagramNode,
                 diagramNode => sheet.Groups.Where(group => group.ContainedNodes.Contains(diagramNode)).ToList());
+            Action?[] restoreMounts = relatedConnectors.Select(CaptureConnectorMount).ToArray();
             bool affectsDocker = deleteDocker && IsDockerEngineOwnedNode(node, deleteExternalVolume);
             IDockerService targetService = sheet.DockerService;
 
@@ -298,6 +385,7 @@ namespace DockerDiagram.ApplicationServices
                             Array.Empty<GroupViewModel>(),
                             recreateDeletedExternalVolumes: deleteExternalVolume);
                     }
+                    foreach (Action? restoreMount in restoreMounts) restoreMount?.Invoke();
                     await RestoreNodesDiagramAsync(sheet, diagramNodes, relatedConnectors, containingGroups);
                     _markModified();
                 },
@@ -403,9 +491,9 @@ namespace DockerDiagram.ApplicationServices
                 {
                     ContainerInspectResponse inspect = await targetService.InspectContainerAsync(node.ContainerId);
                     _ = DockerNetworkSafety.ResolveRecreationMode(inspect);
-                    _containerUndoSnapshots[node.Id] = new ContainerUndoSnapshot(
+                    _containerUndoSnapshots.AddOrUpdate(node, new ContainerUndoSnapshot(
                         inspect,
-                        inspect.State?.Running == true);
+                        inspect.State?.Running == true));
                     await targetService.RemoveContainerAsync(node.ContainerId);
                     node.ApplyObservedContainerState(connected: false, dockerState: "Removed");
                 }
@@ -426,8 +514,12 @@ namespace DockerDiagram.ApplicationServices
                         throw new InvalidOperationException($"볼륨 '{volumeName}'이 사용 중이어서 삭제하지 않았습니다.");
 
                     if (_history.IncludeVolumeBackupForUndo)
+                    {
+                        await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(targetService, volumeName, node.VolumeRuntimeVersion);
                         await BackupVolumeForUndoAsync(targetService, node, deleteExternalVolumes);
+                    }
 
+                    await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(targetService, volumeName, node.VolumeRuntimeVersion);
                     await targetService.RemoveVolumeAsync(volumeName, decision.Force);
                     await EnsureVolumeWasRemovedAsync(targetService, volumeName);
                     node.SetDockerConnection(false);
@@ -491,13 +583,12 @@ namespace DockerDiagram.ApplicationServices
                                 $"External network '{group.DockerNetworkName}' was not found.");
                         }
 
-                        group.Id = existingNetwork.Id;
+                        group.RuntimeResourceId = existingNetwork.Id;
                     }
                     else
                     {
-                        group.Id = await targetService.CreateNetworkAsync(group.ToNetworkCreateOptions());
+                        group.RuntimeResourceId = await targetService.CreateNetworkAsync(group.ToNetworkCreateOptions());
                     }
-                    group.RuntimeResourceId = group.Id;
 
                     group.IsDockerConnected = true;
                 }
@@ -512,48 +603,41 @@ namespace DockerDiagram.ApplicationServices
             {
                 if (node.Type == NodeType.Volume)
                 {
-                    try
+                    string volumeName = node.DockerVolumeIdentity;
+                    if (string.IsNullOrWhiteSpace(volumeName))
+                        throw new InvalidOperationException($"'{node.Name}' 볼륨의 Docker 이름을 확인할 수 없습니다.");
+                    var availableVolumes = await targetService.GetVolumesAsync();
+                    if ((node.VolumeExternal && !recreateDeletedExternalVolumes) ||
+                        availableVolumes.Any(volume => string.Equals(volume.Name, volumeName, StringComparison.Ordinal)))
                     {
-                        string volumeName = node.DockerVolumeIdentity;
-                        if (string.IsNullOrWhiteSpace(volumeName))
-                            throw new InvalidOperationException($"'{node.Name}' 볼륨의 Docker 이름을 확인할 수 없습니다.");
-                        if (node.VolumeExternal && !recreateDeletedExternalVolumes)
+                        await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(
+                            targetService, volumeName, node.VolumeRuntimeVersion);
+                    }
+                    else
+                    {
+                        string operationId = Guid.NewGuid().ToString("N");
+                        var labels = new Dictionary<string, string>(node.VolumeLabels)
                         {
-                            await targetService.InspectVolumeAsync(volumeName);
-                        }
-                        else
+                            [ResidualCleanupOwnership.OperationLabelKey] = operationId
+                        };
+                        await targetService.CreateVolumeAsync(new VolumeCreateOptions
                         {
-                            await targetService.CreateVolumeAsync(new VolumeCreateOptions
-                            {
-                                Name = node.Name,
-                                DockerVolumeName = volumeName,
-                                Driver = string.IsNullOrWhiteSpace(node.Driver) || node.Driver == "-"
-                                    ? "local"
-                                    : node.Driver,
-                                Labels = new Dictionary<string, string>(node.VolumeLabels),
-                                DriverOptions = new Dictionary<string, string>(node.VolumeDriverOptions)
-                            });
-                        }
+                            Name = node.Name,
+                            DockerVolumeName = volumeName,
+                            Driver = string.IsNullOrWhiteSpace(node.Driver) || node.Driver == "-" ? "local" : node.Driver,
+                            Labels = labels,
+                            DriverOptions = new Dictionary<string, string>(node.VolumeDriverOptions)
+                        });
+                        node.VolumeRuntimeVersion = await DiagramSynchronizationOwnership.ReadCreatedVolumeVersionAsync(
+                            targetService, volumeName, operationId);
+                    }
 
-                        node.SetDockerConnection(true);
-                        await RestoreVolumeFromUndoBackupAsync(
-                            targetService,
-                            node,
-                            recreateDeletedExternalVolumes);
-                    }
-                    catch (Exception ex)
-                    {
-                        if (!DockerErrorClassifier.IsConflict(ex)) throw;
-                        node.SetDockerConnection(true);
-                        await RestoreVolumeFromUndoBackupAsync(
-                            targetService,
-                            node,
-                            recreateDeletedExternalVolumes);
-                    }
+                    await RestoreVolumeFromUndoBackupAsync(targetService, node, recreateDeletedExternalVolumes);
+                    node.SetDockerConnection(true);
                 }
                 else if (node.Type == NodeType.Container)
                 {
-                    if (!_containerUndoSnapshots.TryGetValue(node.Id, out ContainerUndoSnapshot? snapshot))
+                    if (!_containerUndoSnapshots.TryGetValue(node, out ContainerUndoSnapshot? snapshot))
                         throw new InvalidOperationException($"'{node.Name}' 컨테이너의 Undo 스냅샷이 없습니다.");
 
                     string newId = await targetService.RecreateContainerFromInspectAsync(
@@ -580,7 +664,7 @@ namespace DockerDiagram.ApplicationServices
             if (remainingVolumes.Any(volume => string.Equals(
                     volume.Name,
                     volumeName,
-                    StringComparison.OrdinalIgnoreCase)))
+                    StringComparison.Ordinal)))
             {
                 throw new InvalidOperationException(
                     $"Docker가 볼륨 '{volumeName}' 삭제를 완료하지 않았습니다. 볼륨은 다이어그램에 유지됩니다.");
@@ -594,14 +678,14 @@ namespace DockerDiagram.ApplicationServices
         {
             if (node.Type != NodeType.Volume || (node.VolumeExternal && !includeExternalVolume)) return;
 
-            if (_volumeUndoBackups.TryGetValue(node.Id, out var previousPath))
+            if (_volumeUndoBackups.TryGetValue(node, out var previousPath))
             {
                 VolumeUndoBackupStore.DeleteFile(previousPath);
             }
 
             string backupPath = VolumeUndoBackupStore.CreateBackupPath(node.DockerVolumeIdentity);
             await volumeService.BackupVolumeAsync(node.DockerVolumeIdentity, backupPath);
-            _volumeUndoBackups[node.Id] = backupPath;
+            _volumeUndoBackups.AddOrUpdate(node, backupPath);
         }
 
         private async Task RestoreVolumeFromUndoBackupAsync(
@@ -610,28 +694,14 @@ namespace DockerDiagram.ApplicationServices
             bool includeExternalVolume = false)
         {
             if (node.Type != NodeType.Volume || (node.VolumeExternal && !includeExternalVolume)) return;
-            if (!_volumeUndoBackups.TryGetValue(node.Id, out var backupPath)) return;
+            if (!_volumeUndoBackups.TryGetValue(node, out var backupPath)) return;
             if (!File.Exists(backupPath)) return;
 
-            await volumeService.RestoreVolumeAsync(node.DockerVolumeIdentity, backupPath);
+            string volumeName = node.DockerVolumeIdentity;
+            await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(volumeService, volumeName, node.VolumeRuntimeVersion);
+            await volumeService.RestoreVolumeAsync(volumeName, backupPath);
             node.SetDockerConnection(true);
             await node.RefreshDetailsAsync();
-        }
-
-        private static async Task RefreshGroupContainmentForNodeAsync(SheetViewModel sheet, NodeViewModel node)
-        {
-            var targetGroups = sheet.FindGroupsAt(node.X, node.Y, node.Width, node.Height);
-            foreach (var group in sheet.Groups)
-            {
-                if (targetGroups.Contains(group))
-                {
-                    await group.AddNodeAsync(node, isRestoring: true);
-                }
-                else
-                {
-                    await group.RemoveNodeAsync(node, isRestoring: true);
-                }
-            }
         }
 
         private static async Task RemoveDiagramBatchAsync(

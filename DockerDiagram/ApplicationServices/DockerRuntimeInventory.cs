@@ -1,13 +1,32 @@
+using Docker.DotNet.Models;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Diagram;
+using DockerDiagram.Infrastructure;
 using DockerDiagram.Models;
 
 namespace DockerDiagram.ApplicationServices
 {
+    [Flags]
+    internal enum DockerInventorySections
+    {
+        None = 0,
+        Containers = 1 << 0,
+        Volumes = 1 << 1,
+        Networks = 1 << 2,
+        Images = 1 << 3,
+        Nodes = 1 << 4,
+        Secrets = 1 << 5,
+        Configs = 1 << 6,
+        EngineTopology = Containers | Volumes | Networks,
+        Engine = EngineTopology | Images,
+        Swarm = EngineTopology | Nodes | Secrets | Configs,
+        All = Engine | Swarm
+    }
+
     internal sealed record DockerRuntimeInventory
     {
-        // null은 조회 실패 또는 미지원이며, 빈 목록은 조회에 성공한 결과입니다.
+        // null은 요청하지 않았거나 조회에 실패한 구역입니다. 빈 목록은 성공한 조회입니다.
         public List<DockerContainer>? Containers { get; init; }
         public List<DockerVolume>? Volumes { get; init; }
         public List<DockerNetworkGroup>? Networks { get; init; }
@@ -16,38 +35,61 @@ namespace DockerDiagram.ApplicationServices
         public List<SwarmDataResourceSnapshot>? Secrets { get; init; }
         public List<SwarmDataResourceSnapshot>? Configs { get; init; }
 
-        public static async Task<DockerRuntimeInventory> ReadAsync(
+        private IDockerService? SourceService { get; init; }
+        private bool IsSwarm { get; init; }
+        private (string Id, ContainerInspectResponse Value)? _selectedInspection;
+
+        internal IReadOnlyList<DockerNetworkGroup>? GetObservedNetworks(INetworkService service) =>
+            !IsSwarm && ReferenceEquals(SourceService, service) ? Networks : null;
+
+        internal ContainerInspectResponse? GetObservedInspection(IContainerService service, string containerId) =>
+            ReferenceEquals(SourceService, service) && _selectedInspection is { } result &&
+            string.Equals(containerId, result.Id, StringComparison.Ordinal) ? result.Value : null;
+
+        internal List<VolumeUsageInfo>? GetObservedVolumeUsage(IVolumeService service, string volumeName) =>
+            !IsSwarm && ReferenceEquals(SourceService, service) && Containers is { } containers
+                ? DockerApiService.GetObservedVolumeUsage(containers, volumeName)
+                : null;
+
+        public static Task<DockerRuntimeInventory> ReadAsync(
+            IDockerService service, bool isSwarm, CancellationToken cancellationToken) =>
+            ReadAsync(service, isSwarm,
+                isSwarm ? DockerInventorySections.Swarm : DockerInventorySections.Engine, cancellationToken);
+
+        internal static async Task<DockerRuntimeInventory> ReadAsync(
             IDockerService service,
             bool isSwarm,
+            DockerInventorySections sections,
             CancellationToken cancellationToken)
         {
-            Task<List<DockerContainer>?> containers = ReadSectionAsync<DockerContainer>(
-                isSwarm ? "services" : "containers",
-                isSwarm ? service.GetSwarmServicesAsync : () => service.GetContainersAsync(cancellationToken),
-                cancellationToken);
-            Task<List<DockerVolume>?> volumes = ReadSectionAsync(
-                "volumes", () => service.GetVolumesAsync(cancellationToken), cancellationToken);
-            Task<List<DockerNetworkGroup>?> networks = ReadSectionAsync("networks", async () =>
-            {
-                List<DockerNetworkGroup> result = await service.GetNetworksAsync(cancellationToken);
-                return isSwarm ? result.Where(SwarmResourceFilter.IsOverlayNetwork).ToList() : result;
-            }, cancellationToken);
+            sections &= isSwarm ? DockerInventorySections.Swarm : DockerInventorySections.Engine;
 
-            Task<List<DockerImage>?> images = isSwarm
-                ? Task.FromResult<List<DockerImage>?>(null)
-                : ReadSectionAsync("images", service.GetImagesAsync, cancellationToken);
-            Task<List<DockerSwarmNode>?> nodes = isSwarm
-                ? ReadSectionAsync("swarm-nodes", service.GetSwarmNodesAsync, cancellationToken)
-                : Task.FromResult<List<DockerSwarmNode>?>(null);
-            Task<List<SwarmDataResourceSnapshot>?> secrets =
-                ReadSwarmDataAsync(service, isSwarm, SwarmDataResourceKind.Secret, cancellationToken);
-            Task<List<SwarmDataResourceSnapshot>?> configs =
-                ReadSwarmDataAsync(service, isSwarm, SwarmDataResourceKind.Config, cancellationToken);
+            Task<List<DockerContainer>?> containers = ReadIfRequestedAsync<DockerContainer>(
+                DockerInventorySections.Containers, isSwarm ? "services" : "containers",
+                isSwarm ? service.GetSwarmServicesAsync : () => service.GetContainersAsync(cancellationToken));
+            Task<List<DockerVolume>?> volumes = ReadIfRequestedAsync(
+                DockerInventorySections.Volumes, "volumes", () => service.GetVolumesAsync(cancellationToken));
+            Task<List<DockerNetworkGroup>?> networks = ReadIfRequestedAsync(
+                DockerInventorySections.Networks, "networks", async () =>
+                {
+                    List<DockerNetworkGroup> result = await service.GetNetworksAsync(cancellationToken);
+                    return isSwarm ? result.Where(SwarmResourceFilter.IsOverlayNetwork).ToList() : result;
+                });
+            Task<List<DockerImage>?> images = ReadIfRequestedAsync(
+                DockerInventorySections.Images, "images", service.GetImagesAsync);
+            Task<List<DockerSwarmNode>?> nodes = ReadIfRequestedAsync(
+                DockerInventorySections.Nodes, "swarm-nodes", service.GetSwarmNodesAsync);
+            Task<List<SwarmDataResourceSnapshot>?> secrets = ReadSwarmDataIfRequestedAsync(
+                DockerInventorySections.Secrets, SwarmDataResourceKind.Secret);
+            Task<List<SwarmDataResourceSnapshot>?> configs = ReadSwarmDataIfRequestedAsync(
+                DockerInventorySections.Configs, SwarmDataResourceKind.Config);
 
             await Task.WhenAll(containers, volumes, networks, images, nodes, secrets, configs);
             cancellationToken.ThrowIfCancellationRequested();
             return new DockerRuntimeInventory
             {
+                SourceService = service,
+                IsSwarm = isSwarm,
                 Containers = await containers,
                 Volumes = await volumes,
                 Networks = await networks,
@@ -56,9 +98,23 @@ namespace DockerDiagram.ApplicationServices
                 Secrets = await secrets,
                 Configs = await configs
             };
+
+            Task<List<T>?> ReadIfRequestedAsync<T>(
+                DockerInventorySections section, string name, Func<Task<List<T>>> read) =>
+                (sections & section) != 0
+                    ? ReadSectionAsync(name, read, cancellationToken)
+                    : Task.FromResult<List<T>?>(null);
+
+            Task<List<SwarmDataResourceSnapshot>?> ReadSwarmDataIfRequestedAsync(
+                DockerInventorySections section, SwarmDataResourceKind kind) =>
+                service is ISwarmDataResourceQueryService query
+                    ? ReadIfRequestedAsync(section, kind.ToString(),
+                        async () => (await query.GetSwarmDataResourcesAsync(kind, cancellationToken)).ToList())
+                    : Task.FromResult<List<SwarmDataResourceSnapshot>?>(null);
         }
 
-        internal async Task CompleteContainerAttachmentsAsync(IDockerService service, CancellationToken cancellationToken)
+        internal async Task CompleteContainerAttachmentsAsync(
+            IDockerService service, string? selectedContainerId, CancellationToken cancellationToken)
         {
             if (Containers == null)
                 return;
@@ -76,6 +132,8 @@ namespace DockerDiagram.ApplicationServices
                     container.ObservedNetworks ??= inspect.NetworkSettings?.Networks?
                         .Select(network => new DockerNetworkAttachment(
                             network.Value?.NetworkID ?? string.Empty, network.Key)).ToArray() ?? [];
+                    if (string.Equals(selectedContainerId, container.Id, StringComparison.Ordinal))
+                        _selectedInspection = (container.Id, inspect);
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -95,34 +153,30 @@ namespace DockerDiagram.ApplicationServices
             Configs = Configs ?? previous.Configs
         };
 
-        public List<string> GetFailedSections(bool isSwarm)
+        internal DockerInventorySections GetFailedSections(DockerInventorySections requested)
         {
-            var failures = new List<string>();
-            if (Containers == null) failures.Add(isSwarm ? "Services" : "Containers");
-            if (Volumes == null) failures.Add(isSwarm ? "Manager Host Volumes" : "Volumes");
-            if (Networks == null) failures.Add(isSwarm ? "Overlay Networks" : "Networks");
-            if (!isSwarm && Images == null) failures.Add("Images");
-            if (isSwarm)
-            {
-                if (SwarmNodes == null) failures.Add("Nodes");
-                if (Secrets == null) failures.Add("Secrets");
-                if (Configs == null) failures.Add("Configs");
-            }
-            return failures;
+            DockerInventorySections failed = DockerInventorySections.None;
+            if (Containers == null) failed |= DockerInventorySections.Containers;
+            if (Volumes == null) failed |= DockerInventorySections.Volumes;
+            if (Networks == null) failed |= DockerInventorySections.Networks;
+            if (Images == null) failed |= DockerInventorySections.Images;
+            if (SwarmNodes == null) failed |= DockerInventorySections.Nodes;
+            if (Secrets == null) failed |= DockerInventorySections.Secrets;
+            if (Configs == null) failed |= DockerInventorySections.Configs;
+            return failed & requested;
         }
 
-        private static Task<List<SwarmDataResourceSnapshot>?> ReadSwarmDataAsync(
-            IDockerService service,
-            bool isSwarm,
-            SwarmDataResourceKind kind,
-            CancellationToken cancellationToken)
+        internal static List<string> GetFailedSectionNames(DockerInventorySections failed, bool isSwarm)
         {
-            return isSwarm && service is ISwarmDataResourceQueryService query
-                ? ReadSectionAsync(
-                    kind.ToString(),
-                    async () => (await query.GetSwarmDataResourcesAsync(kind, cancellationToken)).ToList(),
-                    cancellationToken)
-                : Task.FromResult<List<SwarmDataResourceSnapshot>?>(null);
+            var names = new List<string>();
+            if ((failed & DockerInventorySections.Containers) != 0) names.Add(isSwarm ? "Services" : "Containers");
+            if ((failed & DockerInventorySections.Volumes) != 0) names.Add(isSwarm ? "Manager Host Volumes" : "Volumes");
+            if ((failed & DockerInventorySections.Networks) != 0) names.Add(isSwarm ? "Overlay Networks" : "Networks");
+            if ((failed & DockerInventorySections.Images) != 0) names.Add("Images");
+            if ((failed & DockerInventorySections.Nodes) != 0) names.Add("Nodes");
+            if ((failed & DockerInventorySections.Secrets) != 0) names.Add("Secrets");
+            if ((failed & DockerInventorySections.Configs) != 0) names.Add("Configs");
+            return names;
         }
 
         private static async Task<List<T>?> ReadSectionAsync<T>(

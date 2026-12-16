@@ -53,7 +53,7 @@ namespace DockerDiagram.Diagram
 
             var nodes = inputNodes
                 .Where(node => !string.IsNullOrWhiteSpace(node.Id))
-                .GroupBy(node => node.Id, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(node => node.Id, StringComparer.Ordinal)
                 .Select(group => group.First())
                 .ToDictionary(
                     node => node.Id,
@@ -61,7 +61,7 @@ namespace DockerDiagram.Diagram
                         node.Id,
                         Math.Max(1, node.DepthSize),
                         Math.Max(1, node.BreadthSize)),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
 
             foreach (string nodeId in topology.OrderedNodeIds)
             {
@@ -72,7 +72,7 @@ namespace DockerDiagram.Diagram
             if (topology.OrderedNodeIds.Count == 0)
             {
                 return new ComposeTidyTreeLayoutResult(
-                    new Dictionary<string, ComposeTidyTreePosition>(StringComparer.OrdinalIgnoreCase),
+                    new Dictionary<string, ComposeTidyTreePosition>(StringComparer.Ordinal),
                     breadthOrigin,
                     breadthOrigin);
             }
@@ -93,7 +93,7 @@ namespace DockerDiagram.Diagram
             }
 
             var absoluteBreadthCenters =
-                new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                new Dictionary<string, double>(StringComparer.Ordinal);
             double forestCursor = breadthOrigin;
             bool hasTree = false;
 
@@ -119,7 +119,7 @@ namespace DockerDiagram.Diagram
                 throw new InvalidOperationException("Tree layout did not visit every topology node.");
 
             var positions = new Dictionary<string, ComposeTidyTreePosition>(
-                StringComparer.OrdinalIgnoreCase);
+                StringComparer.Ordinal);
             double breadthStart = double.PositiveInfinity;
             double breadthEnd = double.NegativeInfinity;
             foreach (string nodeId in topology.OrderedNodeIds)
@@ -238,7 +238,7 @@ namespace DockerDiagram.Diagram
         private sealed class SubtreeLayout
         {
             public Dictionary<string, double> BreadthCenters { get; } =
-                new(StringComparer.OrdinalIgnoreCase);
+                new(StringComparer.Ordinal);
             public Dictionary<int, double> LeftContour { get; } = [];
             public Dictionary<int, double> RightContour { get; } = [];
 

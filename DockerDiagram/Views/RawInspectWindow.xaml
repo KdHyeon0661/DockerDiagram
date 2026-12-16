@@ -26,11 +26,11 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel>
                     <TextBlock x:Name="TitleText" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource DialogTextBrush}"/>
-            <TextBlock Text="docker inspect 원본 응답" FontSize="12" Foreground="{StaticResource DialogMutedTextBrush}" Margin="0,2,0,0"/>
+            <TextBlock x:Name="SubtitleText" Text="docker inspect 원본 응답" FontSize="12" Foreground="{StaticResource DialogMutedTextBrush}" Margin="0,2,0,0"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                 <Button Content="복사" Click="CopyButton_Click" Width="72" MinHeight="38" Margin="0,0,8,0" Style="{StaticResource DialogSecondaryButtonStyle}"/>
-                <Button Content="저장..." Click="SaveButton_Click" Width="76" MinHeight="38" Style="{StaticResource DialogSecondaryButtonStyle}"/>
+                <Button x:Name="SaveButton" Content="저장..." Click="SaveButton_Click" Width="76" MinHeight="38" Style="{StaticResource DialogSecondaryButtonStyle}"/>
                 </StackPanel>
             </Grid>
         </Border>
@@ -52,7 +52,8 @@
 
         <Border Grid.Row="2" Style="{StaticResource DialogFooterPanelStyle}" Padding="12">
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button Content="닫기" Click="CloseButton_Click" Width="82" MinHeight="38" Style="{StaticResource DialogSecondaryButtonStyle}"/>
+                <Button x:Name="CloseButton" Content="닫기" Click="CloseButton_Click" Width="82" MinHeight="38" Style="{StaticResource DialogSecondaryButtonStyle}"/>
+                <Button x:Name="ApplyButton" Content="적용" Click="ApplyButton_Click" Visibility="Collapsed" Width="82" MinHeight="38" Margin="8,0,0,0" Style="{StaticResource DialogPrimaryButtonStyle}"/>
             </StackPanel>
         </Border>
     </Grid>

@@ -17,20 +17,39 @@ namespace DockerDiagram.ApplicationServices
             if (sheet.RuntimeKind != RuntimeKind.DockerSwarm || sheet.DockerService is not ISwarmService swarmService)
                 throw new InvalidOperationException("활성 Swarm Manager 시트가 아닙니다.");
 
+            string stackName = state.RuntimeStackName;
+            DateTimeOffset? deployedAt = state.LastDeployedAt;
+            if (!deployedAt.HasValue)
+                return new SwarmStackRuntimeSnapshot(stackName, [], 0, 0);
+
             IReadOnlyList<DockerContainer> allServices = await swarmService
                 .GetSwarmServicesAsync()
                 .WaitAsync(cancellationToken);
-            IReadOnlyList<DockerContainer> stackServices = SwarmStackServiceSelector.Select(allServices, state.StackName);
-            ReconcileNodes(sheet, state.StackName, stackServices);
+            if (!string.Equals(stackName, state.RuntimeStackName, StringComparison.Ordinal) ||
+                deployedAt != state.LastDeployedAt)
+                throw new InvalidOperationException("조회하는 동안 Stack 배포 대상이 바뀌었습니다. 다시 조회하세요.");
 
-            ulong desired = stackServices.Aggregate(0UL, (sum, service) => sum + service.SwarmDesiredReplicas);
-            ulong running = stackServices.Aggregate(0UL, (sum, service) => sum + service.SwarmRunningReplicas);
-            var snapshot = new SwarmStackRuntimeSnapshot(state.StackName, stackServices, desired, running);
+            IReadOnlyList<DockerContainer> stackServices = SwarmStackServiceSelector.Select(allServices, stackName);
+            ReconcileNodes(sheet, stackName, stackServices);
+
+            ulong desired = 0;
+            ulong running = 0;
+            foreach (DockerContainer service in stackServices)
+            {
+                desired += service.SwarmDesiredReplicas;
+                running += service.SwarmRunningReplicas;
+            }
+            var snapshot = new SwarmStackRuntimeSnapshot(stackName, stackServices, desired, running);
             state.RuntimeSummary = snapshot.Summary;
-            if (stackServices.Count == 0 && state.DeployState == SwarmStackDeployState.Deployed)
-                state.DeployState = SwarmStackDeployState.Missing;
-            else if (stackServices.Count > 0 && state.DeployState is not SwarmStackDeployState.Deploying)
-                state.DeployState = SwarmStackDeployState.Deployed;
+            switch (stackServices.Count, state.DeployState)
+            {
+                case (0, SwarmStackDeployState.Deployed):
+                    state.DeployState = SwarmStackDeployState.Missing;
+                    break;
+                case (> 0, not SwarmStackDeployState.Deploying):
+                    state.DeployState = SwarmStackDeployState.Deployed;
+                    break;
+            }
             return snapshot;
         }
 
@@ -39,7 +58,7 @@ namespace DockerDiagram.ApplicationServices
             SwarmStackSheetState state,
             CancellationToken cancellationToken = default)
         {
-            SwarmStackRuntimeSnapshot snapshot = new(state.StackName, Array.Empty<DockerContainer>(), 0, 0);
+            SwarmStackRuntimeSnapshot snapshot = new(state.RuntimeStackName, Array.Empty<DockerContainer>(), 0, 0);
             for (int attempt = 0; attempt < 9; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -52,7 +71,7 @@ namespace DockerDiagram.ApplicationServices
 
         public static void MarkRemoved(SheetViewModel sheet, SwarmStackSheetState state)
         {
-            foreach (NodeViewModel node in StackNodes(sheet, state.StackName))
+            foreach (NodeViewModel node in StackNodes(sheet, state.RuntimeStackName))
             {
                 node.BindingState = RuntimeBindingState.Missing;
                 node.ApplyRuntimeState(
@@ -71,30 +90,25 @@ namespace DockerDiagram.ApplicationServices
             IReadOnlyList<DockerContainer> services)
         {
             List<NodeViewModel> existing = StackNodes(sheet, stackName).ToList();
+            var byId = existing.Where(node => !string.IsNullOrWhiteSpace(node.ContainerId))
+                .ToLookup(node => node.ContainerId, StringComparer.Ordinal);
+            var byName = existing.ToLookup(node => node.Name, StringComparer.Ordinal);
             var matched = new HashSet<NodeViewModel>();
+            var seenServiceIds = new HashSet<string>(StringComparer.Ordinal);
 
             for (int index = 0; index < services.Count; index++)
             {
                 DockerContainer service = services[index];
-                NodeViewModel? node = existing.FirstOrDefault(candidate =>
-                    !string.IsNullOrWhiteSpace(candidate.ContainerId) &&
-                    candidate.ContainerId.Equals(service.Id, StringComparison.OrdinalIgnoreCase));
-                if (node == null)
-                {
-                    List<NodeViewModel> nameMatches = existing
-                        .Where(candidate => candidate.Name.Equals(service.Name, StringComparison.OrdinalIgnoreCase))
-                        .Take(2)
-                        .ToList();
-                    node = nameMatches.Count == 1 ? nameMatches[0] : null;
-                }
+                if (string.IsNullOrWhiteSpace(service.Id) || !seenServiceIds.Add(service.Id))
+                    continue;
 
+                NodeViewModel? node = byId[service.Id].FirstOrDefault();
                 if (node == null)
                 {
-                    double x = 140 + (index % 4) * 210;
-                    double y = 120 + (index / 4) * 130;
+                    NodeViewModel? previous = byName[service.Name].LastOrDefault();
+                    double x = previous == null ? 140 + (index % 4) * 210 : previous.X + previous.Width + 30;
+                    double y = previous?.Y ?? 120 + (index / 4) * 130;
                     node = sheet.PlaceNodeAt(service, x, y);
-                    node.RuntimeKind = RuntimeKind.DockerSwarm;
-                    node.ResourceKind = RuntimeResourceKind.SwarmService;
                 }
 
                 ApplyService(node, service, stackName);
@@ -104,9 +118,7 @@ namespace DockerDiagram.ApplicationServices
             foreach (NodeViewModel stale in existing.Where(node => !matched.Contains(node)))
             {
                 stale.BindingState = RuntimeBindingState.Missing;
-                stale.ApplyRuntimeState(
-                    RuntimeConnectionState.Disconnected,
-                    RuntimeLifecycleState.Unknown);
+                stale.ApplyRuntimeState(RuntimeConnectionState.Disconnected, RuntimeLifecycleState.Unknown);
                 stale.StatusColor = StatusColors.Unknown;
                 stale.DetailStatus = "Service missing from stack namespace";
             }
@@ -121,6 +133,7 @@ namespace DockerDiagram.ApplicationServices
         {
             node.Name = service.Name;
             node.ContainerId = service.Id;
+            node.RuntimeResourceId = service.Id;
             node.ImageName = service.Image;
             node.ComposeProjectName = stackName;
             node.ComposeServiceName = service.ComposeServiceName;

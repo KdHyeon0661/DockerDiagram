@@ -19,6 +19,19 @@ namespace DockerDiagram.Views
             _defaultFileName = FileService.MakeSafeFileName(inspectTitle, "docker-inspect") + ".json";
         }
 
+        internal RawInspectWindow(string title, string content, string subtitle, bool canApply) : this(title, content)
+        {
+            SubtitleText.Text = subtitle;
+            SaveButton.Visibility = Visibility.Collapsed;
+            if (canApply)
+            {
+                CloseButton.Content = "취소";
+                ApplyButton.Visibility = Visibility.Visible;
+            }
+        }
+
+        private void ApplyButton_Click(object sender, RoutedEventArgs e) => DialogResult = true;
+
         private void CopyButton_Click(object sender, RoutedEventArgs e)
         {
             Clipboard.SetText(JsonTextBox.Text);

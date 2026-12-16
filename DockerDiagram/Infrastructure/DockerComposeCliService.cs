@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Text.Json;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Models;
@@ -10,11 +11,33 @@ namespace DockerDiagram.Infrastructure
     {
         private static readonly TimeSpan CommandTimeout = ContainerCreationTiming.ComposeCommandTimeout;
 
-        public Task<ComposeCommandResult> UpAsync(
+        public async Task<string> ResolveProjectNameAsync(
             string composeFilePath,
             ConnectionProfile profile,
+            CancellationToken cancellationToken = default)
+        {
+            ComposeCommandResult result = await RunCommandAsync(CreateStartInfo(composeFilePath, profile,
+                command: ["config", "--format", "json"]), "config", cancellationToken);
+            if (!result.Success)
+                throw new InvalidOperationException($"Compose 구성에서 프로젝트 이름을 확인하지 못했습니다 (종료 코드 {result.ExitCode}).");
+
+            using JsonDocument configuration = JsonDocument.Parse(result.StandardOutput);
+            string? name = configuration.RootElement.TryGetProperty("name", out JsonElement projectName) &&
+                projectName.ValueKind == JsonValueKind.String ? projectName.GetString() : null;
+            if (string.IsNullOrWhiteSpace(name))
+                throw new InvalidDataException("Compose 구성에 유효한 프로젝트 이름이 없습니다.");
+            return name;
+        }
+
+        public Task<ComposeCommandResult> UpAsync(
+            string composeFilePath,
+            string projectName,
+            ConnectionProfile profile,
+            bool updateExisting,
             CancellationToken cancellationToken = default) =>
-            RunCommandAsync(CreateStartInfo(composeFilePath, profile), "up", cancellationToken);
+            RunCommandAsync(CreateStartInfo(composeFilePath, profile, projectName,
+                new Dictionary<string, string> { ["COMPOSE_REMOVE_ORPHANS"] = "false" },
+                updateExisting ? ["up", "-d"] : ["up", "-d", "--no-recreate"]), "up", cancellationToken);
 
         public Task<ComposeCommandResult> UpTemplateAsync(
             string composeFilePath,
@@ -26,9 +49,10 @@ namespace DockerDiagram.Infrastructure
 
         public Task<ComposeCommandResult> ListContainerIdsAsync(
             string composeFilePath,
+            string projectName,
             ConnectionProfile profile,
             CancellationToken cancellationToken = default) =>
-            RunCommandAsync(CreateStartInfo(composeFilePath, profile,
+            RunCommandAsync(CreateStartInfo(composeFilePath, profile, projectName,
                 command: ["ps", "--all", "--quiet", "--no-trunc", "--orphans=false"]), "ps", cancellationToken);
 
         public Task<ComposeCommandResult> DownTemplateAsync(

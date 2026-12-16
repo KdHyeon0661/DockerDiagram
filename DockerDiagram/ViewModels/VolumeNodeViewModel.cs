@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Input;
+using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
 using DockerDiagram.Contracts;
 using DockerDiagram.Infrastructure;
@@ -49,7 +50,8 @@ namespace DockerDiagram.ViewModels
                 _ => _node.Type == NodeType.Volume && !_node.IsDraft && _node.IsDockerConnected);
             RestoreCommand = new AsyncRelayCommand(
                 ExecuteRestoreAsync,
-                _ => _node.Type == NodeType.Volume && !_node.IsDraft && _node.IsDockerConnected);
+                _ => _node.Type == NodeType.Volume && !_node.IsDraft && _node.IsDockerConnected &&
+                    !string.IsNullOrWhiteSpace(_node.VolumeRuntimeVersion));
             RecreateCommand = new AsyncRelayCommand(ExecuteRecreateAsync, _ => _node.Type == NodeType.Volume);
             OpenDetailCommand = new AsyncRelayCommand(OpenDetailAsync, _ => _node.Type == NodeType.Volume && _node.IsDockerConnected);
             CopyNameCommand = new RelayCommand(_ => CopyVolumeName(), _ => _node.Type == NodeType.Volume);
@@ -213,11 +215,21 @@ namespace DockerDiagram.ViewModels
 
         public ObservableCollection<string> UsedByContainers { get; } = [];
         public ObservableCollection<VolumeUsageInfo> UsageDetails { get; } = [];
-        public IReadOnlyList<VolumeUsageInfo> SidebarUsageDetails => UsageDetails
-            .GroupBy(usage => usage.ContainerName, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .Take(SidebarUsageLimit)
-            .ToList();
+        public IReadOnlyList<VolumeUsageInfo> SidebarUsageDetails
+        {
+            get
+            {
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var result = new List<VolumeUsageInfo>(SidebarUsageLimit);
+                foreach (VolumeUsageInfo usage in UsageDetails)
+                {
+                    if (!names.Add(usage.ContainerName)) continue;
+                    result.Add(usage);
+                    if (result.Count == SidebarUsageLimit) break;
+                }
+                return result;
+            }
+        }
 
         private async Task OpenDetailAsync(object? parameter)
         {
@@ -234,12 +246,36 @@ namespace DockerDiagram.ViewModels
             _dialogService.SetClipboardText(EffectiveVolumeName);
         }
 
-        public async Task RefreshDetailsAsync()
+        public Task RefreshDetailsAsync() => RefreshDetailsAsync(null);
+
+        internal async Task RefreshDetailsAsync(DockerRuntimeInventory? observed)
         {
             var volumeName = RuntimeOperationVolumeName;
             if (string.IsNullOrWhiteSpace(volumeName))
                 throw new InvalidOperationException("조회할 Docker 볼륨 이름이 없습니다.");
+            SheetViewModel? sheetAtStart = _node.ParentSheet;
+            long? revisionAtStart = sheetAtStart?.RuntimeMutationRevision;
             var volume = await _volumeService.InspectVolumeAsync(volumeName);
+            if (observed != null &&
+                (!ReferenceEquals(_node.ParentSheet, sheetAtStart) || RuntimeOperationVolumeName != volumeName))
+                return;
+            if (_node.ParentSheet?.RuntimeMutationRevision != revisionAtStart ||
+                _node.ParentSheet?.IsRuntimeMutationInProgress == true)
+                observed = null;
+
+            string version = DiagramSynchronizationOwnership.CreateVolumeVersion(volume.CreatedAt, volume.Labels);
+            if (!string.IsNullOrWhiteSpace(_node.VolumeRuntimeVersion) &&
+                !string.Equals(_node.VolumeRuntimeVersion, version, StringComparison.Ordinal))
+            {
+                _node.SetDockerConnection(false);
+                _node.DetailStatus = "같은 이름의 새 볼륨을 찾았습니다. 다시 연결해 주세요.";
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(_node.VolumeRuntimeVersion) &&
+                _node.ParentSheet is { } sheet &&
+                DiagramSynchronizationOwnership.HasManagedIdentity(volume.Labels, sheet.SheetId, _node.SyncBindingId))
+                _node.VolumeRuntimeVersion = version;
 
             _node.SetDockerConnection(true);
             bool preserveLocalDesign = _node.ParentSheet != null &&
@@ -263,10 +299,11 @@ namespace DockerDiagram.ViewModels
                 : volume.CreatedAt;
 
             List<VolumeUsageInfo> usageDetails;
-            UsageLoadFailed = false;
+            bool usageLoadFailed = false;
             try
             {
-                usageDetails = await _volumeService.GetVolumeUsageDetailsAsync(volumeName);
+                usageDetails = observed?.GetObservedVolumeUsage(_volumeService, volumeName) ??
+                    await _volumeService.GetVolumeUsageDetailsAsync(volumeName);
             }
             catch (Exception ex)
             {
@@ -275,8 +312,9 @@ namespace DockerDiagram.ViewModels
                     $"볼륨 사용 정보 조회 실패: {volumeName}",
                     ex);
                 usageDetails = [];
-                UsageLoadFailed = true;
+                usageLoadFailed = true;
             }
+            UsageLoadFailed = usageLoadFailed;
 
             string resolvedMountpoint = volume.Mountpoint ?? string.Empty;
             if (string.IsNullOrWhiteSpace(resolvedMountpoint))
@@ -293,19 +331,14 @@ namespace DockerDiagram.ViewModels
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            UsedByContainers.Clear();
-            UsageDetails.Clear();
-
-            if (users.Count == 0)
-                UsedByContainers.Add("None");
-            else
-                foreach (var user in users) UsedByContainers.Add(user);
-
-            foreach (var usage in usageDetails)
-                UsageDetails.Add(usage);
+            ObservableCollectionUpdates.Update(UsedByContainers, users.Count == 0 ? ["None"] : users);
+            bool detailsChanged = ObservableCollectionUpdates.Update(UsageDetails, usageDetails, (left, right) =>
+                left.ContainerId == right.ContainerId && left.ContainerName == right.ContainerName &&
+                left.Source == right.Source && left.Destination == right.Destination &&
+                left.ReadWrite == right.ReadWrite && left.Mode == right.Mode);
 
             UsedContainerCount = users.Count;
-            OnPropertyChanged(nameof(SidebarUsageDetails));
+            if (detailsChanged) OnPropertyChanged(nameof(SidebarUsageDetails));
 
             if (_volumeService is ISystemService systemService)
             {
@@ -360,13 +393,31 @@ namespace DockerDiagram.ViewModels
                 return false;
             }
 
+            if (string.IsNullOrWhiteSpace(match.RuntimeVersion))
+            {
+                _dialogService.ShowInfo($"Docker에서 '{match.Name}' 볼륨의 생성 정보를 확인할 수 없습니다.", "볼륨 다시 연결");
+                return false;
+            }
+
+            if (!string.Equals(_node.VolumeRuntimeVersion, match.RuntimeVersion, StringComparison.Ordinal) &&
+                !_dialogService.ShowConfirm($"현재 Docker의 '{match.Name}' 볼륨을 이 노드에 연결할까요?", "볼륨 다시 연결"))
+                return false;
+
             if (_node.ParentSheet == null ||
                 _node.ResourceOwnership != DiagramResourceOwnership.Managed)
             {
                 DockerVolumeName = match.Name;
             }
+            string previousVersion = _node.VolumeRuntimeVersion;
+            _node.VolumeRuntimeVersion = match.RuntimeVersion;
             _node.SetDockerConnection(true);
             await _node.RefreshDetailsAsync();
+            if (!_node.IsDockerConnected)
+            {
+                _node.VolumeRuntimeVersion = previousVersion;
+                return false;
+            }
+            _node.NotifyModified();
             return true;
         }
 
@@ -399,6 +450,8 @@ namespace DockerDiagram.ViewModels
 
         private async Task ExecuteRestoreAsync(object? parameter)
         {
+            string volumeName = RuntimeOperationVolumeName;
+            string volumeVersion = _node.VolumeRuntimeVersion;
             bool confirm = _dialogService.ShowConfirm(
                 $"[{RuntimeOperationVolumeName}] 볼륨에 데이터를 복원하시겠습니까?\n기존 데이터가 덮어씌워질 수 있습니다.",
                 "복원 경고");
@@ -414,7 +467,8 @@ namespace DockerDiagram.ViewModels
 
             try
             {
-                await _volumeService.RestoreVolumeAsync(RuntimeOperationVolumeName, backupPath);
+                await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(_volumeService, volumeName, volumeVersion);
+                await _volumeService.RestoreVolumeAsync(volumeName, backupPath);
                 _dialogService.ShowInfo("볼륨 데이터가 성공적으로 복원되었습니다.", "복원 성공");
             }
             catch (Exception ex)
@@ -442,6 +496,7 @@ namespace DockerDiagram.ViewModels
             if (!_dialogService.TryShowVolumeOptionsDialog(currentOptions, out var newOptions)) return;
 
             string oldVolumeName = RuntimeOperationVolumeName;
+            string oldVolumeVersion = _node.VolumeRuntimeVersion;
             string newVolumeName = newOptions.EffectiveDockerVolumeName;
 
             if (_node.ParentSheet?.RuntimeKind is RuntimeKind.DockerEngine or RuntimeKind.DockerSwarm &&
@@ -470,6 +525,7 @@ namespace DockerDiagram.ViewModels
                     var existing = await _volumeService.InspectVolumeAsync(newVolumeName);
                     ApplyOptions(newOptions, newVolumeName, external: true);
                     UpdateRuntimeVolumeIdentity(newVolumeName);
+                    _node.VolumeRuntimeVersion = DiagramSynchronizationOwnership.CreateVolumeVersion(existing.CreatedAt, existing.Labels);
                     _node.Driver = string.IsNullOrWhiteSpace(existing.Driver) ? newOptions.Driver : existing.Driver;
                     _node.ImageName = _node.Driver;
                     await _node.RefreshDetailsAsync();
@@ -511,6 +567,7 @@ namespace DockerDiagram.ViewModels
                 bool backupCreated = false;
                 bool oldRemoved = false;
                 bool newCreated = false;
+                string newVolumeVersion = string.Empty;
                 bool newVolumeRemoved = false;
                 bool recreateSucceeded = false;
                 string cleanupOperationId = Guid.NewGuid().ToString("N");
@@ -519,14 +576,18 @@ namespace DockerDiagram.ViewModels
 
                 try
                 {
+                    await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(_volumeService, oldVolumeName, oldVolumeVersion);
                     await _volumeService.BackupVolumeAsync(oldVolumeName, backupPath);
                     backupCreated = File.Exists(backupPath);
                     if (!backupCreated)
                         throw new InvalidOperationException("볼륨 백업 파일이 생성되지 않아 재생성을 중단했습니다.");
 
+                    await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(_volumeService, oldVolumeName, oldVolumeVersion);
                     await _volumeService.RemoveVolumeAsync(oldVolumeName, force: false);
                     oldRemoved = true;
                     await _volumeService.CreateVolumeAsync(creationOptions);
+                    newVolumeVersion = await DiagramSynchronizationOwnership.ReadCreatedVolumeVersionAsync(
+                        _volumeService, newVolumeName, cleanupOperationId);
                     newCreated = true;
                     await _volumeService.RestoreVolumeAsync(newVolumeName, backupPath);
                     recreateSucceeded = true;
@@ -539,12 +600,18 @@ namespace DockerDiagram.ViewModels
                         {
                             if (newCreated)
                             {
+                                await DiagramSynchronizationOwnership.RequireVolumeVersionAsync(
+                                    _volumeService, newVolumeName, newVolumeVersion);
                                 await _volumeService.RemoveVolumeAsync(newVolumeName, force: false);
                                 newVolumeRemoved = true;
                             }
 
                             currentOptions.External = false;
+                            string rollbackOperationId = Guid.NewGuid().ToString("N");
+                            currentOptions.Labels[ResidualCleanupOwnership.OperationLabelKey] = rollbackOperationId;
                             await _volumeService.CreateVolumeAsync(currentOptions);
+                            _node.VolumeRuntimeVersion = await DiagramSynchronizationOwnership.ReadCreatedVolumeVersionAsync(
+                                _volumeService, oldVolumeName, rollbackOperationId);
                             await _volumeService.RestoreVolumeAsync(oldVolumeName, backupPath);
                             await _node.RefreshDetailsAsync();
 
@@ -592,6 +659,7 @@ namespace DockerDiagram.ViewModels
 
                 ApplyOptions(newOptions, newVolumeName, external: false);
                 UpdateRuntimeVolumeIdentity(newVolumeName);
+                _node.VolumeRuntimeVersion = newVolumeVersion;
                 await _node.RefreshDetailsAsync();
                 _dialogService.ShowInfo($"볼륨 '{newVolumeName}' 재생성이 완료되었습니다.", "Volume Recreate");
             }

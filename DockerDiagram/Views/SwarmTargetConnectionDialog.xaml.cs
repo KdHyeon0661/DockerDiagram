@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using DockerDiagram.Contracts;
@@ -13,14 +14,14 @@ namespace DockerDiagram.Views
     {
         private readonly IDockerServiceFactory _serviceFactory;
         private readonly IDialogService _dialogService;
-        private bool _isConnecting;
+        private CancellationTokenSource? _connectionAttempt;
 
         public SwarmTargetConnectionDialog(IDockerServiceFactory serviceFactory, IDialogService dialogService)
         {
             InitializeComponent();
             _serviceFactory = serviceFactory ?? throw new ArgumentNullException(nameof(serviceFactory));
             _dialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
-            Closing += (_, e) => e.Cancel = _isConnecting;
+            Closed += (_, _) => _connectionAttempt?.Cancel();
         }
 
         public SwarmTargetConnectionSession? ConnectionSession { get; private set; }
@@ -38,7 +39,7 @@ namespace DockerDiagram.Views
 
         private async void ValidateConnection_Click(object sender, RoutedEventArgs e)
         {
-            if (_isConnecting) return;
+            if (_connectionAttempt != null) return;
             if (!int.TryParse(SshPortTextBox.Text.Trim(), out int sshPort))
             {
                 _dialogService.ShowError("SSH 포트는 숫자로 입력해 주세요.", "대상 PC 연결");
@@ -80,23 +81,24 @@ namespace DockerDiagram.Views
                 return;
             }
 
-            _isConnecting = true;
+            using var attempt = new CancellationTokenSource();
+            _connectionAttempt = attempt;
             ValidateButton.IsEnabled = false;
             StatusText.Text = "SSH 터널 연결 중...";
             IDockerService? dockerService = null;
-            bool tunnelAcquired = false;
+            SshTunnelManager.TunnelLease? tunnel = null;
             bool ownershipTransferred = false;
 
             try
             {
-                int localPort = await SshTunnelManager.GetOrStartTunnelAsync(
+                tunnel = await SshTunnelManager.GetOrStartTunnelAsync(
                     options.Host,
                     options.SshPort,
                     options.Username,
                     options.SshKeyFilePath,
                     socketPath,
-                    _dialogService);
-                tunnelAcquired = true;
+                    _dialogService,
+                    attempt.Token);
 
                 var profile = new ConnectionProfile
                 {
@@ -106,17 +108,18 @@ namespace DockerDiagram.Views
                     HostIp = options.Host,
                     SshUsername = options.Username,
                     SshPort = options.SshPort,
-                    LocalTunnelPort = localPort,
+                    SshTunnel = tunnel,
                     SshKeyFilePath = options.SshKeyFilePath,
                     RemoteDockerSocketPath = socketPath
                 };
 
                 StatusText.Text = "Docker Engine 응답 확인 중...";
                 dockerService = _serviceFactory.Create(profile);
-                await VerifyDockerConnectionAsync(dockerService);
+                await VerifyDockerConnectionAsync(dockerService, attempt.Token);
 
                 StatusText.Text = "Swarm 미가입 상태 확인 중...";
-                SwarmClusterState state = await dockerService.GetSwarmStateAsync();
+                SwarmClusterState state = await dockerService.GetSwarmStateAsync(attempt.Token);
+                attempt.Token.ThrowIfCancellationRequested();
                 if (state.Membership != SwarmMembershipState.Inactive)
                     throw new InvalidOperationException(BuildMembershipError(state));
 
@@ -130,15 +133,20 @@ namespace DockerDiagram.Views
                 _dialogService.ShowInfo(
                     $"대상 PC 연결을 검증했습니다.\n\n{options.Role} · {options.Host}\nAdvertise Address: {options.AdvertiseAddress}\nSwarm 상태: 미가입\n\n아직 Join은 실행하지 않았습니다.",
                     "대상 PC 검증 완료");
-                _isConnecting = false;
+                attempt.Token.ThrowIfCancellationRequested();
+                _connectionAttempt = null;
                 DialogResult = true;
                 ownershipTransferred = true;
             }
+            catch (OperationCanceledException) when (attempt.IsCancellationRequested)
+            {
+            }
             catch (Exception ex)
             {
-                string tunnelError = tunnelAcquired
-                    ? SshTunnelManager.GetRecentTunnelError(options.Host, options.SshPort, options.Username, socketPath)
-                    : string.Empty;
+                if (attempt.IsCancellationRequested)
+                    return;
+
+                string tunnelError = tunnel?.RecentError ?? string.Empty;
                 string detail = string.IsNullOrWhiteSpace(tunnelError)
                     ? ex.GetBaseException().Message
                     : $"{ex.GetBaseException().Message}\n\nSSH: {tunnelError.Trim()}";
@@ -156,26 +164,28 @@ namespace DockerDiagram.Views
                     }
                     finally
                     {
-                        if (tunnelAcquired)
-                            SshTunnelManager.ReleaseTunnel(options.Host, options.SshPort, options.Username, socketPath);
+                        tunnel?.Dispose();
                     }
                 }
 
-                _isConnecting = false;
-                ValidateButton.IsEnabled = true;
-                StatusText.Text = string.Empty;
+                _connectionAttempt = null;
+                if (!attempt.IsCancellationRequested && !ownershipTransferred)
+                {
+                    ValidateButton.IsEnabled = true;
+                    StatusText.Text = string.Empty;
+                }
             }
         }
 
-        private static async Task VerifyDockerConnectionAsync(IDockerService dockerService)
+        private static async Task VerifyDockerConnectionAsync(IDockerService dockerService, CancellationToken cancellationToken)
         {
             if (dockerService is DockerApiService dockerApiService)
             {
-                await dockerApiService.VerifyConnectionAsync();
+                await dockerApiService.VerifyConnectionAsync(cancellationToken);
                 return;
             }
 
-            if (!await dockerService.PingAsync())
+            if (!await dockerService.PingAsync(cancellationToken))
                 throw new InvalidOperationException("Docker Engine이 Ping에 응답하지 않았습니다.");
         }
 

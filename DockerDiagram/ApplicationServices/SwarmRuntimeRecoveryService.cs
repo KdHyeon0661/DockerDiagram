@@ -9,6 +9,9 @@ namespace DockerDiagram.ApplicationServices
     {
         public static void Reconcile(SheetViewModel sheet, DockerRuntimeInventory observed)
         {
+            if (sheet.IsRuntimeMutationInProgress || sheet.SyncCondition == SheetSyncCondition.Applying)
+                return;
+
             using IDisposable trackingSuppression = sheet.SuppressSynchronizationTracking();
             if (observed.Containers != null)
                 ReconcileServices(sheet, observed.Containers);
@@ -36,8 +39,7 @@ namespace DockerDiagram.ApplicationServices
                     service => service.Id,
                     service => service.Name);
 
-                if (match.Resource == null ||
-                    (match.ReboundByName && node.ResourceOwnership == DiagramResourceOwnership.Managed))
+                if (match.Resource == null || match.ReboundByName)
                 {
                     MarkMissing(
                         node,
@@ -80,7 +82,7 @@ namespace DockerDiagram.ApplicationServices
 
                 SwarmIdentityMatch<DockerNetworkGroup> match = SwarmRuntimeIdentityMatcher.Match(
                     networks,
-                    group.Id,
+                    group.DockerNetworkId,
                     group.DockerNetworkName,
                     network => network.Id,
                     network => network.Name);
@@ -93,7 +95,7 @@ namespace DockerDiagram.ApplicationServices
                     continue;
                 }
 
-                group.Id = match.Resource.Id;
+                group.RuntimeResourceId = match.Resource.Id;
                 group.BindingState = RuntimeBindingState.Bound;
                 group.IsDockerConnected = true;
                 if (!ShouldPreserveDesiredState(group))

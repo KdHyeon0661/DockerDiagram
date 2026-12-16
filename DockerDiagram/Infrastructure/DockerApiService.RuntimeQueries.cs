@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Threading;
+using Docker.DotNet;
 using Docker.DotNet.Models;
 using DockerDiagram.ApplicationServices;
 using DockerDiagram.Common;
@@ -23,6 +24,9 @@ namespace DockerDiagram.Infrastructure
         /// </summary>
         public async Task<bool> PingAsync(CancellationToken cancellationToken = default)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (CurrentProfile.RequiresRuntimeAttachment || AwaitsSshConnection) return false;
+
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -43,9 +47,9 @@ namespace DockerDiagram.Infrastructure
         /// <summary>
         /// 연결 실패의 실제 예외가 필요한 연결 진단 화면에서 사용합니다.
         /// </summary>
-        public Task VerifyConnectionAsync()
+        public Task VerifyConnectionAsync(CancellationToken cancellationToken = default)
         {
-            return _client.System.PingAsync();
+            return _client.System.PingAsync(cancellationToken);
         }
 
         /// <summary>
@@ -53,7 +57,7 @@ namespace DockerDiagram.Infrastructure
         /// </summary>
         public async Task MonitorDockerEventsAsync(IProgress<Message> progress, CancellationToken cancellationToken)
         {
-            EnterEventMonitor();
+            DockerClient eventsClient = EnterEventMonitor();
             try
             {
                 using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
@@ -67,7 +71,11 @@ namespace DockerDiagram.Infrastructure
                         ["container"] = true,
                         ["volume"] = true,
                         ["network"] = true,
-                        ["image"] = true
+                        ["image"] = true,
+                        ["service"] = true,
+                        ["node"] = true,
+                        ["secret"] = true,
+                        ["config"] = true
                     }
                 };
 
@@ -78,7 +86,7 @@ namespace DockerDiagram.Infrastructure
                     Filters = filters
                 };
 
-                await _eventsClient.System.MonitorEventsAsync(
+                await eventsClient.System.MonitorEventsAsync(
                     parameters,
                     progress,
                     linkedCancellation.Token);
@@ -550,6 +558,7 @@ namespace DockerDiagram.Infrastructure
                     Image = c.Image,
                     ImageDigest = c.ImageID,
                     ObservedMounts = c.Mounts == null ? null : ContainerMountMapper.FromInspect(c.Mounts),
+                    ObservedVolumeMounts = c.Mounts?.Where(IsVolumeMount).ToArray(),
                     ObservedNetworks = c.NetworkSettings?.Networks?
                         .Select(network => new DockerNetworkAttachment(
                             network.Value?.NetworkID ?? string.Empty, network.Key))
@@ -729,7 +738,7 @@ namespace DockerDiagram.Infrastructure
 
         public async Task<List<DockerContainer>> GetSwarmServicesAsync()
         {
-            var services = await MakeRawDockerRequestAsync<List<SwarmServiceResponse>>(HttpMethod.Get, "services");
+            var services = await MakeRawDockerRequestAsync<List<SwarmServiceResponse>>(HttpMethod.Get, "services?status=true");
 
             return services.Select(service =>
             {
@@ -859,14 +868,18 @@ namespace DockerDiagram.Infrastructure
                 .ToList();
         }
 
-        public async Task<object> InspectSwarmServiceRawAsync(string serviceId)
+        public Task<object> InspectSwarmServiceRawAsync(string serviceId) =>
+            InspectSwarmServiceRawAsync(serviceId, CancellationToken.None);
+
+        internal async Task<object> InspectSwarmServiceRawAsync(string serviceId, CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(serviceId))
                 throw new ArgumentException("Swarm service ID가 비어 있습니다.", nameof(serviceId));
 
             return await MakeRawDockerRequestAsync<JObject>(
                 HttpMethod.Get,
-                $"services/{Uri.EscapeDataString(serviceId)}");
+                $"services/{Uri.EscapeDataString(serviceId)}",
+                cancellationToken: cancellationToken);
         }
 
         public async Task ScaleSwarmServiceAsync(string serviceId, ulong replicas)
@@ -914,11 +927,15 @@ namespace DockerDiagram.Infrastructure
 
         public async Task<List<DockerContainer>> GetKubernetesPodsAsync()
         {
-            string json = await RunKubectlAsync("get", "pods", "--all-namespaces", "-o", "json");
-            var root = JObject.Parse(json);
+            string json = await ReadKubernetesNamespacedListAsync("pods", CancellationToken.None);
+            return MapKubernetesPods(ReadKubernetesItems(json));
+        }
+
+        private static List<DockerContainer> MapKubernetesPods(IEnumerable<JObject> items)
+        {
             var result = new List<DockerContainer>();
 
-            foreach (var item in root["items"]?.OfType<JObject>() ?? Enumerable.Empty<JObject>())
+            foreach (JObject item in items)
             {
                 string name = item["metadata"]?["name"]?.ToString() ?? string.Empty;
                 string ns = item["metadata"]?["namespace"]?.ToString() ?? "default";
@@ -961,42 +978,46 @@ namespace DockerDiagram.Infrastructure
         }
 
         public Task<List<DockerContainer>> GetKubernetesDeploymentsAsync() =>
-            GetKubernetesResourcesAsync("deployments", "Deployment", BuildKubernetesDeploymentSummary, item => ResolveKubernetesDeploymentState(item));
+            GetKubernetesResourcesAsync(DeploymentQuery);
 
         public Task<List<DockerContainer>> GetKubernetesReplicaSetsAsync() =>
-            GetKubernetesResourcesAsync("replicasets", "ReplicaSet", BuildKubernetesReplicaSetSummary, item => ResolveKubernetesReplicaSetState(item));
+            GetKubernetesResourcesAsync(ReplicaSetQuery);
 
         public Task<List<DockerContainer>> GetKubernetesServicesAsync() =>
-            GetKubernetesResourcesAsync("services", "Service", BuildKubernetesServiceSummary, item => item["spec"]?["type"]?.ToString() ?? "Service");
+            GetKubernetesResourcesAsync(ServiceQuery);
 
         public Task<List<DockerContainer>> GetKubernetesConfigMapsAsync() =>
-            GetKubernetesResourcesAsync("configmaps", "ConfigMap", item => BuildKubernetesKeyCountSummary(item, "data"), _ => "ConfigMap");
+            GetKubernetesResourcesAsync(ConfigMapQuery);
 
         public Task<List<DockerContainer>> GetKubernetesSecretsAsync() =>
-            GetKubernetesResourcesAsync("secrets", "Secret", BuildKubernetesSecretSummary, _ => "Secret");
+            GetKubernetesResourcesAsync(SecretQuery);
 
         public Task<List<DockerContainer>> GetKubernetesIngressesAsync() =>
-            GetKubernetesResourcesAsync("ingresses", "Ingress", BuildKubernetesIngressSummary, _ => "Ingress");
+            GetKubernetesResourcesAsync(IngressQuery);
 
         public Task<List<DockerContainer>> GetKubernetesPersistentVolumeClaimsAsync() =>
-            GetKubernetesResourcesAsync("persistentvolumeclaims", "PVC", BuildKubernetesPvcSummary, item => item["status"]?["phase"]?.ToString() ?? "PVC");
+            GetKubernetesResourcesAsync(ClaimQuery);
 
-        private static async Task<List<DockerContainer>> GetKubernetesResourcesAsync(
-            string apiResource,
-            string kind,
-            Func<JObject, string> summaryFactory,
-            Func<JObject, string> stateFactory)
+        private async Task<List<DockerContainer>> GetKubernetesResourcesAsync(KubernetesResourceQuery query)
         {
-            string json = await RunKubectlAsync("get", apiResource, "--all-namespaces", "-o", "json");
-            var root = JObject.Parse(json);
+            string json = await ReadKubernetesNamespacedListAsync(query.Resource, CancellationToken.None);
+            return MapKubernetesResources(ReadKubernetesItems(json), query);
+        }
+
+        private static IEnumerable<JObject> ReadKubernetesItems(string json) =>
+            JObject.Parse(json)["items"]?.OfType<JObject>() ?? [];
+
+        private static List<DockerContainer> MapKubernetesResources(
+            IEnumerable<JObject> items, KubernetesResourceQuery query)
+        {
             var result = new List<DockerContainer>();
 
-            foreach (var item in root["items"]?.OfType<JObject>() ?? Enumerable.Empty<JObject>())
+            foreach (JObject item in items)
             {
                 string name = item["metadata"]?["name"]?.ToString() ?? string.Empty;
                 string ns = item["metadata"]?["namespace"]?.ToString() ?? "default";
-                string uid = item["metadata"]?["uid"]?.ToString() ?? $"{apiResource}:{ns}/{name}";
-                string state = stateFactory(item);
+                string uid = item["metadata"]?["uid"]?.ToString() ?? $"{query.Resource}:{ns}/{name}";
+                string state = query.State(item);
                 int desiredReplicas = item["spec"]?["replicas"]?.Value<int>() ?? 0;
                 int readyReplicas = item["status"]?["readyReplicas"]?.Value<int>() ?? 0;
 
@@ -1004,13 +1025,13 @@ namespace DockerDiagram.Infrastructure
                 {
                     Id = uid,
                     Name = $"{ns}/{name}",
-                    Image = kind,
+                    Image = query.Kind,
                     State = state,
-                    Ports = summaryFactory(item),
+                    Ports = query.Summary(item),
                     StateColor = GetKubernetesStatusColor(state),
                     IsKubernetesPod = false,
-                    KubernetesKind = kind,
-                    KubernetesApiResource = apiResource,
+                    KubernetesKind = query.Kind,
+                    KubernetesApiResource = query.Resource,
                     KubernetesApiVersion = item["apiVersion"]?.ToString() ?? string.Empty,
                     KubernetesNamespace = ns,
                     KubernetesDesiredReplicas = desiredReplicas,
@@ -1022,13 +1043,15 @@ namespace DockerDiagram.Infrastructure
             return result.OrderBy(resource => resource.KubernetesNamespace).ThenBy(resource => resource.Name).ToList();
         }
 
-        public async Task<List<DockerKubernetesNode>> GetKubernetesNodesAsync()
+        public Task<List<DockerKubernetesNode>> GetKubernetesNodesAsync() =>
+            ReadKubernetesNodesAsync(CancellationToken.None);
+
+        private async Task<List<DockerKubernetesNode>> ReadKubernetesNodesAsync(CancellationToken cancellationToken)
         {
-            string json = await RunKubectlAsync("get", "nodes", "-o", "json");
-            var root = JObject.Parse(json);
+            string json = await RunKubectlAsync(cancellationToken, "get", "nodes", "-o", "json");
             var result = new List<DockerKubernetesNode>();
 
-            foreach (var item in root["items"]?.OfType<JObject>() ?? Enumerable.Empty<JObject>())
+            foreach (JObject item in ReadKubernetesItems(json))
             {
                 string name = item["metadata"]?["name"]?.ToString() ?? string.Empty;
                 var labels = item["metadata"]?["labels"] as JObject;
@@ -1111,53 +1134,103 @@ namespace DockerDiagram.Infrastructure
                     : tailCount.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
 
-        public async Task ScaleKubernetesDeploymentAsync(string namespaceName, string deploymentName, int replicas)
+        public async Task ScaleKubernetesDeploymentAsync(
+            string namespaceName, string deploymentName, int replicas, string expectedUid)
         {
             ValidateKubernetesResourceTarget("deployment", namespaceName, deploymentName);
             if (replicas < 0)
                 throw new ArgumentOutOfRangeException(nameof(replicas), "Replica 수는 0 이상이어야 합니다.");
 
-            await RunKubectlAsync(
-                "scale",
-                "deployment",
-                deploymentName,
-                "-n",
-                namespaceName,
-                "--replicas",
-                replicas.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            var patch = new JArray(KubernetesUidCondition(expectedUid),
+                new JObject { ["op"] = "replace", ["path"] = "/spec/replicas", ["value"] = replicas });
+            await RunKubectlAsync("patch", "deployment", deploymentName, "-n", namespaceName,
+                "--subresource=scale", "--type=json", "-p", patch.ToString(Newtonsoft.Json.Formatting.None));
         }
 
-        public async Task RolloutRestartKubernetesResourceAsync(string apiResource, string namespaceName, string resourceName)
+        public async Task RolloutRestartKubernetesResourceAsync(
+            string apiResource, string namespaceName, string resourceName, string expectedUid)
         {
             ValidateKubernetesResourceTarget(apiResource, namespaceName, resourceName);
-            await RunKubectlAsync(
-                "rollout",
-                "restart",
-                NormalizeKubernetesTarget(apiResource),
-                resourceName,
-                "-n",
-                namespaceName);
+            JObject uidCondition = KubernetesUidCondition(expectedUid);
+            var current = (JObject)await InspectKubernetesResourceRawAsync(apiResource, namespaceName, resourceName);
+            if (!string.Equals(current["metadata"]?["uid"]?.Value<string>(), expectedUid, StringComparison.Ordinal))
+                throw new InvalidOperationException("Kubernetes 리소스가 교체되었습니다. 다시 선택하세요.");
+            if (current["kind"]?.Value<string>() == "Deployment" &&
+                current["spec"]?["paused"]?.Value<bool>() == true)
+                throw new InvalidOperationException("일시정지된 Deployment입니다. rollout을 재개한 뒤 재시작하세요.");
+            string? version = current["metadata"]?["resourceVersion"]?.Value<string>();
+            if (string.IsNullOrWhiteSpace(version))
+                throw new InvalidOperationException("Kubernetes 리소스의 resourceVersion을 확인할 수 없습니다.");
+
+            const string annotation = "kubectl.kubernetes.io/restartedAt";
+            string timestamp = DateTimeOffset.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+            JToken? metadata = current["spec"]?["template"]?["metadata"];
+            var update = new JObject { ["op"] = "add" };
+            if (metadata?["annotations"] is JObject)
+            {
+                update["path"] = "/spec/template/metadata/annotations/kubectl.kubernetes.io~1restartedAt";
+                update["value"] = timestamp;
+            }
+            else if (metadata is JObject)
+            {
+                update["path"] = "/spec/template/metadata/annotations";
+                update["value"] = new JObject { [annotation] = timestamp };
+            }
+            else
+            {
+                update["path"] = "/spec/template/metadata";
+                update["value"] = new JObject { ["annotations"] = new JObject { [annotation] = timestamp } };
+            }
+
+            var patch = new JArray(uidCondition,
+                new JObject { ["op"] = "test", ["path"] = "/metadata/resourceVersion", ["value"] = version },
+                update);
+            await RunKubectlAsync("patch", apiResource, resourceName, "-n", namespaceName,
+                "--type=json", "-p", patch.ToString(Newtonsoft.Json.Formatting.None));
         }
 
-        public async Task DeleteKubernetesResourceAsync(string apiResource, string namespaceName, string resourceName)
+        public async Task DeleteKubernetesResourceAsync(
+            string apiResource, string namespaceName, string resourceName, string expectedUid)
         {
             ValidateKubernetesResourceTarget(apiResource, namespaceName, resourceName);
-            await RunKubectlAsync(
-                "delete",
-                NormalizeKubernetesTarget(apiResource),
-                resourceName,
-                "-n",
-                namespaceName);
+            EnsureKubernetesUid(expectedUid);
+            (string prefix, string collection) = NormalizeKubernetesTarget(apiResource) switch
+            {
+                "pod" => ("/api/v1", "pods"),
+                "service" => ("/api/v1", "services"),
+                "configmap" => ("/api/v1", "configmaps"),
+                "secret" => ("/api/v1", "secrets"),
+                "pvc" => ("/api/v1", "persistentvolumeclaims"),
+                "deployment" or "deployments.apps" => ("/apis/apps/v1", "deployments"),
+                "replicaset" or "replicasets.apps" => ("/apis/apps/v1", "replicasets"),
+                "ingress" or "ingresses.networking.k8s.io" => ("/apis/networking.k8s.io/v1", "ingresses"),
+                _ => throw new NotSupportedException($"'{apiResource}'의 Kubernetes 삭제 경로를 확인할 수 없습니다.")
+            };
+            string path = $"{prefix}/namespaces/{namespaceName}/{collection}/{resourceName}";
+            var options = new JObject
+            {
+                ["apiVersion"] = "v1",
+                ["kind"] = "DeleteOptions",
+                ["propagationPolicy"] = "Background",
+                ["preconditions"] = new JObject { ["uid"] = expectedUid }
+            };
+
+            CancellationToken token = CancellationToken.None;
+            KubernetesTarget target = await VerifyKubernetesTargetAsync(token, recheck: true);
+            await RunKubectlProcessAsync(TargetArguments(target, ["delete", "--raw", path, "-f", "-"]),
+                options.ToString(Newtonsoft.Json.Formatting.None), token);
         }
 
-        public async Task ApplyKubernetesManifestAsync(string manifestPath)
+        private static JObject KubernetesUidCondition(string uid)
         {
-            if (string.IsNullOrWhiteSpace(manifestPath))
-                throw new ArgumentException("Kubernetes manifest 경로가 비어 있습니다.", nameof(manifestPath));
-            if (!File.Exists(manifestPath))
-                throw new FileNotFoundException("Kubernetes manifest 파일을 찾을 수 없습니다.", manifestPath);
+            EnsureKubernetesUid(uid);
+            return new JObject { ["op"] = "test", ["path"] = "/metadata/uid", ["value"] = uid };
+        }
 
-            await RunKubectlAsync("apply", "-f", manifestPath);
+        private static void EnsureKubernetesUid(string uid)
+        {
+            if (string.IsNullOrWhiteSpace(uid))
+                throw new InvalidOperationException("Kubernetes 리소스 UID를 확인할 수 없습니다.");
         }
 
         public void OpenKubernetesLogsFollow(string namespaceName, string podName)
@@ -1189,23 +1262,25 @@ namespace DockerDiagram.Infrastructure
                 $"{localPort}:{remotePort}");
         }
 
-        private static void ValidateKubernetesPodTarget(string namespaceName, string podName)
-        {
-            if (string.IsNullOrWhiteSpace(namespaceName))
-                throw new ArgumentException("Kubernetes namespace가 비어 있습니다.", nameof(namespaceName));
-            if (string.IsNullOrWhiteSpace(podName))
-                throw new ArgumentException("Kubernetes pod 이름이 비어 있습니다.", nameof(podName));
-        }
+        private static void ValidateKubernetesPodTarget(string namespaceName, string podName) =>
+            ValidateKubernetesResourceTarget("pod", namespaceName, podName);
 
         private static void ValidateKubernetesResourceTarget(string apiResource, string namespaceName, string resourceName)
         {
-            if (string.IsNullOrWhiteSpace(apiResource))
-                throw new ArgumentException("Kubernetes resource type이 비어 있습니다.", nameof(apiResource));
-            if (string.IsNullOrWhiteSpace(namespaceName))
-                throw new ArgumentException("Kubernetes namespace가 비어 있습니다.", nameof(namespaceName));
-            if (string.IsNullOrWhiteSpace(resourceName))
-                throw new ArgumentException("Kubernetes resource 이름이 비어 있습니다.", nameof(resourceName));
+            if (!IsKubernetesIdentifier(apiResource) || !IsKubernetesIdentifier(namespaceName) ||
+                !IsKubernetesIdentifier(resourceName))
+            {
+                throw new ArgumentException("Kubernetes 리소스 종류, namespace 또는 이름이 올바르지 않습니다.");
+            }
         }
+
+        internal static bool IsKubernetesIdentifier(string value) =>
+            !string.IsNullOrEmpty(value) && value.Length <= 253 &&
+            value.Split('.').All(part => part.Length > 0 && IsLetterOrDigit(part[0]) &&
+                IsLetterOrDigit(part[^1]) && part.All(character => character == '-' || IsLetterOrDigit(character)));
+
+        private static bool IsLetterOrDigit(char character) =>
+            character is >= 'a' and <= 'z' or >= '0' and <= '9';
 
         private static bool IsValidPort(int port) => port is >= 1 and <= 65535;
 
@@ -1223,77 +1298,6 @@ namespace DockerDiagram.Infrastructure
                 "persistentvolumeclaim" or "persistentvolumeclaims" or "pvc" => "pvc",
                 var value => value
             };
-        }
-
-        private static void OpenKubectlConsole(params string[] args)
-        {
-            string command = "kubectl " + string.Join(" ", args.Select(QuoteCommandArgument));
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = "/k " + command,
-                UseShellExecute = true
-            });
-        }
-
-        private static string QuoteCommandArgument(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-                return "\"\"";
-
-            return value.Any(char.IsWhiteSpace) || value.Contains('"')
-                ? "\"" + value.Replace("\"", "\\\"") + "\""
-                : value;
-        }
-
-        private static async Task<string> RunKubectlAsync(params string[] args)
-        {
-            using var timeout = new CancellationTokenSource(SwarmOperationTiming.RuntimeQueryTimeout);
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = "kubectl",
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            foreach (string arg in args)
-                startInfo.ArgumentList.Add(arg);
-
-            using var process = Process.Start(startInfo)
-                ?? throw new InvalidOperationException("kubectl 프로세스를 시작할 수 없습니다.");
-
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
-
-            try
-            {
-                await process.WaitForExitAsync(timeout.Token);
-                await Task.WhenAll(stdoutTask, stderrTask);
-            }
-            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
-            {
-                try
-                {
-                    if (!process.HasExited)
-                        process.Kill(entireProcessTree: true);
-                }
-                catch (Exception killException)
-                {
-                    AppLog.Warning("취소된 kubectl 프로세스 종료 실패", killException);
-                }
-
-                throw new TimeoutException("kubectl 명령이 60초 안에 완료되지 않아 중단했습니다.");
-            }
-
-            string stdout = await stdoutTask;
-            string stderr = await stderrTask;
-
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException(string.IsNullOrWhiteSpace(stderr) ? $"kubectl failed with exit code {process.ExitCode}." : stderr.Trim());
-
-            return stdout;
         }
 
         private static string BuildKubernetesPodSummary(string ns, int ready, int total, int restarts, string podIp, string nodeName)
